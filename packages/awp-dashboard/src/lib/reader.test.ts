@@ -13,20 +13,20 @@ vi.mock("node:fs/promises", () => {
   return { ...fns, default: fns };
 });
 
-vi.mock("gray-matter", () => ({
-  default: vi.fn(),
-}));
-
 vi.mock("@agent-workspace/utils", async () => {
   // Keep the real OGP tree/summary/validation helpers (readOrgChart relies on
-  // them); only stub the time-decay math for deterministic reputation tests.
+  // them); stub parseDocument and time-decay math for deterministic unit tests.
   const actual =
     await vi.importActual<typeof import("@agent-workspace/utils")>("@agent-workspace/utils");
-  return { ...actual, computeDecayedScore: vi.fn((_dim: unknown) => 0.75) };
+  return {
+    ...actual,
+    parseDocument: vi.fn(),
+    computeDecayedScore: vi.fn((_dim: unknown) => 0.75),
+  };
 });
 
 import { readFile, readdir, access } from "node:fs/promises";
-import matter from "gray-matter";
+import { parseDocument } from "@agent-workspace/utils";
 import {
   readManifest,
   readIdentity,
@@ -53,7 +53,7 @@ import {
 const mockReadFile = vi.mocked(readFile);
 const mockReaddir = vi.mocked(readdir);
 const mockAccess = vi.mocked(access);
-const mockMatter = vi.mocked(matter);
+const mockMatter = vi.mocked(parseDocument);
 
 const ROOT = "/test/workspace";
 
@@ -67,7 +67,7 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 function mockGrayMatter(data: Record<string, unknown>, content = "") {
-  mockMatter.mockReturnValue({ data, content, orig: "", language: "", matter: "", stringify: () => "" } as never);
+  mockMatter.mockReturnValue({ data, content });
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,6 +1085,55 @@ describe("readSocietyDetail", () => {
     expect(result).not.toBeNull();
     expect(result!.experiments).toHaveLength(0);
   });
+
+  it("attaches finalReputations keyed by agent.id (not just DID)", async () => {
+    const idKeyedExperiment = {
+      ...sampleExperimentResult,
+      finalReputations: {
+        "agent-01": {
+          agentDid: "did:awp:agent-01",
+          agentName: "Agent 1",
+          overallScore: 0.88,
+          dimensions: {
+            reliability: { score: 0.88, confidence: 0.8, sampleSize: 5, lastSignal: "2026-01-31T00:00:00Z" },
+          },
+        },
+        "agent-02": {
+          agentDid: "did:awp:agent-02",
+          agentName: "Agent 2",
+          overallScore: 0.64,
+          dimensions: {
+            reliability: { score: 0.64, confidence: 0.6, sampleSize: 3, lastSignal: "2026-01-31T00:00:00Z" },
+          },
+        },
+      },
+    };
+
+    mockReadFile.mockImplementation(async (path) => {
+      const p = String(path);
+      if (p.endsWith("society.json")) return JSON.stringify(sampleSocietyConfig);
+      if (p.includes("agent-01/IDENTITY.md")) return "agent-01";
+      if (p.includes("agent-02/IDENTITY.md")) return "agent-02";
+      if (p.endsWith(".json") && p.includes("metrics")) return JSON.stringify(idKeyedExperiment);
+      return "";
+    });
+
+    mockMatter.mockImplementation((raw) => {
+      if (raw === "agent-01") return { data: { name: "Agent 1", did: "did:awp:agent-01" }, content: "" };
+      if (raw === "agent-02") return { data: { name: "Agent 2", did: "did:awp:agent-02" }, content: "" };
+      return { data: {}, content: "" };
+    });
+
+    mockReaddir.mockImplementation(async (dir) => {
+      if (String(dir).endsWith("/metrics")) return ["exp-society-alpha-123.json"] as never;
+      return [] as never;
+    });
+
+    const result = await readSocietyDetail("society-alpha");
+    expect(result).not.toBeNull();
+    expect(result!.agents[0].reputation?.overallScore).toBe(0.88);
+    expect(result!.agents[1].reputation?.overallScore).toBe(0.64);
+  });
 });
 
 describe("readExperiment", () => {
@@ -1171,6 +1220,35 @@ describe("computeReputationTimeline", () => {
     // In cycle 0, only agent-01 has changes; agent-02 should stay at 50
     const result = computeReputationTimeline(sampleExperimentResult as never);
     expect(result.points[1]["did:awp:agent-02"]).toBe(50);
+  });
+
+  it("averages per-dimension deltas instead of overcounting multi-dimension cycles by 3x", () => {
+    const multiDimExperiment = {
+      ...sampleExperimentResult,
+      finalReputations: {
+        "agent-01": {
+          agentDid: "did:awp:agent-01",
+          agentName: "Agent 1",
+          overallScore: 0.6,
+          dimensions: {},
+        },
+      },
+      cycles: [
+        {
+          ...sampleExperimentResult.cycles[0],
+          reputationChanges: [
+            { agentId: "agent-01", dimension: "reliability", oldScore: 0.5, newScore: 0.6, delta: 0.1 },
+            { agentId: "agent-01", dimension: "epistemic-hygiene", oldScore: 0.5, newScore: 0.6, delta: 0.1 },
+            { agentId: "agent-01", dimension: "coordination", oldScore: 0.5, newScore: 0.6, delta: 0.1 },
+          ],
+        },
+      ],
+    };
+
+    const result = computeReputationTimeline(multiDimExperiment as never);
+    expect(result.points[0]["agent-01"]).toBe(50);
+    // Average of [+0.1, +0.1, +0.1] = +0.1 -> +10 (60), not +30 (80)
+    expect(result.points[1]["agent-01"]).toBe(60);
   });
 });
 
@@ -1268,5 +1346,59 @@ describe("readOrgChart", () => {
     const rootIssues = chart.issues.filter((i) => i.message.includes("Multiple root"));
     expect(rootIssues.length).toBe(2);
     expect(rootIssues[0].remediation).toContain("awp org update");
+  });
+
+  it("handles cyclic org charts without stack overflow and reports cycle issues", async () => {
+    mockReaddir.mockResolvedValue(["root.md", "a.md", "b.md"] as never);
+    mockReadFile.mockImplementation(((p: string) => {
+      if (p.includes("root.md")) return Promise.resolve("root");
+      if (p.includes("a.md")) return Promise.resolve("a");
+      return Promise.resolve("b");
+    }) as never);
+    mockMatter.mockImplementation(((raw: string) => {
+      if (raw === "root") {
+        return {
+          data: orgFm({ id: "org:root", name: "Root", kind: "org", children: ["org:a"] }),
+          content: "",
+        };
+      }
+      if (raw === "a") {
+        return {
+          data: orgFm({ id: "org:a", name: "A", kind: "division", parent: "org:root", children: ["org:b"] }),
+          content: "",
+        };
+      }
+      return {
+        data: orgFm({ id: "org:b", name: "B", kind: "team", parent: "org:a", children: ["org:a"] }),
+        content: "",
+      };
+    }) as never);
+
+    const chart = await readOrgChart();
+    expect(chart.unitCount).toBe(3);
+    expect(chart.roots).toHaveLength(1);
+    expect(chart.roots[0].children[0].id).toBe("org:a");
+    expect(chart.roots[0].children[0].children[0].id).toBe("org:b");
+    // Cycle edge b -> a is broken by the visited guard
+    expect(chart.roots[0].children[0].children[0].children).toHaveLength(0);
+    expect(chart.issues.length).toBeGreaterThan(0);
+  });
+
+  it("handles pure disconnected cycles without stack overflow", async () => {
+    mockReaddir.mockResolvedValue(["a.md", "b.md"] as never);
+    mockReadFile.mockImplementation(((p: string) =>
+      Promise.resolve(p.includes("a.md") ? "a" : "b")) as never);
+    mockMatter.mockImplementation(((raw: string) => ({
+      data:
+        raw === "a"
+          ? orgFm({ id: "org:a", name: "A", kind: "org", parent: "org:b", children: ["org:b"] })
+          : orgFm({ id: "org:b", name: "B", kind: "org", parent: "org:a", children: ["org:a"] }),
+      content: "",
+    })) as never);
+
+    const chart = await readOrgChart();
+    expect(chart.unitCount).toBe(2);
+    expect(chart.roots.length).toBeGreaterThanOrEqual(1);
+    expect(chart.issues.some((i) => /cycle/i.test(i.message))).toBe(true);
   });
 });

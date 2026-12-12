@@ -199,6 +199,8 @@ import type { ArtifactFrontmatter } from "./artifact.js";
 import type { ReputationProfileFrontmatter } from "./reputation.js";
 import type { DelegationContractFrontmatter } from "./contract.js";
 import type { ProjectFrontmatter, TaskFrontmatter } from "./project.js";
+import type { SwarmFrontmatter } from "./swarm.js";
+import type { OrganizationFrontmatter } from "./organization.js";
 
 /**
  * Union of all frontmatter types
@@ -216,7 +218,9 @@ export type AnyFrontmatter =
   | ReputationProfileFrontmatter
   | DelegationContractFrontmatter
   | ProjectFrontmatter
-  | TaskFrontmatter;
+  | TaskFrontmatter
+  | SwarmFrontmatter
+  | OrganizationFrontmatter;
 
 /**
  * A parsed AWP workspace file containing YAML frontmatter and markdown body.

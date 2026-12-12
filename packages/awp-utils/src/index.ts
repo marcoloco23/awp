@@ -32,7 +32,9 @@ export {
 
 // Frontmatter utilities
 export {
+  type ParsedDocument,
   parseDocument,
+  stringifyDocument,
   parseWorkspaceFile,
   serializeWorkspaceFile,
   writeWorkspaceFile,
@@ -48,6 +50,7 @@ export {
   getAgentDid,
   safeReadFile,
   getWorkspaceRoot,
+  getSocietiesRoot,
 } from "./workspace.js";
 
 // Graph utilities (dependency analysis)

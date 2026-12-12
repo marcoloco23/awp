@@ -1,6 +1,5 @@
 import { readFile, readdir, access } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import {
   PROJECTS_DIR,
   REPUTATION_DIR,
@@ -18,6 +17,8 @@ import {
   getOrgSummary,
   resolveCapabilities,
   validateOrgStructure,
+  parseDocument,
+  getSocietiesRoot,
 } from "@agent-workspace/utils";
 import type {
   IdentityFrontmatter,
@@ -74,7 +75,7 @@ async function fileExists(path: string): Promise<boolean> {
 async function parseFile<T>(filePath: string): Promise<{ frontmatter: T; body: string } | null> {
   try {
     const raw = await readFile(filePath, "utf-8");
-    const { data, content } = matter(raw);
+    const { data, content } = parseDocument(raw);
     return { frontmatter: data as T, body: content.trim() };
   } catch {
     return null;
@@ -476,11 +477,6 @@ const AGENT_COLORS = [
   "#f472b6",
 ];
 
-function getSocietiesRoot(): string {
-  if (process.env.AWP_SOCIETIES) return process.env.AWP_SOCIETIES;
-  return join(getRoot(), "..", "societies");
-}
-
 export async function listSocieties(statusFilter?: string): Promise<SocietySummary[]> {
   const root = getSocietiesRoot();
   let entries: string[];
@@ -596,9 +592,11 @@ export async function readSocietyDetail(societyId: string): Promise<SocietyDetai
       );
       const latest: ExperimentResult = JSON.parse(latestRaw);
       for (const agent of agents) {
-        const did = agent.did;
-        if (did && latest.finalReputations[did]) {
-          agent.reputation = latest.finalReputations[did];
+        const rep =
+          latest.finalReputations[agent.id] ??
+          (agent.did ? latest.finalReputations[agent.did] : undefined);
+        if (rep) {
+          agent.reputation = rep;
         }
       }
     } catch {
@@ -764,17 +762,24 @@ export function computeReputationTimeline(experiment: ExperimentResult): Reputat
   }
   points.push(initialPoint);
 
-  // Apply reputation changes cycle by cycle
+  // Apply reputation changes cycle by cycle, averaging per-dimension deltas per agent
   for (const cycle of experiment.cycles) {
+    const cycleDeltas = new Map<string, number[]>();
     for (const change of cycle.reputationChanges) {
-      // Update overall score: use newScore averaged across dimensions
-      // Since changes come per-dimension, accumulate by computing
-      // the average of final dimension scores for the agent
       const agentId = change.agentId;
       if (agentId in currentScores) {
-        // delta is per-dimension; approximate overall as shift
-        currentScores[agentId] += change.delta * 100;
+        const existing = cycleDeltas.get(agentId);
+        if (existing) {
+          existing.push(change.delta);
+        } else {
+          cycleDeltas.set(agentId, [change.delta]);
+        }
       }
+    }
+
+    for (const [agentId, deltas] of cycleDeltas) {
+      const avgDelta = deltas.reduce((sum, d) => sum + d, 0) / deltas.length;
+      currentScores[agentId] += avgDelta * 100;
     }
 
     const point: Record<string, number> = { cycle: cycle.cycleNumber + 1 };
@@ -816,7 +821,13 @@ export async function readOrgChart(): Promise<OrgChart> {
   const tree = buildOrgTree(orgs);
   const issues = validateOrgStructure(orgs);
 
-  const build = (id: string, depth: number): OrgUnitNode => {
+  const seenGlobal = new Set<string>();
+
+  const build = (id: string, depth: number, visited: Set<string>): OrgUnitNode => {
+    seenGlobal.add(id);
+    const nextVisited = new Set(visited);
+    nextVisited.add(id);
+
     const org = tree.byId.get(id)!;
     const summary = getOrgSummary(tree, id);
     const effective = resolveCapabilities(tree, id).effective;
@@ -837,7 +848,9 @@ export async function readOrgChart(): Promise<OrgChart> {
       overBudget: summary.budget.overBudget,
       exceededBudgetLines: summary.budget.exceededLines,
       depth,
-      children: (tree.childrenOf.get(id) ?? []).map((childId) => build(childId, depth + 1)),
+      children: (tree.childrenOf.get(id) ?? [])
+        .filter((childId) => !nextVisited.has(childId))
+        .map((childId) => build(childId, depth + 1, nextVisited)),
     };
   };
 
@@ -846,7 +859,16 @@ export async function readOrgChart(): Promise<OrgChart> {
   // nothing silently disappears from the view.
   const roots: OrgUnitNode[] = orgs
     .filter((org) => !org.parent || !tree.byId.has(org.parent))
-    .map((org) => build(org.id, 0));
+    .map((org) => build(org.id, 0, new Set()));
+
+  // Pure cycles (every unit in the cycle has a parent inside the cycle) have no
+  // natural root; render one entry point per disconnected cycle so nothing is
+  // silently dropped and recursion always terminates.
+  for (const org of orgs) {
+    if (!seenGlobal.has(org.id)) {
+      roots.push(build(org.id, 0, new Set()));
+    }
+  }
 
   return { unitCount: orgs.length, roots, issues };
 }

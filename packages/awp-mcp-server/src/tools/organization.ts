@@ -1,13 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, OGP_VERSION, ORGANIZATIONS_DIR, MANIFEST_PATH } from "@agent-workspace/core";
 import type { OrganizationFrontmatter, OrgKind } from "@agent-workspace/core";
 import {
   getWorkspaceRoot,
   parseDocument,
+  stringifyDocument,
   buildOrgTree,
   resolveCapabilities,
   rollupBudget,
@@ -58,7 +58,7 @@ async function loadAllOrganizations(root: string): Promise<OrganizationFrontmatt
       const raw = await readFile(join(orgsDir, f), "utf-8");
       const { data } = parseDocument(raw);
       if (data.type === "organization") {
-        orgs.push(data as OrganizationFrontmatter);
+        orgs.push(data as unknown as OrganizationFrontmatter);
       }
     } catch {
       /* skip unparseable */
@@ -182,7 +182,7 @@ export function registerOrganizationTools(server: McpServer): void {
       };
 
       const body = `\n# ${orgName}\n\n${mission}\n`;
-      await writeFile(filePath, matter.stringify(body, data), "utf-8");
+      await writeFile(filePath, stringifyDocument(body, data), "utf-8");
 
       // Keep the parent's denormalized children[] in sync.
       if (parentId) {
@@ -194,7 +194,7 @@ export function registerOrganizationTools(server: McpServer): void {
           if (!children.includes(`org:${slug}`)) {
             children.push(`org:${slug}`);
             parsed.data.children = children;
-            await writeFile(parentPath, matter.stringify(parsed.content, parsed.data), "utf-8");
+            await writeFile(parentPath, stringifyDocument(parsed.content, parsed.data), "utf-8");
           }
         } catch {
           warnings.push(`Could not update parent "${parentId}" children[].`);
@@ -363,7 +363,7 @@ export function registerOrganizationTools(server: McpServer): void {
 
       if (changes.length === 0) return ok("No changes specified.");
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`Updated organization "${slug}": ${changes.join(", ")}`);
     },
   );
@@ -410,7 +410,7 @@ export function registerOrganizationTools(server: McpServer): void {
       members.push(member);
       parsed.data.members = members;
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`Added member ${repSlug} (${role}) to organization "${slug}"`);
     },
   );
@@ -444,7 +444,7 @@ export function registerOrganizationTools(server: McpServer): void {
       }
       parsed.data.members = filtered;
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`Removed member ${did} from organization "${slug}"`);
     },
   );
@@ -494,7 +494,7 @@ export function registerOrganizationTools(server: McpServer): void {
       capabilities.push(capability);
       parsed.data.capabilities = capabilities;
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`Granted capability "${name}" to organization "${slug}"`);
     },
   );
@@ -528,7 +528,7 @@ export function registerOrganizationTools(server: McpServer): void {
       }
 
       parsed.data.capabilities = remaining;
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`Revoked capability "${name}" from organization "${slug}"`);
     },
   );
@@ -631,7 +631,7 @@ export function registerOrganizationTools(server: McpServer): void {
       if (period ?? existing.period) budget.period = period ?? existing.period;
       parsed.data.budget = budget;
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(
         JSON.stringify({ updated: `organizations/${slug}.md`, budget }, null, 2),
       );
@@ -678,7 +678,7 @@ export function registerOrganizationTools(server: McpServer): void {
       if (cr !== undefined) authority.canRecruit = cr;
 
       parsed.data.spawnAuthority = authority;
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(JSON.stringify({ updated: `organizations/${slug}.md`, spawnAuthority: authority }, null, 2));
     },
   );
@@ -725,7 +725,7 @@ export function registerOrganizationTools(server: McpServer): void {
       }
 
       parsed.data.escalation = escalation;
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(JSON.stringify({ updated: `organizations/${slug}.md`, escalation }, null, 2));
     },
   );
@@ -765,7 +765,7 @@ export function registerOrganizationTools(server: McpServer): void {
       const existed = kpis.some((k) => k.name === name);
       parsed.data.kpis = [...kpis.filter((k) => k.name !== name), kpi];
 
-      await writeFile(filePath, matter.stringify(parsed.content, parsed.data), "utf-8");
+      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
       return ok(`${existed ? "Updated" : "Added"} KPI "${name}" on organization "${slug}"`);
     },
   );

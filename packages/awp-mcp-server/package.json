@@ -30,7 +30,7 @@
     "a2a"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -49,7 +49,6 @@
     "@modelcontextprotocol/sdk": "^1.0.0",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
-    "gray-matter": "^4.0.3",
     "zod": "^4.3.6"
   },
   "devDependencies": {

@@ -36,10 +36,10 @@
     "coordination"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
-    "copy-schemas": "cp -r ../../spec/schemas/* ./schemas/",
+    "copy-schemas": "node scripts/sync-schemas.mjs",
     "prebuild": "npm run copy-schemas",
     "build": "tsc",
     "dev": "tsc --watch",

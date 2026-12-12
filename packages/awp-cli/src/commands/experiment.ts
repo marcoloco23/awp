@@ -6,7 +6,8 @@
 
 import { resolve, join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
-import { SOCIETIES_DIR, compareExperiments } from "@agent-workspace/agent";
+import { compareExperiments } from "@agent-workspace/agent";
+import { getSocietiesRoot } from "@agent-workspace/utils";
 import type { ExperimentResult } from "@agent-workspace/agent";
 
 /**
@@ -23,7 +24,7 @@ export async function experimentSocietyCreateCommand(options: {
   const manifestoPath = resolve(options.manifesto);
   const numAgents = parseInt(options.agents, 10);
   const seed = options.seed ? parseInt(options.seed, 10) : undefined;
-  const outputDir = options.output || SOCIETIES_DIR;
+  const outputDir = options.output || getSocietiesRoot();
 
   if (isNaN(numAgents) || numAgents < 1) {
     console.error("Error: --agents must be a positive integer");
@@ -70,7 +71,6 @@ export async function experimentRunCommand(options: {
     AnthropicAgent,
     ExperimentOrchestrator,
     MetricsCollector,
-    SOCIETIES_DIR,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_ANTHROPIC_MODEL,
     PROVIDERS,
@@ -95,7 +95,7 @@ export async function experimentRunCommand(options: {
 
   try {
     // Load society
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     const society = await manager.loadSociety(options.society);
 
     console.log(`Loaded society: ${society.id}`);
@@ -180,10 +180,10 @@ export async function experimentCycleCommand(options: {
  * awp experiment list
  */
 export async function experimentListCommand(): Promise<void> {
-  const { SocietyManager, SOCIETIES_DIR } = await import("@agent-workspace/agent");
+  const { SocietyManager } = await import("@agent-workspace/agent");
 
   try {
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     const societies = await manager.listSocieties();
 
     if (societies.length === 0) {
@@ -210,10 +210,10 @@ export async function experimentListCommand(): Promise<void> {
  * awp experiment show <society>
  */
 export async function experimentShowCommand(societyId: string): Promise<void> {
-  const { SocietyManager, SOCIETIES_DIR } = await import("@agent-workspace/agent");
+  const { SocietyManager } = await import("@agent-workspace/agent");
 
   try {
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     const society = await manager.loadSociety(societyId);
 
     console.log(`Society: ${society.id}`);
@@ -264,10 +264,10 @@ export async function experimentShowCommand(societyId: string): Promise<void> {
  * awp society pause <id>
  */
 export async function societyPauseCommand(societyId: string): Promise<void> {
-  const { SocietyManager, SOCIETIES_DIR } = await import("@agent-workspace/agent");
+  const { SocietyManager } = await import("@agent-workspace/agent");
 
   try {
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     await manager.pauseSociety(societyId);
     console.log(`Society paused: ${societyId}`);
   } catch (error) {
@@ -280,10 +280,10 @@ export async function societyPauseCommand(societyId: string): Promise<void> {
  * awp society archive <id>
  */
 export async function societyArchiveCommand(societyId: string): Promise<void> {
-  const { SocietyManager, SOCIETIES_DIR } = await import("@agent-workspace/agent");
+  const { SocietyManager } = await import("@agent-workspace/agent");
 
   try {
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     await manager.archiveSociety(societyId);
     console.log(`Society archived: ${societyId}`);
   } catch (error) {
@@ -296,10 +296,10 @@ export async function societyArchiveCommand(societyId: string): Promise<void> {
  * awp society resume <id>
  */
 export async function societyResumeCommand(societyId: string): Promise<void> {
-  const { SocietyManager, SOCIETIES_DIR } = await import("@agent-workspace/agent");
+  const { SocietyManager } = await import("@agent-workspace/agent");
 
   try {
-    const manager = new SocietyManager(SOCIETIES_DIR);
+    const manager = new SocietyManager(getSocietiesRoot());
     await manager.resumeSociety(societyId);
     console.log(`Society resumed: ${societyId}`);
   } catch (error) {
@@ -321,13 +321,13 @@ async function loadExperimentResult(pathOrId: string): Promise<ExperimentResult>
   if (pathOrId.includes(":")) {
     // Format: society-id:experiment-id
     const [societyId, expId] = pathOrId.split(":");
-    fullPath = join(SOCIETIES_DIR, societyId, "metrics", `${expId}.json`);
+    fullPath = join(getSocietiesRoot(), societyId, "metrics", `${expId}.json`);
   } else if (pathOrId.endsWith(".json")) {
     // Full path to JSON file
     fullPath = resolve(pathOrId);
   } else {
     // Assume it's a society ID - find the latest experiment
-    const metricsDir = join(SOCIETIES_DIR, pathOrId, "metrics");
+    const metricsDir = join(getSocietiesRoot(), pathOrId, "metrics");
     const files = await readdir(metricsDir);
     const resultFiles = files.filter((f) => f.endsWith(".json")).sort();
     if (resultFiles.length === 0) {

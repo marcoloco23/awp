@@ -26,6 +26,21 @@ describe("validateFrontmatter", () => {
     expect(r.valid).toBe(false);
     expect(r.errors.length).toBeGreaterThan(0);
   });
+
+  it("validates Draft 2020-12 schemas repeatedly with $schema and $id preserved", async () => {
+    const validIdentity = {
+      awp: "0.4.0",
+      type: "identity",
+      name: "Test Agent",
+      created: "2026-01-01T00:00:00.000Z",
+    };
+
+    const first = await validateFrontmatter("identity", validIdentity);
+    const second = await validateFrontmatter("identity", validIdentity);
+
+    expect(first).toEqual({ valid: true, errors: [] });
+    expect(second).toEqual({ valid: true, errors: [] });
+  });
 });
 
 describe("validateManifest", () => {

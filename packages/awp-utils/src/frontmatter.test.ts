@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   parseDocument,
+  stringifyDocument,
   parseWorkspaceFile,
   serializeWorkspaceFile,
   writeWorkspaceFile,
@@ -83,10 +84,35 @@ describe("parseDocument (cache safety)", () => {
     expect(second.data.extra).toBeUndefined();
   });
 
-  it("parses frontmatter and body like gray-matter", () => {
+  it("parses frontmatter and body cleanly", () => {
     const { data, content } = parseDocument(`---\ntype: x\nn: 2\n---\n\n# Hi\n`);
     expect(data).toEqual({ type: "x", n: 2 });
     expect(content.trim()).toBe("# Hi");
+  });
+
+  it("handles empty frontmatter, CRLF line endings, BOM, and body horizontal rules", () => {
+    expect(parseDocument("---\n---\nBody").data).toEqual({});
+    expect(parseDocument("---\n---\nBody").content).toBe("Body");
+
+    const crlf = "\uFEFF---\r\ntype: test\r\n---\r\nLine 1\r\n---\r\nLine 2\r\n";
+    const parsed = parseDocument(crlf);
+    expect(parsed.data).toEqual({ type: "test" });
+    expect(parsed.content).toContain("Line 1");
+    expect(parsed.content).toContain("Line 2");
+  });
+
+  it("round-trips via stringifyDocument without leaking mutations", () => {
+    const raw = stringifyDocument("\n# Body\n", {
+      type: "test",
+      nested: { list: [1, 2] },
+      ignored: undefined,
+    });
+    const first = parseDocument(raw);
+    ((first.data.nested as { list: number[] }).list).push(3);
+
+    const second = parseDocument(raw);
+    expect((second.data.nested as { list: number[] }).list).toEqual([1, 2]);
+    expect(second.data.ignored).toBeUndefined();
   });
 });
 

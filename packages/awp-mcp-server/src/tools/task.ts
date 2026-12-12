@@ -1,12 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, CDP_VERSION, PROJECTS_DIR } from "@agent-workspace/core";
 import {
   getWorkspaceRoot,
   parseDocument,
+  stringifyDocument,
   getAgentDid,
   analyzeGraph,
   getTaskSlug,
@@ -125,12 +125,12 @@ export function registerTaskTools(server: McpServer): void {
       if (tags?.length) data.tags = tags;
 
       const body = `\n# ${taskTitle}\n\n`;
-      const output = matter.stringify(body, data);
+      const output = stringifyDocument(body, data);
       await writeFile(taskPath, output, "utf-8");
 
       // Update project counts
       projData.data.taskCount = ((projData.data.taskCount as number) || 0) + 1;
-      const projOutput = matter.stringify(projData.content, projData.data);
+      const projOutput = stringifyDocument(projData.content, projData.data);
       await writeFile(projPath, projOutput, "utf-8");
 
       return {
@@ -201,7 +201,7 @@ export function registerTaskTools(server: McpServer): void {
       taskData.data.lastModified = now;
       taskData.data.modifiedBy = did;
 
-      const output = matter.stringify(taskData.content, taskData.data);
+      const output = stringifyDocument(taskData.content, taskData.data);
       await writeFile(taskPath, output, "utf-8");
 
       // Update project counts if status changed
@@ -235,7 +235,7 @@ export function registerTaskTools(server: McpServer): void {
 
           projData.data.taskCount = taskCount;
           projData.data.completedCount = completedCount;
-          const projOutput = matter.stringify(projData.content, projData.data);
+          const projOutput = stringifyDocument(projData.content, projData.data);
           await writeFile(projPath, projOutput, "utf-8");
         } catch {
           /* project not found */

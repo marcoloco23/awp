@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { BaseAgent } from "./base-agent.js";
 import type { AgentTask, TaskResult } from "./types.js";
 
@@ -37,7 +37,7 @@ async function makeWorkspace(agentDid = "did:awp:test"): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("You are a test agent.", {
+    stringifyDocument("You are a test agent.", {
       awp: "1.0.0",
       type: "identity",
       name: "Test Bot",
@@ -47,7 +47,7 @@ async function makeWorkspace(agentDid = "did:awp:test"): Promise<string> {
   );
   await writeFile(
     join(dir, "SOUL.md"),
-    matter.stringify("Be accurate.", { awp: "1.0.0", type: "soul" }),
+    stringifyDocument("Be accurate.", { awp: "1.0.0", type: "soul" }),
   );
   return dir;
 }
@@ -102,7 +102,7 @@ describe("BaseAgent.getReputation", () => {
     const now = new Date().toISOString();
     await writeFile(
       join(ws, "reputation", "self.md"),
-      matter.stringify("\n# Profile\n", {
+      stringifyDocument("\n# Profile\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "reputation-profile",

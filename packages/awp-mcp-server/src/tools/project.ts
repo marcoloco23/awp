@@ -1,11 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, CDP_VERSION, PROJECTS_DIR } from "@agent-workspace/core";
-import { getWorkspaceRoot,
-  parseDocument, getAgentDid } from "@agent-workspace/utils";
+import {
+  getWorkspaceRoot,
+  parseDocument,
+  stringifyDocument,
+  getAgentDid,
+} from "@agent-workspace/utils";
 
 /**
  * Check if a file exists at the given path.
@@ -76,7 +79,7 @@ export function registerProjectTools(server: McpServer): void {
       if (tags?.length) data.tags = tags;
 
       const body = `\n# ${projectTitle}\n\n`;
-      const output = matter.stringify(body, data);
+      const output = stringifyDocument(body, data);
       await writeFile(filePath, output, "utf-8");
 
       return {

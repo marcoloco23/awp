@@ -7,9 +7,8 @@
 
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { MANIFEST_PATH, ARTIFACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import { atomicWriteFile, withFileLock, loadJsonFile } from "@agent-workspace/utils";
+import { atomicWriteFile, withFileLock, loadJsonFile, parseDocument } from "@agent-workspace/utils";
 import type {
   SyncTransport,
   SyncRemote,
@@ -64,7 +63,7 @@ export class LocalFsTransport implements SyncTransport {
 
       try {
         const raw = await readFile(join(artifactsDir, file), "utf-8");
-        const { data } = matter(raw);
+        const { data } = parseDocument(raw);
 
         // Apply tag filter
         if (filter?.tags && filter.tags.length > 0) {
@@ -98,7 +97,7 @@ export class LocalFsTransport implements SyncTransport {
   ): Promise<{ frontmatter: Record<string, unknown>; content: string; raw: string }> {
     const filePath = join(this.remotePath, ARTIFACTS_DIR, `${slug}.md`);
     const raw = await readFile(filePath, "utf-8");
-    const { data, content } = matter(raw);
+    const { data, content } = parseDocument(raw);
     return { frontmatter: data, content, raw };
   }
 
@@ -136,7 +135,7 @@ export class LocalFsTransport implements SyncTransport {
 
       try {
         const raw = await readFile(join(repDir, file), "utf-8");
-        const { data } = matter(raw);
+        const { data } = parseDocument(raw);
 
         const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
         const subjectDid = data.agentDid as string;

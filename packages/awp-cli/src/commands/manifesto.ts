@@ -6,7 +6,7 @@
 
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
-import matter from "gray-matter";
+import { parseDocument } from "@agent-workspace/utils";
 
 /** Required fields in a manifesto */
 const REQUIRED_FIELDS = [
@@ -30,7 +30,7 @@ export async function manifestoValidateCommand(path: string): Promise<void> {
 
   try {
     const raw = await readFile(manifestoPath, "utf-8");
-    const { data } = matter(raw);
+    const { data } = parseDocument(raw);
 
     const errors: string[] = [];
 
@@ -125,7 +125,7 @@ export async function manifestoShowCommand(path: string): Promise<void> {
 
   try {
     const raw = await readFile(manifestoPath, "utf-8");
-    const { data, content } = matter(raw);
+    const { data, content } = parseDocument(raw);
 
     console.log("═══════════════════════════════════════════════════════════════");
     console.log(`  MANIFESTO: ${data.name || "Untitled"}`);
@@ -263,8 +263,8 @@ export async function manifestoDiffCommand(path1: string, path2: string): Promis
   try {
     const raw1 = await readFile(manifestoPath1, "utf-8");
     const raw2 = await readFile(manifestoPath2, "utf-8");
-    const { data: data1 } = matter(raw1);
-    const { data: data2 } = matter(raw2);
+    const { data: data1 } = parseDocument(raw1);
+    const { data: data2 } = parseDocument(raw2);
 
     const name1 = (data1.name as string) || "Manifesto A";
     const name2 = (data2.name as string) || "Manifesto B";

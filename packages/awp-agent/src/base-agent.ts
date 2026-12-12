@@ -7,11 +7,11 @@
 
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { REPUTATION_DIR } from "@agent-workspace/core";
 import {
   getAgentDid as getAgentDidFromWorkspace,
   computeDecayedScore,
+  parseDocument,
 } from "@agent-workspace/utils";
 import type { ReputationDimension } from "@agent-workspace/core";
 import type { AgentAdapter, AgentTask, TaskResult, AgentReputation, ManifestoConfig } from "./types.js";
@@ -71,7 +71,7 @@ export abstract class BaseAgent implements AgentAdapter {
       for (const f of files.filter((f) => f.endsWith(".md"))) {
         try {
           const raw = await readFile(join(repDir, f), "utf-8");
-          const { data } = matter(raw);
+          const { data } = parseDocument(raw);
 
           if (data.agentDid === did) {
             const dimensions = (data.dimensions as Record<string, ReputationDimension>) || {};
@@ -117,7 +117,7 @@ export abstract class BaseAgent implements AgentAdapter {
     try {
       const identityPath = join(this.workspace, "IDENTITY.md");
       const raw = await readFile(identityPath, "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
 
       return {
         name: (data.name as string) || this.id,
@@ -138,7 +138,7 @@ export abstract class BaseAgent implements AgentAdapter {
 
     try {
       const identityRaw = await readFile(join(this.workspace, "IDENTITY.md"), "utf-8");
-      const { content } = matter(identityRaw);
+      const { content } = parseDocument(identityRaw);
       identity = content.trim();
     } catch {
       identity = `You are agent ${this.id}.`;
@@ -146,7 +146,7 @@ export abstract class BaseAgent implements AgentAdapter {
 
     try {
       const soulRaw = await readFile(join(this.workspace, "SOUL.md"), "utf-8");
-      const { content } = matter(soulRaw);
+      const { content } = parseDocument(soulRaw);
       soul = content.trim();
     } catch {
       // No soul file

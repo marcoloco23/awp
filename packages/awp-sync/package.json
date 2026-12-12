@@ -30,7 +30,7 @@
     "federation"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -44,7 +44,6 @@
   "dependencies": {
     "@agent-workspace/core": "*",
     "@agent-workspace/utils": "*",
-    "gray-matter": "^4.0.3",
     "simple-git": "^3.27.0"
   },
   "devDependencies": {

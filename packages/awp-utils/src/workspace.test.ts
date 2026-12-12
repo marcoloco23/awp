@@ -9,6 +9,7 @@ import {
   getAgentDid,
   safeReadFile,
   getWorkspaceRoot,
+  getSocietiesRoot,
 } from "./workspace.js";
 
 async function makeWorkspace(): Promise<string> {
@@ -135,5 +136,28 @@ describe("getWorkspaceRoot", () => {
     vi.stubEnv("AWP_WORKSPACE", "");
     expect(getWorkspaceRoot()).toBe(process.cwd());
     vi.unstubAllEnvs();
+  });
+});
+
+describe("getSocietiesRoot", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("prefers AWP_SOCIETIES when set", () => {
+    vi.stubEnv("AWP_SOCIETIES", "/custom/societies");
+    vi.stubEnv("AWP_WORKSPACE", "/ignored/workspace");
+    expect(getSocietiesRoot()).toBe("/custom/societies");
+  });
+
+  it("uses explicit workspaceRoot when AWP_SOCIETIES is unset", () => {
+    vi.stubEnv("AWP_SOCIETIES", "");
+    expect(getSocietiesRoot("/explicit/ws")).toBe(join("/explicit/ws", "societies"));
+  });
+
+  it("defaults to <AWP_WORKSPACE>/societies when AWP_SOCIETIES is unset", () => {
+    vi.stubEnv("AWP_SOCIETIES", "");
+    vi.stubEnv("AWP_WORKSPACE", "/my/workspace");
+    expect(getSocietiesRoot()).toBe(join("/my/workspace", "societies"));
   });
 });

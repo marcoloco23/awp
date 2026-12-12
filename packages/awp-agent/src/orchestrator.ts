@@ -7,9 +7,15 @@
 
 import { readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { AWP_VERSION, RDP_VERSION, CONTRACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import { updateDimension, atomicWriteFile, withFileLock, safeWriteJson } from "@agent-workspace/utils";
+import {
+  updateDimension,
+  atomicWriteFile,
+  withFileLock,
+  safeWriteJson,
+  parseDocument,
+  stringifyDocument,
+} from "@agent-workspace/utils";
 import type { ReputationDimension, ReputationSignal } from "@agent-workspace/core";
 import type {
   AgentAdapter,
@@ -115,19 +121,38 @@ export class ExperimentOrchestrator {
 
     this.metrics.startCycle(reputations);
 
-    // Generate contracts for this cycle
+    // Plan contract slots and assign them to agents BEFORE writing contract files
+    // so each contract is persisted in its assigned delegate's workspace.
     const taskBudget = Math.min(this.manifesto.constraints.taskBudgetPerCycle, this.agents.length);
-    const contractsCreated: string[] = [];
+    const plannedContracts = Array.from({ length: taskBudget }, (_, i) => {
+      const slug = `cycle-${cycleNumber}-task-${i}`;
+      return { index: i, slug, id: `contract:${slug}` };
+    });
 
-    for (let i = 0; i < taskBudget; i++) {
-      const contract = await this.generateContract(cycleNumber, i);
+    // Assign contracts to agents based on reputation
+    const assignments = this.assignContracts(
+      plannedContracts.map((c) => c.id),
+      reputations
+    );
+
+    const assignedAgentByContract = new Map<string, AgentAdapter>();
+    for (const [agentId, contractIds] of Object.entries(assignments)) {
+      const agent = this.agents.find((a) => a.id === agentId);
+      if (!agent) continue;
+      for (const contractId of contractIds) {
+        assignedAgentByContract.set(contractId, agent);
+      }
+    }
+
+    const contractsCreated: string[] = [];
+    for (const planned of plannedContracts) {
+      const assignedAgent = assignedAgentByContract.get(planned.id);
+      if (!assignedAgent) continue;
+      const contract = await this.generateContract(cycleNumber, planned.index, assignedAgent);
       contractsCreated.push(contract.id);
     }
 
     console.log(`Created ${contractsCreated.length} contracts`);
-
-    // Assign contracts to agents based on reputation
-    const assignments = this.assignContracts(contractsCreated, reputations);
 
     // Execute tasks
     for (const [agentId, contractIds] of Object.entries(assignments)) {
@@ -220,11 +245,12 @@ export class ExperimentOrchestrator {
   }
 
   /**
-   * Generate a contract for an agent.
+   * Generate a contract for an assigned delegate agent.
    */
   private async generateContract(
     cycleNumber: number,
-    taskIndex: number
+    taskIndex: number,
+    delegate: AgentAdapter
   ): Promise<{ id: string; slug: string }> {
     // Pick a random template
     const template = TASK_TEMPLATES[Math.floor(this.random() * TASK_TEMPLATES.length)];
@@ -246,16 +272,14 @@ export class ExperimentOrchestrator {
     const contractId = `contract:${slug}`;
     const now = new Date().toISOString();
 
-    // Pick a random delegator and delegate
-    const delegatorIdx = Math.floor(this.random() * this.agents.length);
-    const delegateIdx =
-      (delegatorIdx + 1 + Math.floor(this.random() * (this.agents.length - 1))) %
-      this.agents.length;
+    // Pick a delegator distinct from the assigned delegate when possible
+    const otherAgents = this.agents.filter((a) => a.id !== delegate.id);
+    const delegator =
+      otherAgents.length > 0
+        ? otherAgents[Math.floor(this.random() * otherAgents.length)]
+        : delegate;
 
-    const delegator = this.agents[delegatorIdx];
-    const delegate = this.agents[delegateIdx];
-
-    // Create contract in delegate's workspace
+    // Create contract in the assigned delegate's workspace
     const contractDir = join(delegate.workspace, CONTRACTS_DIR);
     await mkdir(contractDir, { recursive: true });
 
@@ -291,7 +315,7 @@ Active — awaiting completion.
 
     await atomicWriteFile(
       join(contractDir, `${slug}.md`),
-      matter.stringify(contractContent, contractFrontmatter)
+      stringifyDocument(contractContent, contractFrontmatter)
     );
 
     return { id: contractId, slug };
@@ -389,7 +413,7 @@ Active — awaiting completion.
 
     try {
       const raw = await readFile(contractPath, "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
       return (data.task as { description: string })?.description || "Complete the assigned task";
     } catch {
       return "Complete the assigned task";
@@ -545,7 +569,7 @@ Active — awaiting completion.
     try {
       await withFileLock(repFile, async () => {
         const raw = await readFile(repFile, "utf-8");
-        const { data, content } = matter(raw);
+        const { data, content } = parseDocument(raw);
         const dimensions = (data.dimensions as Record<string, ReputationDimension>) || {};
         const signals = (data.signals as ReputationSignal[]) || [];
 
@@ -575,7 +599,7 @@ Active — awaiting completion.
         data.signals = signals;
         data.lastUpdated = nowIso;
 
-        await atomicWriteFile(repFile, matter.stringify(content, data));
+        await atomicWriteFile(repFile, stringifyDocument(content, data));
       });
     } catch {
       // Reputation file doesn't exist — skip
@@ -610,7 +634,7 @@ Active — awaiting completion.
     try {
       await withFileLock(repFile, async () => {
         const raw = await readFile(repFile, "utf-8");
-        const { data, content } = matter(raw);
+        const { data, content } = parseDocument(raw);
         const dims = (data.dimensions as Record<string, ReputationDimension>) || {};
         const signals = (data.signals as ReputationSignal[]) || [];
 
@@ -641,7 +665,7 @@ Active — awaiting completion.
         data.signals = signals;
         data.lastUpdated = nowIso;
 
-        await atomicWriteFile(repFile, matter.stringify(content, data));
+        await atomicWriteFile(repFile, stringifyDocument(content, data));
       });
     } catch {
       // Reputation file doesn't exist — skip

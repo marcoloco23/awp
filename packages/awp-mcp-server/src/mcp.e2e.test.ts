@@ -10,7 +10,7 @@ import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -36,7 +36,7 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Identity\n", {
+    stringifyDocument("\n# Identity\n", {
       awp: "1.0.0",
       type: "identity",
       name: "Test Agent",
@@ -45,11 +45,11 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "SOUL.md"),
-    matter.stringify("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["x"] }),
+    stringifyDocument("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["x"] }),
   );
   await writeFile(
     join(dir, "USER.md"),
-    matter.stringify("\n# User\n", { awp: "1.0.0", type: "user", name: "User" }),
+    stringifyDocument("\n# User\n", { awp: "1.0.0", type: "user", name: "User" }),
   );
   return dir;
 }

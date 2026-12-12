@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -87,11 +88,16 @@ export const FILE_TYPE_MAP: Record<string, string> = {
   organization: "organizations/",
 };
 
+const BUNDLED_SCHEMAS_DIR = join(__dirname, "..", "schemas");
+const SPEC_SCHEMAS_DIR = join(__dirname, "..", "..", "..", "spec", "schemas");
+
 /**
  * Absolute path to the schemas directory bundled with @agent-workspace/core.
- * Works in monorepo (dev) and when installed from npm.
+ * Works in monorepo (dev, even prior to build) and when installed from npm.
  */
-export const SCHEMAS_DIR = join(__dirname, "..", "schemas");
+export const SCHEMAS_DIR = existsSync(BUNDLED_SCHEMAS_DIR)
+  ? BUNDLED_SCHEMAS_DIR
+  : SPEC_SCHEMAS_DIR;
 
 /**
  * Resolve absolute path to a specific schema file.

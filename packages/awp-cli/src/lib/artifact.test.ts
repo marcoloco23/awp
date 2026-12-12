@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { validateSlug, idFromSlug, slugFromId, slugToPath, loadArtifact, listArtifacts } from "./artifact.js";
 
 describe("artifact utilities", () => {
@@ -63,7 +63,7 @@ describe("loadArtifact + listArtifacts (against a tmpdir workspace)", () => {
 
   function buildArtifact(slug: string, version = 1): string {
     const now = new Date().toISOString();
-    return matter.stringify(`\n# ${slug}\n`, {
+    return stringifyDocument(`\n# ${slug}\n`, {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -99,7 +99,7 @@ describe("loadArtifact + listArtifacts (against a tmpdir workspace)", () => {
     await writeFile(join(root, "artifacts", "b.md"), buildArtifact("b"));
     await writeFile(
       join(root, "artifacts", "note.md"),
-      matter.stringify("# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" }),
     );
     await writeFile(join(root, "artifacts", "broken.md"), "not valid yaml ---\n");
     const list = await listArtifacts(root);

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { AWP_TOOLS, executeToolCall } from "./tools.js";
 
 async function makeWorkspace(): Promise<string> {
@@ -98,7 +98,7 @@ describe("executeToolCall", () => {
     const now = new Date().toISOString();
     await writeFile(
       join(ws, "contracts", "c1.md"),
-      matter.stringify("\n# Contract\n", {
+      stringifyDocument("\n# Contract\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "delegation-contract",

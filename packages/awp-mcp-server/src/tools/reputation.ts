@@ -1,13 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
 import type { ReputationDimension } from "@agent-workspace/core";
 import {
   getWorkspaceRoot,
   parseDocument,
+  stringifyDocument,
   getAgentDid,
   computeDecayedScore,
   updateDimension,
@@ -225,7 +225,7 @@ export function registerReputationTools(server: McpServer): void {
         dimensions[dim] = updateDimension(dimensions[dim], score, now);
       }
 
-      const output = matter.stringify(fileData.content, fileData.data);
+      const output = stringifyDocument(fileData.content, fileData.data);
       await writeFile(filePath, output, "utf-8");
 
       return {

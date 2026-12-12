@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdir, writeFile, rm, access } from "node:fs/promises";
+import { mkdir, writeFile, readFile, rm, access } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { parseDocument, stringifyDocument } from "@agent-workspace/utils";
 import { ExperimentOrchestrator } from "./orchestrator.js";
 import { MetricsCollector } from "./metrics.js";
+import { executeToolCall } from "./tools.js";
 import type {
   AgentAdapter,
   AgentTask,
@@ -68,7 +69,7 @@ async function makeAgentWorkspace(did: string): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Bot\n", { awp: "1.0.0", type: "identity", name: did, did }),
+    stringifyDocument("\n# Bot\n", { awp: "1.0.0", type: "identity", name: did, did }),
   );
   await mkdir(join(dir, "contracts"), { recursive: true });
   await mkdir(join(dir, "reputation"), { recursive: true });
@@ -162,5 +163,70 @@ describe("ExperimentOrchestrator", () => {
     const c2 = await orch2.runCycle();
 
     expect(c1.contractsCreated).toEqual(c2.contractsCreated);
+  });
+
+  it("routes each contract file to the assigned agent workspace so accept/complete never hit ENOENT", async () => {
+    const observedTasks: Array<{ agentId: string; workspace: string; task: AgentTask }> = [];
+
+    class ContractLifecycleAgent extends FakeAgent {
+      override async executeTask(task: AgentTask): Promise<TaskResult> {
+        observedTasks.push({ agentId: this.id, workspace: this.workspace, task });
+        const slug = task.contractId.replace("contract:", "");
+        const acceptRes = await executeToolCall(this.workspace, "awp_contract_accept", { slug });
+        expect(acceptRes.isError).toBeFalsy();
+        const completeRes = await executeToolCall(this.workspace, "awp_contract_complete", {
+          slug,
+          outputSlug: `out-${slug}`,
+          message: "Completed",
+        });
+        expect(completeRes.isError).toBeFalsy();
+
+        return {
+          success: true,
+          output: `completed ${task.contractId}`,
+          toolCalls: [
+            { id: "tc-1", name: "awp_contract_accept", arguments: { slug } },
+            { id: "tc-2", name: "awp_contract_complete", arguments: { slug } },
+          ],
+          tokens: { input: 100, output: 50 },
+          durationMs: 10,
+        };
+      }
+    }
+
+    const wsC = await makeAgentWorkspace("did:awp:c");
+    try {
+      const agents = [
+        new ContractLifecycleAgent("agent-a", wsA, "did:awp:a"),
+        new ContractLifecycleAgent("agent-b", wsB, "did:awp:b"),
+        new ContractLifecycleAgent("agent-c", wsC, "did:awp:c"),
+      ];
+      const threeAgentManifesto: ManifestoConfig = {
+        ...manifesto,
+        constraints: { ...manifesto.constraints, taskBudgetPerCycle: 3 },
+      };
+      const orch = new ExperimentOrchestrator(
+        threeAgentManifesto,
+        agents,
+        new MetricsCollector(),
+        society,
+        123
+      );
+
+      await orch.runExperiment(3);
+
+      expect(observedTasks).toHaveLength(9);
+      for (const { agentId, workspace, task } of observedTasks) {
+        expect(task.description).not.toBe("Complete the assigned task");
+        const slug = task.contractId.replace("contract:", "");
+        const raw = await readFile(join(workspace, "contracts", `${slug}.md`), "utf-8");
+        const { data } = parseDocument(raw);
+        expect(data.delegateSlug).toBe(agentId);
+        expect(data.status).toBe("completed");
+        expect((data.task as { description: string }).description).toBe(task.description);
+      }
+    } finally {
+      await rm(wsC, { recursive: true, force: true });
+    }
   });
 });

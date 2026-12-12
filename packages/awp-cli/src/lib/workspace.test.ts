@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { generateWorkspaceId, createDefaultManifest, inspectWorkspace } from "./workspace.js";
 import { AWP_VERSION } from "@agent-workspace/core";
 
@@ -75,8 +75,8 @@ describe("inspectWorkspace", () => {
 
   it("reports required files as present + valid when frontmatter is correct", async () => {
     await setup({
-      "IDENTITY.md": matter.stringify("\n# Id\n", { awp: AWP_VERSION, type: "identity" }),
-      "SOUL.md": matter.stringify("\n# Soul\n", { awp: AWP_VERSION, type: "soul" }),
+      "IDENTITY.md": stringifyDocument("\n# Id\n", { awp: AWP_VERSION, type: "identity" }),
+      "SOUL.md": stringifyDocument("\n# Soul\n", { awp: AWP_VERSION, type: "soul" }),
     });
     const info = await inspectWorkspace(root);
     expect(info.root).toBe(root);

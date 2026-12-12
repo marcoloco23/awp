@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import {
   validateSlug,
   slugToProfilePath,
@@ -164,7 +164,7 @@ describe("loadProfile + listProfiles", () => {
 
   function buildProfile(slug: string): string {
     const now = new Date().toISOString();
-    return matter.stringify(`\n# Profile\n`, {
+    return stringifyDocument(`\n# Profile\n`, {
       awp: "1.0.0",
       rdp: "1.0.0",
       type: "reputation-profile",
@@ -197,7 +197,7 @@ describe("loadProfile + listProfiles", () => {
     await writeFile(join(root, "reputation", "alice.md"), buildProfile("alice"));
     await writeFile(
       join(root, "reputation", "note.md"),
-      matter.stringify("# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" }),
     );
     await writeFile(join(root, "reputation", "broken.md"), "not yaml ---\n");
     const list = await listProfiles(root);

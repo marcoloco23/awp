@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { parseDocument, stringifyDocument } from "@agent-workspace/utils";
 import {
   validateSlug,
   slugToContractPath,
@@ -34,7 +34,7 @@ function buildContract(slug: string, overrides: Partial<DelegationContractFrontm
     evaluation: { criteria: { accuracy: 0.6, clarity: 0.4 }, result: null },
     ...overrides,
   };
-  return matter.stringify("\n# Contract\n", fm as unknown as Record<string, unknown>);
+  return stringifyDocument("\n# Contract\n", fm as unknown as Record<string, unknown>);
 }
 
 describe("validateSlug", () => {
@@ -96,7 +96,7 @@ describe("listContracts", () => {
     // Non-contract file should be skipped
     await writeFile(
       join(root, "contracts", "note.md"),
-      matter.stringify("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
     );
     const list = await listContracts(root);
     expect(list.map((c) => c.frontmatter.id).sort()).toEqual(["contract:a", "contract:b"]);
@@ -111,7 +111,7 @@ describe("listContracts", () => {
 
 describe("evaluateContract", () => {
   it("computes weighted score and emits a reliability signal", () => {
-    const c = matter(buildContract("x")).data as unknown as DelegationContractFrontmatter;
+    const c = parseDocument(buildContract("x")).data as unknown as DelegationContractFrontmatter;
     const result = evaluateContract(
       c,
       { accuracy: 0.9, clarity: 0.5 },
@@ -127,7 +127,7 @@ describe("evaluateContract", () => {
   });
 
   it("throws when a criterion is missing from scores", () => {
-    const c = matter(buildContract("x")).data as unknown as DelegationContractFrontmatter;
+    const c = parseDocument(buildContract("x")).data as unknown as DelegationContractFrontmatter;
     expect(() => evaluateContract(c, { accuracy: 0.9 }, "did:awp:eval")).toThrow(/Missing score/);
   });
 });
