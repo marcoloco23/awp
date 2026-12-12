@@ -1,61 +1,17 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, CDP_VERSION, SWARMS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import type { SwarmRole, ReputationProfileFrontmatter } from "@agent-workspace/core";
+import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
+import type { SwarmFrontmatter, SwarmRole } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
   findCandidatesForRole,
   autoRecruitSwarm,
   getSwarmStaffingSummary,
 } from "@agent-workspace/utils";
 
 /**
- * Check if a file exists at the given path.
- */
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Load all reputation profiles from the workspace.
- */
-async function loadReputationProfiles(root: string): Promise<ReputationProfileFrontmatter[]> {
-  const repDir = join(root, REPUTATION_DIR);
-  const profiles: ReputationProfileFrontmatter[] = [];
-
-  let files: string[];
-  try {
-    files = await readdir(repDir);
-  } catch {
-    return profiles;
-  }
-
-  for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-    try {
-      const raw = await readFile(join(repDir, f), "utf-8");
-      const { data } = parseDocument(raw);
-      if (data.type === "reputation-profile") {
-        profiles.push(data as unknown as ReputationProfileFrontmatter);
-      }
-    } catch {
-      /* skip */
-    }
-  }
-
-  return profiles;
-}
-
-/**
- * Register swarm-related tools
+ * Register swarm-related tools backed by `@agent-workspace/store`.
  */
 export function registerSwarmTools(server: McpServer): void {
   // --- Tool: awp_swarm_create ---
@@ -75,17 +31,6 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug, name, goal, projectId, humanLead, vetoPower }) => {
       const root = getWorkspaceRoot();
-      const swarmsDir = join(root, SWARMS_DIR);
-      await mkdir(swarmsDir, { recursive: true });
-
-      const filePath = join(swarmsDir, `${slug}.md`);
-      if (await fileExists(filePath)) {
-        return {
-          content: [{ type: "text" as const, text: `Swarm "${slug}" already exists.` }],
-          isError: true,
-        };
-      }
-
       const now = new Date().toISOString();
       const swarmName =
         name ||
@@ -94,30 +39,51 @@ export function registerSwarmTools(server: McpServer): void {
           .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
           .join(" ");
 
-      const data: Record<string, unknown> = {
-        awp: AWP_VERSION,
-        cdp: CDP_VERSION,
-        type: "swarm",
-        id: `swarm:${slug}`,
-        name: swarmName,
-        goal,
-        status: "recruiting",
-        created: now,
-        roles: [],
-      };
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          if (await store.swarms.get(slug)) {
+            return { error: `Swarm "${slug}" already exists.` };
+          }
 
-      if (projectId) data.projectId = projectId;
+          const frontmatter: SwarmFrontmatter = {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "swarm",
+            id: `swarm:${slug}`,
+            name: swarmName,
+            goal,
+            status: "recruiting",
+            created: now,
+            roles: [],
+            ...(projectId ? { projectId } : {}),
+            ...(humanLead || vetoPower !== undefined
+              ? {
+                  governance: {
+                    ...(humanLead ? { humanLead } : {}),
+                    ...(vetoPower !== undefined ? { vetoPower } : {}),
+                  },
+                }
+              : {}),
+          };
 
-      if (humanLead || vetoPower !== undefined) {
-        const governance: Record<string, unknown> = {};
-        if (humanLead) governance.humanLead = humanLead;
-        if (vetoPower !== undefined) governance.vetoPower = vetoPower;
-        data.governance = governance;
+          await store.swarms.upsert({
+            slug,
+            frontmatter,
+            body: `\n# ${swarmName}\n\n${goal}\n`,
+            updatedAt: now,
+          });
+          return { created: true };
+        },
+        { mutate: true, sections: ["swarms"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
+        return {
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
+        };
       }
-
-      const body = `\n# ${swarmName}\n\n${goal}\n`;
-      const output = stringifyDocument(body, data);
-      await writeFile(filePath, output, "utf-8");
 
       return {
         content: [
@@ -142,45 +108,31 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ status: statusFilter }) => {
       const root = getWorkspaceRoot();
-      const swarmsDir = join(root, SWARMS_DIR);
+      const records = await withWorkspaceStore(
+        root,
+        (store) =>
+          store.swarms.list(
+            statusFilter ? { status: statusFilter as SwarmFrontmatter["status"] } : undefined
+          ),
+        { sections: ["swarms"] }
+      );
 
-      let files: string[];
-      try {
-        files = await readdir(swarmsDir);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify({ swarms: [] }, null, 2) }],
-        };
-      }
-
-      const swarms: Record<string, unknown>[] = [];
-      for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-        try {
-          const raw = await readFile(join(swarmsDir, f), "utf-8");
-          const { data } = parseDocument(raw);
-          if (data.type !== "swarm") continue;
-          if (statusFilter && data.status !== statusFilter) continue;
-
-          const roles = data.roles as SwarmRole[] | undefined;
-          let filled = 0;
-          let total = 0;
-          for (const role of roles || []) {
-            filled += role.assigned?.length || 0;
-            total += role.count || 0;
-          }
-
-          swarms.push({
-            slug: f.replace(/\.md$/, ""),
-            name: data.name,
-            goal: data.goal,
-            status: data.status,
-            staffing: { filled, total },
-            projectId: data.projectId,
-          });
-        } catch {
-          /* skip */
+      const swarms = records.map((rec) => {
+        let filled = 0;
+        let total = 0;
+        for (const role of rec.frontmatter.roles || []) {
+          filled += role.assigned?.length || 0;
+          total += role.count || 0;
         }
-      }
+        return {
+          slug: rec.slug,
+          name: rec.frontmatter.name,
+          goal: rec.frontmatter.goal,
+          status: rec.frontmatter.status,
+          staffing: { filled, total },
+          projectId: rec.frontmatter.projectId,
+        };
+      });
 
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ swarms }, null, 2) }],
@@ -200,54 +152,52 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, SWARMS_DIR, `${slug}.md`);
+      const record = await withWorkspaceStore(
+        root,
+        (store) => store.swarms.get(slug),
+        { sections: ["swarms"] }
+      );
 
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        const { data, content } = parseDocument(raw);
-
-        // Cast to proper type for staffing calculation
-        const roles = data.roles as SwarmRole[] | undefined;
-        let filled = 0;
-        let total = 0;
-        const rolesSummary = [];
-        for (const role of roles || []) {
-          const roleFilled = role.assigned?.length || 0;
-          filled += roleFilled;
-          total += role.count || 0;
-          rolesSummary.push({
-            name: role.name,
-            count: role.count,
-            assigned: role.assigned,
-            assignedSlugs: role.assignedSlugs,
-            minReputation: role.minReputation,
-            filled: roleFilled,
-          });
-        }
-
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify(
-                {
-                  frontmatter: data,
-                  body: content.trim(),
-                  staffing: { filled, total },
-                  roles: rolesSummary,
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      } catch {
+      if (!record) {
         return {
           content: [{ type: "text" as const, text: `Swarm "${slug}" not found.` }],
           isError: true,
         };
       }
+
+      let filled = 0;
+      let total = 0;
+      const rolesSummary = (record.frontmatter.roles || []).map((role) => {
+        const roleFilled = role.assigned?.length || 0;
+        filled += roleFilled;
+        total += role.count || 0;
+        return {
+          name: role.name,
+          count: role.count,
+          assigned: role.assigned,
+          assignedSlugs: role.assignedSlugs,
+          minReputation: role.minReputation,
+          filled: roleFilled,
+        };
+      });
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                frontmatter: record.frontmatter,
+                body: record.body.trim(),
+                staffing: { filled, total },
+                roles: rolesSummary,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
     }
   );
 
@@ -265,96 +215,94 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug, auto }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, SWARMS_DIR, `${slug}.md`);
+      const now = new Date();
 
-      let swarmData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        swarmData = parseDocument(raw);
-      } catch {
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const swarm = await store.swarms.get(slug);
+          if (!swarm) return { error: `Swarm "${slug}" not found.` };
+
+          const roles = swarm.frontmatter.roles || [];
+          if (roles.length === 0) {
+            return { text: "Swarm has no roles defined." };
+          }
+
+          const profiles = (await store.reputation.list()).map((r) => r.frontmatter);
+
+          if (auto) {
+            const fm: SwarmFrontmatter = {
+              ...swarm.frontmatter,
+              roles: roles.map((r) => ({
+                ...r,
+                assigned: [...r.assigned],
+                ...(r.assignedSlugs ? { assignedSlugs: [...r.assignedSlugs] } : {}),
+              })),
+            };
+            const results = autoRecruitSwarm(fm, profiles, now);
+
+            let anyAssigned = false;
+            for (const result of results) {
+              if (result.assigned.length > 0) {
+                anyAssigned = true;
+                const role = fm.roles.find((r) => r.name === result.role);
+                if (role) {
+                  role.assigned.push(...result.assigned);
+                  if (!role.assignedSlugs) role.assignedSlugs = [];
+                  role.assignedSlugs.push(...result.assignedSlugs);
+                }
+              }
+            }
+
+            if (anyAssigned) {
+              const summary = getSwarmStaffingSummary(fm);
+              if (summary.needed === 0 && fm.status === "recruiting") {
+                fm.status = "active";
+              }
+              await store.swarms.upsert({
+                ...swarm,
+                frontmatter: fm,
+                updatedAt: now.toISOString(),
+              });
+            }
+
+            return {
+              text: JSON.stringify(
+                { recruited: anyAssigned, results, newStatus: fm.status },
+                null,
+                2
+              ),
+            };
+          }
+
+          const candidatesByRole = roles.map((role) => ({
+            role: role.name,
+            count: role.count,
+            filled: role.assigned?.length || 0,
+            candidates: findCandidatesForRole(role, profiles, now).map((c) => ({
+              slug: c.slug,
+              did: c.did,
+              name: c.name,
+              scores: c.scores,
+              qualifies: c.qualifies,
+              gaps: c.gaps,
+            })),
+          }));
+
+          return { text: JSON.stringify({ roles: candidatesByRole }, null, 2) };
+        },
+        { mutate: Boolean(auto), sections: ["swarms", "reputation"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
         return {
-          content: [{ type: "text" as const, text: `Swarm "${slug}" not found.` }],
+          content: [{ type: "text" as const, text: outcome.error }],
           isError: true,
         };
       }
 
-      const profiles = await loadReputationProfiles(root);
-      const now = new Date();
-      const roles = swarmData.data.roles as SwarmRole[];
-
-      if (!roles || roles.length === 0) {
-        return {
-          content: [{ type: "text" as const, text: "Swarm has no roles defined." }],
-        };
-      }
-
-      if (auto) {
-        // Auto-recruit
-        const swarmFm =
-          swarmData.data as unknown as import("@agent-workspace/core").SwarmFrontmatter;
-        const results = autoRecruitSwarm(swarmFm, profiles, now);
-
-        let anyAssigned = false;
-        for (const result of results) {
-          if (result.assigned.length > 0) {
-            anyAssigned = true;
-            const role = roles.find((r: SwarmRole) => r.name === result.role);
-            if (role) {
-              role.assigned.push(...result.assigned);
-              if (!role.assignedSlugs) role.assignedSlugs = [];
-              role.assignedSlugs.push(...result.assignedSlugs);
-            }
-          }
-        }
-
-        if (anyAssigned) {
-          // Check if fully staffed
-          const summary = getSwarmStaffingSummary(swarmFm);
-          if (summary.needed === 0 && swarmData.data.status === "recruiting") {
-            swarmData.data.status = "active";
-          }
-
-          const output = stringifyDocument(swarmData.content, swarmData.data);
-          await writeFile(filePath, output, "utf-8");
-        }
-
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify(
-                { recruited: anyAssigned, results, newStatus: swarmData.data.status },
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      }
-
-      // Show candidates
-      const candidatesByRole: Record<string, unknown>[] = [];
-      for (const role of roles) {
-        const candidates = findCandidatesForRole(role, profiles, now);
-        candidatesByRole.push({
-          role: role.name,
-          count: role.count,
-          filled: role.assigned?.length || 0,
-          candidates: candidates.map((c) => ({
-            slug: c.slug,
-            did: c.did,
-            name: c.name,
-            scores: c.scores,
-            qualifies: c.qualifies,
-            gaps: c.gaps,
-          })),
-        });
-      }
-
       return {
-        content: [
-          { type: "text" as const, text: JSON.stringify({ roles: candidatesByRole }, null, 2) },
-        ],
+        content: [{ type: "text" as const, text: outcome.text! }],
       };
     }
   );
@@ -374,66 +322,60 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug, role: roleName, agentDid, agentSlug }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, SWARMS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const swarm = await store.swarms.get(slug);
+          if (!swarm) return { error: `Swarm "${slug}" not found.` };
 
-      let swarmData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        swarmData = parseDocument(raw);
-      } catch {
+          const fm: SwarmFrontmatter = {
+            ...swarm.frontmatter,
+            roles: (swarm.frontmatter.roles || []).map((r) => ({
+              ...r,
+              assigned: [...r.assigned],
+              ...(r.assignedSlugs ? { assignedSlugs: [...r.assignedSlugs] } : {}),
+            })),
+          };
+          const role = fm.roles.find((r) => r.name === roleName);
+          if (!role) return { error: `Role "${roleName}" not found in swarm.` };
+          if (role.assigned.includes(agentDid)) {
+            return { error: "Agent already assigned to role." };
+          }
+          if (role.assigned.length >= role.count) {
+            return { error: `Role "${roleName}" is already fully staffed.` };
+          }
+
+          role.assigned.push(agentDid);
+          if (!role.assignedSlugs) role.assignedSlugs = [];
+          role.assignedSlugs.push(agentSlug);
+
+          const summary = getSwarmStaffingSummary(fm);
+          if (summary.needed === 0 && fm.status === "recruiting") {
+            fm.status = "active";
+          }
+
+          await store.swarms.upsert({
+            ...swarm,
+            frontmatter: fm,
+            updatedAt: new Date().toISOString(),
+          });
+
+          return {
+            text: `Assigned ${agentSlug} to role "${roleName}" in swarm "${slug}". Status: ${fm.status}`,
+          };
+        },
+        { mutate: true, sections: ["swarms"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
         return {
-          content: [{ type: "text" as const, text: `Swarm "${slug}" not found.` }],
+          content: [{ type: "text" as const, text: outcome.error }],
           isError: true,
         };
       }
-
-      const roles = swarmData.data.roles as SwarmRole[];
-      const role = roles?.find((r: SwarmRole) => r.name === roleName);
-
-      if (!role) {
-        return {
-          content: [{ type: "text" as const, text: `Role "${roleName}" not found in swarm.` }],
-          isError: true,
-        };
-      }
-
-      if (role.assigned.includes(agentDid)) {
-        return {
-          content: [{ type: "text" as const, text: `Agent already assigned to role.` }],
-          isError: true,
-        };
-      }
-
-      if (role.assigned.length >= role.count) {
-        return {
-          content: [
-            { type: "text" as const, text: `Role "${roleName}" is already fully staffed.` },
-          ],
-          isError: true,
-        };
-      }
-
-      role.assigned.push(agentDid);
-      if (!role.assignedSlugs) role.assignedSlugs = [];
-      role.assignedSlugs.push(agentSlug);
-
-      // Check if swarm is now fully staffed
-      const swarmFm = swarmData.data as unknown as import("@agent-workspace/core").SwarmFrontmatter;
-      const summary = getSwarmStaffingSummary(swarmFm);
-      if (summary.needed === 0 && swarmData.data.status === "recruiting") {
-        swarmData.data.status = "active";
-      }
-
-      const output = stringifyDocument(swarmData.content, swarmData.data);
-      await writeFile(filePath, output, "utf-8");
 
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Assigned ${agentSlug} to role "${roleName}" in swarm "${slug}". Status: ${swarmData.data.status}`,
-          },
-        ],
+        content: [{ type: "text" as const, text: outcome.text! }],
       };
     }
   );
@@ -454,51 +396,43 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug, status: newStatus }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, SWARMS_DIR, `${slug}.md`);
-
-      let swarmData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        swarmData = parseDocument(raw);
-      } catch {
+      const validStatuses = ["recruiting", "active", "completed", "disbanded"];
+      if (newStatus && !validStatuses.includes(newStatus)) {
         return {
-          content: [{ type: "text" as const, text: `Swarm "${slug}" not found.` }],
+          content: [{ type: "text" as const, text: `Invalid status. Use: ${validStatuses.join(", ")}` }],
           isError: true,
         };
       }
 
-      const changes: string[] = [];
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const swarm = await store.swarms.get(slug);
+          if (!swarm) return { error: `Swarm "${slug}" not found.` };
+          if (!newStatus) return { text: "No changes specified." };
 
-      if (newStatus) {
-        const validStatuses = ["recruiting", "active", "completed", "disbanded"];
-        if (!validStatuses.includes(newStatus)) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Invalid status. Use: ${validStatuses.join(", ")}`,
-              },
-            ],
-            isError: true,
-          };
-        }
-        swarmData.data.status = newStatus;
-        changes.push(`status → ${newStatus}`);
-      }
+          await store.swarms.upsert({
+            ...swarm,
+            frontmatter: {
+              ...swarm.frontmatter,
+              status: newStatus as SwarmFrontmatter["status"],
+            },
+            updatedAt: new Date().toISOString(),
+          });
+          return { text: `Updated swarm "${slug}": status → ${newStatus}` };
+        },
+        { mutate: Boolean(newStatus), sections: ["swarms"] }
+      );
 
-      if (changes.length === 0) {
+      if ("error" in outcome && outcome.error) {
         return {
-          content: [{ type: "text" as const, text: "No changes specified." }],
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
         };
       }
 
-      const output = stringifyDocument(swarmData.content, swarmData.data);
-      await writeFile(filePath, output, "utf-8");
-
       return {
-        content: [
-          { type: "text" as const, text: `Updated swarm "${slug}": ${changes.join(", ")}` },
-        ],
+        content: [{ type: "text" as const, text: outcome.text! }],
       };
     }
   );
@@ -521,51 +455,46 @@ export function registerSwarmTools(server: McpServer): void {
     },
     async ({ slug, roleName, count, minReputation }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, SWARMS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const swarm = await store.swarms.get(slug);
+          if (!swarm) return { error: `Swarm "${slug}" not found.` };
 
-      let swarmData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        swarmData = parseDocument(raw);
-      } catch {
+          const roles = [...(swarm.frontmatter.roles || [])];
+          if (roles.some((r) => r.name === roleName)) {
+            return { error: `Role "${roleName}" already exists in swarm.` };
+          }
+
+          const newRole: SwarmRole = {
+            name: roleName,
+            count: count || 1,
+            assigned: [],
+            ...(minReputation && Object.keys(minReputation).length > 0 ? { minReputation } : {}),
+          };
+          roles.push(newRole);
+
+          await store.swarms.upsert({
+            ...swarm,
+            frontmatter: { ...swarm.frontmatter, roles },
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            text: `Added role "${roleName}" (count: ${newRole.count}) to swarm "${slug}"`,
+          };
+        },
+        { mutate: true, sections: ["swarms"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
         return {
-          content: [{ type: "text" as const, text: `Swarm "${slug}" not found.` }],
+          content: [{ type: "text" as const, text: outcome.error }],
           isError: true,
         };
       }
-
-      const roles = (swarmData.data.roles as SwarmRole[]) || [];
-
-      if (roles.some((r: SwarmRole) => r.name === roleName)) {
-        return {
-          content: [{ type: "text" as const, text: `Role "${roleName}" already exists in swarm.` }],
-          isError: true,
-        };
-      }
-
-      const newRole: SwarmRole = {
-        name: roleName,
-        count: count || 1,
-        assigned: [],
-      };
-
-      if (minReputation && Object.keys(minReputation).length > 0) {
-        newRole.minReputation = minReputation;
-      }
-
-      roles.push(newRole);
-      swarmData.data.roles = roles;
-
-      const output = stringifyDocument(swarmData.content, swarmData.data);
-      await writeFile(filePath, output, "utf-8");
 
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Added role "${roleName}" (count: ${newRole.count}) to swarm "${slug}"`,
-          },
-        ],
+        content: [{ type: "text" as const, text: outcome.text! }],
       };
     }
   );

@@ -1,12 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, CDP_VERSION, PROJECTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
+import type { TaskFrontmatter } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
   getAgentDid,
   analyzeGraph,
   getTaskSlug,
@@ -14,19 +12,8 @@ import {
 } from "@agent-workspace/utils";
 
 /**
- * Check if a file exists at the given path.
- */
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Register task-related tools: create, update, list
+ * Register task-related tools: create, update, list, graph.
+ * All persistence flows through `@agent-workspace/store`.
  */
 export function registerTaskTools(server: McpServer): void {
   // --- Tool: awp_task_create ---
@@ -63,36 +50,6 @@ export function registerTaskTools(server: McpServer): void {
       tags,
     }) => {
       const root = getWorkspaceRoot();
-
-      // Check project exists
-      const projPath = join(root, PROJECTS_DIR, `${projectSlug}.md`);
-      let projData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(projPath, "utf-8");
-        projData = parseDocument(raw);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: `Project "${projectSlug}" not found.` }],
-          isError: true,
-        };
-      }
-
-      const taskDir = join(root, PROJECTS_DIR, projectSlug, "tasks");
-      await mkdir(taskDir, { recursive: true });
-
-      const taskPath = join(taskDir, `${taskSlug}.md`);
-      if (await fileExists(taskPath)) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Task "${taskSlug}" already exists in project "${projectSlug}".`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
       const did = await getAgentDid(root);
       const now = new Date().toISOString();
       const taskTitle =
@@ -102,36 +59,67 @@ export function registerTaskTools(server: McpServer): void {
           .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
           .join(" ");
 
-      const data: Record<string, unknown> = {
-        awp: AWP_VERSION,
-        cdp: CDP_VERSION,
-        type: "task",
-        id: `task:${projectSlug}/${taskSlug}`,
-        projectId: `project:${projectSlug}`,
-        title: taskTitle,
-        status: "pending",
-        priority: priority || "medium",
-        created: now,
-        blockedBy: blockedBy || [],
-        blocks: [],
-        lastModified: now,
-        modifiedBy: did,
-      };
-      if (assignee) data.assignee = assignee;
-      if (assigneeSlug) data.assigneeSlug = assigneeSlug;
-      if (deadline) data.deadline = deadline;
-      if (outputArtifact) data.outputArtifact = outputArtifact;
-      if (contractSlug) data.contractSlug = contractSlug;
-      if (tags?.length) data.tags = tags;
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const project = await store.projects.get(projectSlug);
+          if (!project) {
+            return { error: `Project "${projectSlug}" not found.` };
+          }
+          if (await store.tasks.get(projectSlug, taskSlug)) {
+            return { error: `Task "${taskSlug}" already exists in project "${projectSlug}".` };
+          }
 
-      const body = `\n# ${taskTitle}\n\n`;
-      const output = stringifyDocument(body, data);
-      await writeFile(taskPath, output, "utf-8");
+          const frontmatter: TaskFrontmatter = {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "task",
+            id: `task:${projectSlug}/${taskSlug}`,
+            projectId: `project:${projectSlug}`,
+            title: taskTitle,
+            status: "pending",
+            priority: (priority || "medium") as TaskFrontmatter["priority"],
+            created: now,
+            blockedBy: blockedBy || [],
+            blocks: [],
+            lastModified: now,
+            modifiedBy: did,
+            ...(assignee ? { assignee } : {}),
+            ...(assigneeSlug ? { assigneeSlug } : {}),
+            ...(deadline ? { deadline } : {}),
+            ...(outputArtifact ? { outputArtifact } : {}),
+            ...(contractSlug ? { contractSlug } : {}),
+            ...(tags?.length ? { tags } : {}),
+          };
 
-      // Update project counts
-      projData.data.taskCount = ((projData.data.taskCount as number) || 0) + 1;
-      const projOutput = stringifyDocument(projData.content, projData.data);
-      await writeFile(projPath, projOutput, "utf-8");
+          await store.tasks.upsert({
+            projectSlug,
+            taskSlug,
+            frontmatter,
+            body: `\n# ${taskTitle}\n\n`,
+            updatedAt: now,
+          });
+
+          await store.projects.upsert({
+            ...project,
+            frontmatter: {
+              ...project.frontmatter,
+              taskCount: (project.frontmatter.taskCount || 0) + 1,
+            },
+            updatedAt: now,
+          });
+
+          return { created: true };
+        },
+        { mutate: true, sections: ["projects", "tasks"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
+        return {
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
+        };
+      }
 
       return {
         content: [
@@ -163,88 +151,78 @@ export function registerTaskTools(server: McpServer): void {
     },
     async ({ projectSlug, taskSlug, status: newStatus, assignee, assigneeSlug }) => {
       const root = getWorkspaceRoot();
-      const taskPath = join(root, PROJECTS_DIR, projectSlug, "tasks", `${taskSlug}.md`);
+      const did = await getAgentDid(root);
+      const now = new Date().toISOString();
 
-      let taskData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(taskPath, "utf-8");
-        taskData = parseDocument(raw);
-      } catch {
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const task = await store.tasks.get(projectSlug, taskSlug);
+          if (!task) {
+            return { error: `Task "${taskSlug}" not found in project "${projectSlug}".` };
+          }
+
+          const fm: TaskFrontmatter = { ...task.frontmatter };
+          const changes: string[] = [];
+
+          if (newStatus) {
+            fm.status = newStatus as TaskFrontmatter["status"];
+            changes.push(`status → ${newStatus}`);
+          }
+          if (assignee) {
+            fm.assignee = assignee;
+            changes.push(`assignee → ${assignee}`);
+          }
+          if (assigneeSlug) {
+            fm.assigneeSlug = assigneeSlug;
+            changes.push(`assigneeSlug → ${assigneeSlug}`);
+          }
+          fm.lastModified = now;
+          fm.modifiedBy = did;
+
+          await store.tasks.upsert({
+            ...task,
+            frontmatter: fm,
+            updatedAt: now,
+          });
+
+          if (newStatus) {
+            const project = await store.projects.get(projectSlug);
+            if (project) {
+              const allTasks = await store.tasks.list(projectSlug);
+              const completedCount = allTasks.filter(
+                (t) => t.frontmatter.status === "completed"
+              ).length;
+              await store.projects.upsert({
+                ...project,
+                frontmatter: {
+                  ...project.frontmatter,
+                  taskCount: allTasks.length,
+                  completedCount,
+                },
+                updatedAt: now,
+              });
+            }
+          }
+
+          return { changes };
+        },
+        { mutate: true, sections: ["projects", "tasks"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
         return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Task "${taskSlug}" not found in project "${projectSlug}".`,
-            },
-          ],
+          content: [{ type: "text" as const, text: outcome.error }],
           isError: true,
         };
       }
 
-      const did = await getAgentDid(root);
-      const now = new Date().toISOString();
-      const changes: string[] = [];
-
-      if (newStatus) {
-        taskData.data.status = newStatus;
-        changes.push(`status → ${newStatus}`);
-      }
-      if (assignee) {
-        taskData.data.assignee = assignee;
-        changes.push(`assignee → ${assignee}`);
-      }
-      if (assigneeSlug) {
-        taskData.data.assigneeSlug = assigneeSlug;
-        changes.push(`assigneeSlug → ${assigneeSlug}`);
-      }
-
-      taskData.data.lastModified = now;
-      taskData.data.modifiedBy = did;
-
-      const output = stringifyDocument(taskData.content, taskData.data);
-      await writeFile(taskPath, output, "utf-8");
-
-      // Update project counts if status changed
-      if (newStatus) {
-        const projPath = join(root, PROJECTS_DIR, `${projectSlug}.md`);
-        try {
-          const projRaw = await readFile(projPath, "utf-8");
-          const projData = parseDocument(projRaw);
-
-          // Recount completed tasks
-          const taskDir = join(root, PROJECTS_DIR, projectSlug, "tasks");
-          let taskCount = 0;
-          let completedCount = 0;
-          try {
-            const taskFiles = await readdir(taskDir);
-            for (const tf of taskFiles.filter((t: string) => t.endsWith(".md"))) {
-              try {
-                const tRaw = await readFile(join(taskDir, tf), "utf-8");
-                const { data: tData } = parseDocument(tRaw);
-                if (tData.type === "task") {
-                  taskCount++;
-                  if (tData.status === "completed") completedCount++;
-                }
-              } catch {
-                /* skip */
-              }
-            }
-          } catch {
-            /* no tasks */
-          }
-
-          projData.data.taskCount = taskCount;
-          projData.data.completedCount = completedCount;
-          const projOutput = stringifyDocument(projData.content, projData.data);
-          await writeFile(projPath, projOutput, "utf-8");
-        } catch {
-          /* project not found */
-        }
-      }
-
       return {
         content: [
-          { type: "text" as const, text: `Updated task "${taskSlug}": ${changes.join(", ")}` },
+          {
+            type: "text" as const,
+            text: `Updated task "${taskSlug}": ${outcome.changes!.join(", ")}`,
+          },
         ],
       };
     }
@@ -264,41 +242,26 @@ export function registerTaskTools(server: McpServer): void {
     },
     async ({ projectSlug, status: statusFilter, assigneeSlug }) => {
       const root = getWorkspaceRoot();
-      const taskDir = join(root, PROJECTS_DIR, projectSlug, "tasks");
+      const records = await withWorkspaceStore(
+        root,
+        (store) =>
+          store.tasks.list(projectSlug, {
+            ...(statusFilter ? { status: statusFilter as TaskFrontmatter["status"] } : {}),
+            ...(assigneeSlug ? { assigneeSlug } : {}),
+          }),
+        { sections: ["tasks"] }
+      );
 
-      let files: string[];
-      try {
-        files = await readdir(taskDir);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify({ tasks: [] }, null, 2) }],
-        };
-      }
-
-      const tasks: Record<string, unknown>[] = [];
-      for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-        try {
-          const raw = await readFile(join(taskDir, f), "utf-8");
-          const { data } = parseDocument(raw);
-          if (data.type !== "task") continue;
-          if (statusFilter && data.status !== statusFilter) continue;
-          if (assigneeSlug && data.assigneeSlug !== assigneeSlug) continue;
-          const blockedBy = data.blockedBy as string[] | undefined;
-          const blocks = data.blocks as string[] | undefined;
-          tasks.push({
-            slug: f.replace(/\.md$/, ""),
-            title: data.title,
-            status: data.status,
-            assigneeSlug: data.assigneeSlug,
-            priority: data.priority,
-            deadline: data.deadline,
-            blockedBy: blockedBy || [],
-            blocks: blocks || [],
-          });
-        } catch {
-          /* skip */
-        }
-      }
+      const tasks = records.map((t) => ({
+        slug: t.taskSlug,
+        title: t.frontmatter.title,
+        status: t.frontmatter.status,
+        assigneeSlug: t.frontmatter.assigneeSlug,
+        priority: t.frontmatter.priority,
+        deadline: t.frontmatter.deadline,
+        blockedBy: t.frontmatter.blockedBy || [],
+        blocks: t.frontmatter.blocks || [],
+      }));
 
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ tasks }, null, 2) }],
@@ -319,13 +282,13 @@ export function registerTaskTools(server: McpServer): void {
     },
     async ({ projectSlug }) => {
       const root = getWorkspaceRoot();
-      const taskDir = join(root, PROJECTS_DIR, projectSlug, "tasks");
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.tasks.list(projectSlug),
+        { sections: ["tasks"] }
+      );
 
-      // Load all tasks
-      let files: string[];
-      try {
-        files = await readdir(taskDir);
-      } catch {
+      if (records.length === 0) {
         return {
           content: [
             {
@@ -347,29 +310,15 @@ export function registerTaskTools(server: McpServer): void {
         };
       }
 
-      const taskNodes: TaskNode[] = [];
-      for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-        try {
-          const raw = await readFile(join(taskDir, f), "utf-8");
-          const { data } = parseDocument(raw);
-          if (data.type !== "task") continue;
-          const blockedBy = data.blockedBy as string[] | undefined;
-          const blocks = data.blocks as string[] | undefined;
-          taskNodes.push({
-            id: data.id as string,
-            blockedBy: blockedBy || [],
-            blocks: blocks || [],
-            status: data.status as string,
-          });
-        } catch {
-          /* skip */
-        }
-      }
+      const taskNodes: TaskNode[] = records.map((t) => ({
+        id: t.frontmatter.id,
+        blockedBy: t.frontmatter.blockedBy || [],
+        blocks: t.frontmatter.blocks || [],
+        status: t.frontmatter.status,
+      }));
 
-      // Run graph analysis
       const analysis = analyzeGraph(taskNodes);
 
-      // Format output
       const result = {
         projectSlug,
         taskCount: taskNodes.length,

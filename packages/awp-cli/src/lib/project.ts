@@ -1,4 +1,4 @@
-import { readdir, mkdir } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PROJECTS_DIR } from "@agent-workspace/core";
 import type {
@@ -6,42 +6,36 @@ import type {
   TaskFrontmatter,
   ProjectMember,
   ReputationDimension,
+  WorkspaceFile,
 } from "@agent-workspace/core";
-import { parseWorkspaceFile } from "./frontmatter.js";
-import type { WorkspaceFile } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import { computeDecayedScore } from "./reputation.js";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 /**
- * Validate a slug
+ * Validate a slug.
  */
 export function validateSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
 }
 
 /**
- * Get the file path for a project slug
+ * Get the file path for a project slug.
  */
-export function slugToProjectPath(
-  workspaceRoot: string,
-  slug: string
-): string {
+export function slugToProjectPath(workspaceRoot: string, slug: string): string {
   return join(workspaceRoot, PROJECTS_DIR, `${slug}.md`);
 }
 
 /**
- * Get the tasks directory for a project slug
+ * Get the tasks directory for a project slug.
  */
-export function slugToTaskDir(
-  workspaceRoot: string,
-  projectSlug: string
-): string {
+export function slugToTaskDir(workspaceRoot: string, projectSlug: string): string {
   return join(workspaceRoot, PROJECTS_DIR, projectSlug, "tasks");
 }
 
 /**
- * Get the file path for a task within a project
+ * Get the file path for a task within a project.
  */
 export function slugToTaskPath(
   workspaceRoot: string,
@@ -52,102 +46,139 @@ export function slugToTaskPath(
 }
 
 /**
- * Load a project by slug
+ * Load a project by slug through `SocietyStore`.
  */
 export async function loadProject(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<ProjectFrontmatter>> {
-  const filePath = slugToProjectPath(workspaceRoot, slug);
-  return parseWorkspaceFile<ProjectFrontmatter>(filePath);
+  const rec = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.projects.get(slug),
+    { sections: ["projects"] }
+  );
+  if (!rec) {
+    throw new Error(`Project "${slug}" not found`);
+  }
+  return {
+    frontmatter: rec.frontmatter,
+    body: rec.body,
+    filePath: slugToProjectPath(workspaceRoot, slug),
+  };
 }
 
 /**
- * List all projects in the workspace
+ * List all projects in the workspace through `SocietyStore`.
  */
 export async function listProjects(
   workspaceRoot: string
 ): Promise<WorkspaceFile<ProjectFrontmatter>[]> {
-  const projDir = join(workspaceRoot, PROJECTS_DIR);
-  let entries: string[];
-  try {
-    entries = await readdir(projDir);
-  } catch {
-    return [];
-  }
-
-  const mdFiles = entries.filter((f) => f.endsWith(".md")).sort();
-  const projects: WorkspaceFile<ProjectFrontmatter>[] = [];
-
-  for (const f of mdFiles) {
-    try {
-      const parsed = await parseWorkspaceFile<ProjectFrontmatter>(
-        join(projDir, f)
-      );
-      if (parsed.frontmatter.type === "project") {
-        projects.push(parsed);
-      }
-    } catch {
-      // Skip unparseable files
-    }
-  }
-
-  return projects;
+  const records = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.projects.list(),
+    { sections: ["projects"] }
+  );
+  return records.map((rec) => ({
+    frontmatter: rec.frontmatter,
+    body: rec.body,
+    filePath: slugToProjectPath(workspaceRoot, rec.slug),
+  }));
 }
 
 /**
- * Load a task by project slug and task slug
+ * Persist a project through `SocietyStore`.
+ */
+export async function saveProject(
+  workspaceRoot: string,
+  slug: string,
+  file: Pick<WorkspaceFile<ProjectFrontmatter>, "frontmatter" | "body">
+): Promise<void> {
+  const now = new Date().toISOString();
+  await withWorkspaceStore(
+    workspaceRoot,
+    async (store) => {
+      await store.projects.upsert({
+        slug,
+        frontmatter: file.frontmatter,
+        body: file.body,
+        updatedAt: now,
+      });
+    },
+    { mutate: true, sections: ["projects"] }
+  );
+}
+
+/**
+ * Load a task by project slug and task slug through `SocietyStore`.
  */
 export async function loadTask(
   workspaceRoot: string,
   projectSlug: string,
   taskSlug: string
 ): Promise<WorkspaceFile<TaskFrontmatter>> {
-  const filePath = slugToTaskPath(workspaceRoot, projectSlug, taskSlug);
-  return parseWorkspaceFile<TaskFrontmatter>(filePath);
+  const rec = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.tasks.get(projectSlug, taskSlug),
+    { sections: ["tasks"] }
+  );
+  if (!rec) {
+    throw new Error(`Task "${taskSlug}" not found in project "${projectSlug}"`);
+  }
+  return {
+    frontmatter: rec.frontmatter,
+    body: rec.body,
+    filePath: slugToTaskPath(workspaceRoot, projectSlug, taskSlug),
+  };
 }
 
 /**
- * List all tasks for a project
+ * List all tasks for a project through `SocietyStore`.
  */
 export async function listTasks(
   workspaceRoot: string,
   projectSlug: string
 ): Promise<WorkspaceFile<TaskFrontmatter>[]> {
-  const taskDir = slugToTaskDir(workspaceRoot, projectSlug);
-  let entries: string[];
-  try {
-    entries = await readdir(taskDir);
-  } catch {
-    return [];
-  }
-
-  const mdFiles = entries.filter((f) => f.endsWith(".md")).sort();
-  const tasks: WorkspaceFile<TaskFrontmatter>[] = [];
-
-  for (const f of mdFiles) {
-    try {
-      const parsed = await parseWorkspaceFile<TaskFrontmatter>(
-        join(taskDir, f)
-      );
-      if (parsed.frontmatter.type === "task") {
-        tasks.push(parsed);
-      }
-    } catch {
-      // Skip unparseable files
-    }
-  }
-
-  return tasks;
+  const records = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.tasks.list(projectSlug),
+    { sections: ["tasks"] }
+  );
+  return records.map((rec) => ({
+    frontmatter: rec.frontmatter,
+    body: rec.body,
+    filePath: slugToTaskPath(workspaceRoot, projectSlug, rec.taskSlug),
+  }));
 }
 
 /**
- * Ensure the tasks directory exists for a project
+ * Persist a task through `SocietyStore`.
  */
-export async function ensureTaskDir(
+export async function saveTask(
   workspaceRoot: string,
-  projectSlug: string
+  projectSlug: string,
+  taskSlug: string,
+  file: Pick<WorkspaceFile<TaskFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
+  const now = new Date().toISOString();
+  await withWorkspaceStore(
+    workspaceRoot,
+    async (store) => {
+      await store.tasks.upsert({
+        projectSlug,
+        taskSlug,
+        frontmatter: file.frontmatter,
+        body: file.body,
+        updatedAt: now,
+      });
+    },
+    { mutate: true, sections: ["tasks"] }
+  );
+}
+
+/**
+ * Ensure the tasks directory exists for a project.
+ */
+export async function ensureTaskDir(workspaceRoot: string, projectSlug: string): Promise<void> {
   const taskDir = slugToTaskDir(workspaceRoot, projectSlug);
   await mkdir(taskDir, { recursive: true });
 }
@@ -161,9 +192,7 @@ export async function computeProjectCounts(
 ): Promise<{ taskCount: number; completedCount: number }> {
   const tasks = await listTasks(workspaceRoot, projectSlug);
   const taskCount = tasks.length;
-  const completedCount = tasks.filter(
-    (t) => t.frontmatter.status === "completed"
-  ).length;
+  const completedCount = tasks.filter((t) => t.frontmatter.status === "completed").length;
   return { taskCount, completedCount };
 }
 
@@ -184,36 +213,26 @@ export function checkReputationGates(
   }
 
   for (const [gate, minScore] of Object.entries(member.minReputation)) {
-    // Handle domain-competence gates (e.g., "domain-competence:ai-research")
     if (gate.startsWith("domain-competence:")) {
       const domain = gate.slice("domain-competence:".length);
       const dim = domainCompetence?.[domain];
       if (!dim) {
-        warnings.push(
-          `No domain data for "${domain}" (required: ${minScore})`
-        );
+        warnings.push(`No domain data for "${domain}" (required: ${minScore})`);
         continue;
       }
       const decayed = computeDecayedScore(dim, now);
       if (decayed < minScore) {
-        warnings.push(
-          `${domain} domain score ${decayed.toFixed(2)} < required ${minScore}`
-        );
+        warnings.push(`${domain} domain score ${decayed.toFixed(2)} < required ${minScore}`);
       }
     } else {
-      // Standard dimension gate
       const dim = dimensions?.[gate];
       if (!dim) {
-        warnings.push(
-          `No data for dimension "${gate}" (required: ${minScore})`
-        );
+        warnings.push(`No data for dimension "${gate}" (required: ${minScore})`);
         continue;
       }
       const decayed = computeDecayedScore(dim, now);
       if (decayed < minScore) {
-        warnings.push(
-          `${gate} score ${decayed.toFixed(2)} < required ${minScore}`
-        );
+        warnings.push(`${gate} score ${decayed.toFixed(2)} < required ${minScore}`);
       }
     }
   }

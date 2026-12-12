@@ -1,44 +1,24 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { getSocietiesRoot } from "@agent-workspace/utils";
-
-// Re-use types from agent package (loaded dynamically as JSON)
+import { withWorkspaceStore } from "@agent-workspace/store";
+import { getSocietiesRoot, getWorkspaceRoot } from "@agent-workspace/utils";
 import type { ExperimentResult } from "@agent-workspace/agent";
-import {
-  compareExperiments,
-  computeDescriptiveStats,
-} from "@agent-workspace/agent";
+import { compareExperiments, computeDescriptiveStats } from "@agent-workspace/agent";
 
 async function loadExperiment(
   societyId: string,
   experimentId: string
 ): Promise<ExperimentResult | null> {
-  const root = getSocietiesRoot();
-  try {
-    const raw = await readFile(
-      join(root, societyId, "metrics", experimentId + ".json"),
-      "utf-8"
-    );
-    return JSON.parse(raw) as ExperimentResult;
-  } catch {
-    return null;
-  }
-}
-
-async function listExperimentFiles(societyId: string): Promise<string[]> {
-  const metricsDir = join(getSocietiesRoot(), societyId, "metrics");
-  try {
-    const files = await readdir(metricsDir);
-    return files.filter((f) => f.endsWith(".json")).sort();
-  } catch {
-    return [];
-  }
+  const rec = await withWorkspaceStore(
+    getWorkspaceRoot(),
+    (store) => store.experiments.get(societyId, experimentId),
+    { sections: ["experiments"], societiesRoot: getSocietiesRoot() }
+  );
+  return rec ? (rec.data as unknown as ExperimentResult) : null;
 }
 
 /**
- * Register experiment-related tools.
+ * Register experiment-related tools backed by `@agent-workspace/store`.
  */
 export function registerExperimentTools(server: McpServer): void {
   // --- Tool: awp_experiment_list ---
@@ -53,15 +33,15 @@ export function registerExperimentTools(server: McpServer): void {
       },
     },
     async ({ societyId }) => {
-      const files = await listExperimentFiles(societyId);
+      const records = await withWorkspaceStore(
+        getWorkspaceRoot(),
+        (store) => store.experiments.list(societyId),
+        { sections: ["experiments"], societiesRoot: getSocietiesRoot() }
+      );
 
-      const experiments: Record<string, unknown>[] = [];
-      for (const file of files) {
-        const expId = file.replace(/\.json$/, "");
-        const exp = await loadExperiment(societyId, expId);
-        if (!exp) continue;
-
-        experiments.push({
+      const experiments = records.map((rec) => {
+        const exp = rec.data as unknown as ExperimentResult;
+        return {
           experimentId: exp.experimentId,
           startedAt: exp.startedAt,
           endedAt: exp.endedAt,
@@ -71,8 +51,8 @@ export function registerExperimentTools(server: McpServer): void {
           totalTokens: exp.aggregateMetrics.totalTokens,
           criteriaMetCount: exp.successCriteriaResults.filter((c) => c.met).length,
           criteriaTotalCount: exp.successCriteriaResults.length,
-        });
-      }
+        };
+      });
 
       return {
         content: [
@@ -116,7 +96,6 @@ export function registerExperimentTools(server: McpServer): void {
         };
       }
 
-      // Build a summary view (full cycles can be large)
       const result: Record<string, unknown> = {
         experimentId: exp.experimentId,
         manifestoId: exp.manifestoId,
@@ -137,7 +116,6 @@ export function registerExperimentTools(server: McpServer): void {
       if (cycleDetail) {
         result.cycles = exp.cycles;
       } else {
-        // Compact cycle summary
         result.cycleSummary = exp.cycles.map((c) => ({
           cycle: c.cycleNumber,
           successRate: c.metrics.successRate,
@@ -172,11 +150,7 @@ export function registerExperimentTools(server: McpServer): void {
           .optional()
           .default("t-test")
           .describe("Statistical test to use"),
-        alpha: z
-          .number()
-          .optional()
-          .default(0.05)
-          .describe("Significance level (default 0.05)"),
+        alpha: z.number().optional().default(0.05).describe("Significance level (default 0.05)"),
       },
     },
     async ({ societyA, experimentA, societyB, experimentB, test, alpha }) => {
@@ -207,7 +181,6 @@ export function registerExperimentTools(server: McpServer): void {
       }
 
       const comparison = compareExperiments(expA, expB, { alpha, test });
-
       return {
         content: [{ type: "text" as const, text: JSON.stringify(comparison, null, 2) }],
       };
@@ -256,8 +229,7 @@ export function registerExperimentTools(server: McpServer): void {
         "total-tokens": (e) => e.cycles.map((c) => c.metrics.totalTokens),
         "tasks-attempted": (e) => e.cycles.map((c) => c.metrics.tasksAttempted),
         "tasks-succeeded": (e) => e.cycles.map((c) => c.metrics.tasksSucceeded),
-        "anti-patterns": (e) =>
-          e.cycles.map((c) => c.metrics.antiPatternsDetected.length),
+        "anti-patterns": (e) => e.cycles.map((c) => c.metrics.antiPatternsDetected.length),
         "avg-task-duration": (e) => e.cycles.map((c) => c.metrics.avgTaskDurationMs),
       };
 

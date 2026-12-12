@@ -42,6 +42,7 @@
   "dependencies": {
     "@agent-workspace/agent": "*",
     "@agent-workspace/core": "*",
+    "@agent-workspace/store": "*",
     "@agent-workspace/sync": "*",
     "@agent-workspace/utils": "*",
     "ajv": "^8.17.0",

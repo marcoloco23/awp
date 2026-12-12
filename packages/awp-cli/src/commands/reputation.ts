@@ -1,17 +1,11 @@
-import { mkdir } from "node:fs/promises";
-import { atomicWriteFile, withFileLock } from "@agent-workspace/utils";
-import { join } from "node:path";
-import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
-import type { ReputationProfileFrontmatter, ReputationSignal } from "@agent-workspace/core";
+import type { ReputationSignal } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import {
   validateSlug,
-  slugToProfilePath,
   loadProfile,
   listProfiles,
   computeDecayedScore,
-  updateDimension,
 } from "../lib/reputation.js";
 import { getAgentDid } from "../lib/artifact.js";
 
@@ -155,80 +149,34 @@ export async function reputationSignalCommand(
   if (options.evidence) signal.evidence = options.evidence;
   if (options.message) signal.message = options.message;
 
-  // Try loading existing profile
-  let profile;
-  try {
-    profile = await loadProfile(root, slug);
-  } catch {
-    // Profile doesn't exist — create it
-    if (!options.agentDid || !options.agentName) {
-      console.error("First signal for this agent — --agent-did and --agent-name are required.");
-      process.exit(1);
-    }
+  const outcome = await withWorkspaceStore(
+    root,
+    async (store) => {
+      const existing = await store.reputation.get(slug);
+      if (!existing && (!options.agentDid || !options.agentName)) {
+        return { missingMetadata: true as const };
+      }
+      const updated = await store.reputation.addSignal(slug, signal, {
+        agentDid: options.agentDid,
+        agentName: options.agentName,
+        now,
+      });
+      return { missingMetadata: false as const, isNew: !existing, record: updated };
+    },
+    { mutate: true, sections: ["reputation"] }
+  );
 
-    const fm: ReputationProfileFrontmatter = {
-      awp: AWP_VERSION,
-      rdp: RDP_VERSION,
-      type: "reputation-profile",
-      id: `reputation:${slug}`,
-      agentDid: options.agentDid,
-      agentName: options.agentName,
-      lastUpdated: timestamp,
-      dimensions: {},
-      domainCompetence: {},
-      signals: [signal],
-    };
+  if (outcome.missingMetadata) {
+    console.error("First signal for this agent — --agent-did and --agent-name are required.");
+    process.exit(1);
+  }
 
-    // Set initial dimension
-    if (options.dimension === "domain-competence" && options.domain) {
-      const domainCompetence = (fm.domainCompetence ??= {});
-      domainCompetence[options.domain] = updateDimension(undefined, scoreNum, now);
-    } else {
-      const dimensions = (fm.dimensions ??= {});
-      dimensions[options.dimension] = updateDimension(undefined, scoreNum, now);
-    }
-
-    const body = `# ${options.agentName} — Reputation Profile\n\nTracked since ${timestamp.split("T")[0]}.`;
-
-    await mkdir(join(root, REPUTATION_DIR), { recursive: true });
-    const filePath = slugToProfilePath(root, slug);
-    const content = serializeWorkspaceFile({
-      frontmatter: fm,
-      body,
-      filePath,
-    });
-    await atomicWriteFile(filePath, content);
+  if (outcome.isNew) {
     console.log(`Created reputation/${slug}.md — ${options.dimension}: ${scoreNum}`);
     return;
   }
 
-  // Update existing profile (locked — concurrent signals possible)
-  await withFileLock(profile.filePath, async () => {
-    const fm = profile.frontmatter;
-    fm.lastUpdated = timestamp;
-    fm.signals.push(signal);
-
-    if (!fm.dimensions) fm.dimensions = {};
-    if (!fm.domainCompetence) fm.domainCompetence = {};
-
-    if (options.dimension === "domain-competence" && options.domain) {
-      fm.domainCompetence[options.domain] = updateDimension(
-        fm.domainCompetence[options.domain],
-        scoreNum,
-        now
-      );
-    } else {
-      fm.dimensions[options.dimension] = updateDimension(
-        fm.dimensions[options.dimension],
-        scoreNum,
-        now
-      );
-    }
-
-    const content = serializeWorkspaceFile(profile);
-    await atomicWriteFile(profile.filePath, content);
-  });
-  const pfm = profile.frontmatter;
+  const pfm = outcome.record.frontmatter;
   const sampleSize =
     pfm.dimensions?.[options.dimension]?.sampleSize ??
     (options.domain ? pfm.domainCompetence?.[options.domain]?.sampleSize : undefined);

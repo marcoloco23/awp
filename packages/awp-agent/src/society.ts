@@ -7,12 +7,13 @@
 
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { AWP_VERSION, MANIFEST_PATH } from "@agent-workspace/core";
+import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
+import type { ReputationProfileFrontmatter, WorkspaceManifest } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   safeWriteJson,
   withFileLock,
   parseDocument,
-  stringifyDocument,
   getSocietiesRoot,
 } from "@agent-workspace/utils";
 import type { SocietyConfig, ManifestoConfig } from "./types.js";
@@ -209,19 +210,18 @@ export class SocietyManager {
     const now = new Date().toISOString();
     const did = `did:awp:experiment:${agentId}`;
 
-    // Create workspace manifest
-    const manifest = {
+    // Workspace manifest
+    const manifest: WorkspaceManifest = {
       awp: AWP_VERSION,
       name: agentId,
+      id: `urn:awp:workspace:${agentId}`,
       created: now,
       agent: {
         did,
-        name: `Agent ${agentNumber}`,
+        identityFile: "IDENTITY.md",
       },
     };
-    await writeFile(join(workspacePath, MANIFEST_PATH), JSON.stringify(manifest, null, 2), "utf-8");
 
-    // Create IDENTITY.md
     const identityFrontmatter = {
       awp: AWP_VERSION,
       type: "identity",
@@ -246,37 +246,16 @@ I am an experimental agent participating in AWP society experiments.
 - Society: ${manifestoId}
 - Workspace: ${workspacePath}
 `;
-    await writeFile(
-      join(workspacePath, "IDENTITY.md"),
-      stringifyDocument(identityContent, identityFrontmatter),
-      "utf-8"
-    );
 
-    // Create SOUL.md — generated from manifesto values if available
     const soulFrontmatter = {
       awp: AWP_VERSION,
       type: "soul",
     };
     const soulContent = generateSoulContent(manifesto);
-    await writeFile(
-      join(workspacePath, "SOUL.md"),
-      stringifyDocument(soulContent, soulFrontmatter),
-      "utf-8"
-    );
 
-    // Write manifesto.json for agent reference
-    if (manifesto) {
-      await writeFile(
-        join(workspacePath, "manifesto.json"),
-        JSON.stringify(manifesto, null, 2),
-        "utf-8"
-      );
-    }
-
-    // Create initial reputation profile (self)
-    const repFrontmatter = {
+    const repFrontmatter: ReputationProfileFrontmatter = {
       awp: AWP_VERSION,
-      rdp: "1.0.0",
+      rdp: RDP_VERSION,
       type: "reputation-profile",
       id: `reputation:${agentId}`,
       agentDid: did,
@@ -309,11 +288,43 @@ I am an experimental agent participating in AWP society experiments.
 
 Initial reputation profile for experiment participant.
 `;
-    await writeFile(
-      join(workspacePath, "reputation", `${agentId}.md`),
-      stringifyDocument(repContent, repFrontmatter),
-      "utf-8"
+
+    await withWorkspaceStore(
+      workspacePath,
+      async (store) => {
+        await store.setManifest(manifest);
+        await store.documents.upsert({
+          key: "IDENTITY.md",
+          docType: "identity",
+          frontmatter: identityFrontmatter,
+          body: identityContent,
+          updatedAt: now,
+        });
+        await store.documents.upsert({
+          key: "SOUL.md",
+          docType: "soul",
+          frontmatter: soulFrontmatter,
+          body: soulContent,
+          updatedAt: now,
+        });
+        await store.reputation.upsert({
+          slug: agentId,
+          frontmatter: repFrontmatter,
+          body: repContent,
+          updatedAt: now,
+        });
+      },
+      { mutate: true, sections: ["manifest", "documents", "reputation"] }
     );
+
+    // Write manifesto.json for agent reference
+    if (manifesto) {
+      await writeFile(
+        join(workspacePath, "manifesto.json"),
+        JSON.stringify(manifesto, null, 2),
+        "utf-8"
+      );
+    }
   }
 
   /**

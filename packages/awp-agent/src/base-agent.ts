@@ -2,19 +2,22 @@
  * Base agent class with shared functionality.
  *
  * Provides common methods for system prompt building, reputation fetching,
- * and identity loading that all agent implementations can use.
+ * and identity loading through `@agent-workspace/store`.
  */
 
-import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { REPUTATION_DIR } from "@agent-workspace/core";
+import type { ReputationDimension } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   getAgentDid as getAgentDidFromWorkspace,
   computeDecayedScore,
-  parseDocument,
 } from "@agent-workspace/utils";
-import type { ReputationDimension } from "@agent-workspace/core";
-import type { AgentAdapter, AgentTask, TaskResult, AgentReputation, ManifestoConfig } from "./types.js";
+import type {
+  AgentAdapter,
+  AgentTask,
+  TaskResult,
+  AgentReputation,
+  ManifestoConfig,
+} from "./types.js";
 
 /** Maximum tool call iterations to prevent infinite loops */
 export const MAX_ITERATIONS = 20;
@@ -26,12 +29,9 @@ export const DEFAULT_TIMEOUT_MS = 60_000;
  * Abstract base class for agent implementations.
  *
  * Provides shared functionality for:
- * - Building system prompts from IDENTITY.md and SOUL.md
- * - Fetching and computing reputation with decay
+ * - Building system prompts from IDENTITY.md and SOUL.md via `SocietyStore`
+ * - Fetching and computing reputation with decay via `SocietyStore`
  * - Loading agent identity from workspace manifest
- *
- * Subclasses must implement the `executeTask` method with their specific
- * LLM provider logic.
  */
 export abstract class BaseAgent implements AgentAdapter {
   protected _did: string | null = null;
@@ -58,101 +58,83 @@ export abstract class BaseAgent implements AgentAdapter {
   abstract executeTask(task: AgentTask): Promise<TaskResult>;
 
   /**
-   * Get the agent's current reputation profile.
+   * Get the agent's current reputation profile through `SocietyStore`.
    */
   async getReputation(): Promise<AgentReputation> {
     const did = await this.getAgentDid();
-    const repDir = join(this.workspace, REPUTATION_DIR);
+    const now = new Date();
 
-    try {
-      const files = await readdir(repDir);
-      const now = new Date();
+    const profiles = await withWorkspaceStore(
+      this.workspace,
+      (store) => store.reputation.list(),
+      { sections: ["reputation"] }
+    );
 
-      for (const f of files.filter((f) => f.endsWith(".md"))) {
-        try {
-          const raw = await readFile(join(repDir, f), "utf-8");
-          const { data } = parseDocument(raw);
+    const match = profiles.find((p) => p.frontmatter.agentDid === did);
+    if (match) {
+      const dimensions = match.frontmatter.dimensions || {};
+      const decayedDimensions: Record<string, ReputationDimension> = {};
+      let totalScore = 0;
+      let dimCount = 0;
 
-          if (data.agentDid === did) {
-            const dimensions = (data.dimensions as Record<string, ReputationDimension>) || {};
-
-            // Compute decayed scores
-            const decayedDimensions: Record<string, ReputationDimension> = {};
-            let totalScore = 0;
-            let dimCount = 0;
-
-            for (const [key, dim] of Object.entries(dimensions)) {
-              const decayedScore = computeDecayedScore(dim, now);
-              decayedDimensions[key] = { ...dim, score: decayedScore };
-              totalScore += decayedScore;
-              dimCount++;
-            }
-
-            return {
-              agentDid: did,
-              agentName: (data.agentName as string) || this.id,
-              dimensions: decayedDimensions,
-              overallScore: dimCount > 0 ? totalScore / dimCount : 0.5,
-            };
-          }
-        } catch {
-          continue;
-        }
+      for (const [key, dim] of Object.entries(dimensions)) {
+        const decayedScore = computeDecayedScore(dim, now);
+        decayedDimensions[key] = { ...dim, score: decayedScore };
+        totalScore += decayedScore;
+        dimCount += 1;
       }
-    } catch {
-      // No reputation directory
+
+      return {
+        agentDid: did,
+        agentName: match.frontmatter.agentName || this.id,
+        dimensions: decayedDimensions,
+        overallScore: dimCount > 0 ? totalScore / dimCount : 0.5,
+      };
     }
 
-    // Return default reputation
     return this.getDefaultReputation(did);
   }
 
   /**
-   * Get the agent's identity information.
+   * Get the agent's identity information through `SocietyStore`.
    */
   async getIdentity(): Promise<{ name: string; did: string; role?: string }> {
     const did = await this.getAgentDid();
     this._did = did;
 
-    try {
-      const identityPath = join(this.workspace, "IDENTITY.md");
-      const raw = await readFile(identityPath, "utf-8");
-      const { data } = parseDocument(raw);
+    const doc = await withWorkspaceStore(
+      this.workspace,
+      (store) => store.documents.get("IDENTITY.md"),
+      { sections: ["documents"] }
+    );
 
+    if (doc) {
       return {
-        name: (data.name as string) || this.id,
+        name: (doc.frontmatter.name as string) || this.id,
         did,
-        role: data.role as string | undefined,
+        role: doc.frontmatter.role as string | undefined,
       };
-    } catch {
-      return { name: this.id, did };
     }
+    return { name: this.id, did };
   }
 
   /**
-   * Build the system prompt for the agent from IDENTITY.md and SOUL.md.
+   * Build the system prompt for the agent from IDENTITY.md and SOUL.md via `SocietyStore`.
    */
   protected async buildSystemPrompt(task: AgentTask): Promise<string> {
-    let identity = "";
-    let soul = "";
+    const { identity, soul } = await withWorkspaceStore(
+      this.workspace,
+      async (store) => {
+        const idDoc = await store.documents.get("IDENTITY.md");
+        const soulDoc = await store.documents.get("SOUL.md");
+        return {
+          identity: idDoc ? idDoc.body.trim() : `You are agent ${this.id}.`,
+          soul: soulDoc ? soulDoc.body.trim() : "",
+        };
+      },
+      { sections: ["documents"] }
+    );
 
-    try {
-      const identityRaw = await readFile(join(this.workspace, "IDENTITY.md"), "utf-8");
-      const { content } = parseDocument(identityRaw);
-      identity = content.trim();
-    } catch {
-      identity = `You are agent ${this.id}.`;
-    }
-
-    try {
-      const soulRaw = await readFile(join(this.workspace, "SOUL.md"), "utf-8");
-      const { content } = parseDocument(soulRaw);
-      soul = content.trim();
-    } catch {
-      // No soul file
-    }
-
-    // Build manifesto context if available
     let manifestoSection = "";
     if (this.manifesto) {
       const sortedValues = Object.entries(this.manifesto.values)

@@ -1,25 +1,11 @@
-import { readFile, readdir, access } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  PROJECTS_DIR,
-  REPUTATION_DIR,
-  ARTIFACTS_DIR,
-  CONTRACTS_DIR,
   MEMORY_DIR,
-  ORGANIZATIONS_DIR,
   SYNC_REMOTES_FILE,
   SYNC_STATE_DIR,
   SYNC_CONFLICTS_DIR,
 } from "@agent-workspace/core";
-import {
-  computeDecayedScore,
-  buildOrgTree,
-  getOrgSummary,
-  resolveCapabilities,
-  validateOrgStructure,
-  parseDocument,
-  getSocietiesRoot,
-} from "@agent-workspace/utils";
 import type {
   IdentityFrontmatter,
   SoulFrontmatter,
@@ -27,7 +13,17 @@ import type {
   WorkspaceManifest,
   ReputationDimension,
   OrganizationFrontmatter,
+  ProjectFrontmatter,
 } from "@agent-workspace/core";
+import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
+import {
+  computeDecayedScore,
+  buildOrgTree,
+  getOrgSummary,
+  resolveCapabilities,
+  validateOrgStructure,
+  getSocietiesRoot,
+} from "@agent-workspace/utils";
 import type {
   ProjectSummary,
   ProjectDetail,
@@ -63,34 +59,6 @@ function getRoot(): string {
   return process.env.AWP_WORKSPACE || process.cwd();
 }
 
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function parseFile<T>(filePath: string): Promise<{ frontmatter: T; body: string } | null> {
-  try {
-    const raw = await readFile(filePath, "utf-8");
-    const { data, content } = parseDocument(raw);
-    return { frontmatter: data as T, body: content.trim() };
-  } catch {
-    return null;
-  }
-}
-
-async function listMdFiles(dir: string): Promise<string[]> {
-  try {
-    const files = await readdir(dir);
-    return files.filter((f) => f.endsWith(".md")).sort();
-  } catch {
-    return [];
-  }
-}
-
 function dimToSummary(name: string, dim: ReputationDimension, now: Date): DimensionSummary {
   return {
     name,
@@ -106,149 +74,174 @@ function dimToSummary(name: string, dim: ReputationDimension, now: Date): Dimens
 // Workspace
 // ---------------------------------------------------------------------------
 
+/**
+ * Read the workspace manifest from the active `SocietyStore`.
+ */
 export async function readManifest(): Promise<WorkspaceManifest | null> {
-  const root = getRoot();
-  try {
-    const raw = await readFile(join(root, ".awp", "workspace.json"), "utf-8");
-    return JSON.parse(raw) as WorkspaceManifest;
-  } catch {
-    return null;
-  }
+  return withWorkspaceStore(getRoot(), (store) => store.getManifest(), {
+    sections: ["manifest"],
+  });
 }
 
+/**
+ * Read `IDENTITY.md` frontmatter and body from the active `SocietyStore`.
+ */
 export async function readIdentity(): Promise<{
   frontmatter: IdentityFrontmatter;
   body: string;
 } | null> {
-  return parseFile<IdentityFrontmatter>(join(getRoot(), "IDENTITY.md"));
+  const doc = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.documents.get("IDENTITY.md"),
+    { sections: ["documents"] }
+  );
+  if (!doc) return null;
+  return {
+    frontmatter: doc.frontmatter as unknown as IdentityFrontmatter,
+    body: doc.body.trim(),
+  };
 }
 
+/**
+ * Read `SOUL.md` frontmatter and body from the active `SocietyStore`.
+ */
 export async function readSoul(): Promise<{ frontmatter: SoulFrontmatter; body: string } | null> {
-  return parseFile<SoulFrontmatter>(join(getRoot(), "SOUL.md"));
+  const doc = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.documents.get("SOUL.md"),
+    { sections: ["documents"] }
+  );
+  if (!doc) return null;
+  return {
+    frontmatter: doc.frontmatter as unknown as SoulFrontmatter,
+    body: doc.body.trim(),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Projects
 // ---------------------------------------------------------------------------
 
+/**
+ * List project summaries from the active `SocietyStore`.
+ */
 export async function listProjects(statusFilter?: string): Promise<ProjectSummary[]> {
-  const root = getRoot();
-  const dir = join(root, PROJECTS_DIR);
-  const files = await listMdFiles(dir);
-  const projects: ProjectSummary[] = [];
+  const records = await withWorkspaceStore(
+    getRoot(),
+    (store) =>
+      store.projects.list(
+        statusFilter ? { status: statusFilter as ProjectFrontmatter["status"] } : undefined
+      ),
+    { sections: ["projects"] }
+  );
 
-  for (const f of files) {
-    const parsed = await parseFile<Record<string, unknown>>(join(dir, f));
-    if (!parsed || parsed.frontmatter.type !== "project") continue;
-    if (statusFilter && parsed.frontmatter.status !== statusFilter) continue;
-    const fm = parsed.frontmatter;
-    projects.push({
-      slug: f.replace(/\.md$/, ""),
-      title: (fm.title as string) || f.replace(/\.md$/, ""),
+  return records.map((rec) => {
+    const fm = rec.frontmatter;
+    return {
+      slug: rec.slug,
+      title: fm.title || rec.slug,
       status: fm.status as ProjectSummary["status"],
-      taskCount: (fm.taskCount as number) || 0,
-      completedCount: (fm.completedCount as number) || 0,
-      deadline: fm.deadline as string | undefined,
-      owner: (fm.owner as string) || "unknown",
+      taskCount: fm.taskCount || 0,
+      completedCount: fm.completedCount || 0,
+      deadline: fm.deadline,
+      owner: fm.owner || "unknown",
       memberCount: Array.isArray(fm.members) ? fm.members.length : 0,
-      tags: fm.tags as string[] | undefined,
-    });
-  }
-  return projects;
+      tags: fm.tags,
+    };
+  });
 }
 
+/**
+ * Read project detail and its child tasks from the active `SocietyStore`.
+ */
 export async function readProject(slug: string): Promise<ProjectDetail | null> {
-  const root = getRoot();
-  const parsed = await parseFile<Record<string, unknown>>(join(root, PROJECTS_DIR, `${slug}.md`));
-  if (!parsed) return null;
+  return withWorkspaceStore(
+    getRoot(),
+    async (store) => {
+      const proj = await store.projects.get(slug);
+      if (!proj) return null;
 
-  const tasks: TaskSummary[] = [];
-  const taskDir = join(root, PROJECTS_DIR, slug, "tasks");
-  const taskFiles = await listMdFiles(taskDir);
+      const taskRecords = await store.tasks.list(slug);
+      const tasks: TaskSummary[] = taskRecords.map((t) => ({
+        slug: t.taskSlug,
+        title: t.frontmatter.title || t.taskSlug,
+        status: t.frontmatter.status as TaskSummary["status"],
+        assigneeSlug: t.frontmatter.assigneeSlug,
+        priority: (t.frontmatter.priority as TaskSummary["priority"]) || "medium",
+        deadline: t.frontmatter.deadline,
+        blockedBy: t.frontmatter.blockedBy || [],
+        blocks: t.frontmatter.blocks || [],
+        tags: t.frontmatter.tags,
+      }));
 
-  for (const tf of taskFiles) {
-    const tp = await parseFile<Record<string, unknown>>(join(taskDir, tf));
-    if (!tp || tp.frontmatter.type !== "task") continue;
-    const tfm = tp.frontmatter;
-    tasks.push({
-      slug: tf.replace(/\.md$/, ""),
-      title: (tfm.title as string) || tf.replace(/\.md$/, ""),
-      status: tfm.status as TaskSummary["status"],
-      assigneeSlug: tfm.assigneeSlug as string | undefined,
-      priority: (tfm.priority as TaskSummary["priority"]) || "medium",
-      deadline: tfm.deadline as string | undefined,
-      blockedBy: (tfm.blockedBy as string[]) || [],
-      blocks: (tfm.blocks as string[]) || [],
-      tags: tfm.tags as string[] | undefined,
-    });
-  }
-
-  return {
-    frontmatter: parsed.frontmatter as unknown as ProjectDetail["frontmatter"],
-    body: parsed.body,
-    tasks,
-  };
+      return {
+        frontmatter: proj.frontmatter as unknown as ProjectDetail["frontmatter"],
+        body: proj.body.trim(),
+        tasks,
+      };
+    },
+    { sections: ["projects", "tasks"] }
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Reputation
 // ---------------------------------------------------------------------------
 
+/**
+ * List reputation profile summaries with time-decayed scores.
+ */
 export async function listReputationProfiles(): Promise<ReputationSummary[]> {
-  const root = getRoot();
-  const dir = join(root, REPUTATION_DIR);
-  const files = await listMdFiles(dir);
+  const records = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.reputation.list(),
+    { sections: ["reputation"] }
+  );
   const now = new Date();
-  const profiles: ReputationSummary[] = [];
 
-  for (const f of files) {
-    const parsed = await parseFile<Record<string, unknown>>(join(dir, f));
-    if (!parsed || parsed.frontmatter.type !== "reputation-profile") continue;
-    const fm = parsed.frontmatter;
-
+  return records.map((rec) => {
+    const fm = rec.frontmatter;
     const dims: DimensionSummary[] = [];
-    const dimensionsMap = (fm.dimensions || {}) as Record<string, ReputationDimension>;
-    for (const [name, dim] of Object.entries(dimensionsMap)) {
+    for (const [name, dim] of Object.entries(fm.dimensions ?? {})) {
       dims.push(dimToSummary(name, dim, now));
     }
 
-    const domainMap = (fm.domainCompetence || {}) as Record<string, ReputationDimension>;
-
-    profiles.push({
-      slug: f.replace(/\.md$/, ""),
-      agentName: (fm.agentName as string) || "Unknown",
-      agentDid: (fm.agentDid as string) || "",
+    return {
+      slug: rec.slug,
+      agentName: fm.agentName || "Unknown",
+      agentDid: fm.agentDid || "",
       signalCount: Array.isArray(fm.signals) ? fm.signals.length : 0,
       dimensions: dims,
-      domainCount: Object.keys(domainMap).length,
-      lastUpdated: (fm.lastUpdated as string) || "",
-    });
-  }
-  return profiles;
+      domainCount: Object.keys(fm.domainCompetence ?? {}).length,
+      lastUpdated: fm.lastUpdated || "",
+    };
+  });
 }
 
+/**
+ * Read a single reputation profile with decayed dimensions, domains, and signals.
+ */
 export async function readReputationProfile(slug: string): Promise<ReputationDetail | null> {
-  const root = getRoot();
-  const parsed = await parseFile<Record<string, unknown>>(join(root, REPUTATION_DIR, `${slug}.md`));
-  if (!parsed) return null;
-  const fm = parsed.frontmatter;
+  const rec = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.reputation.get(slug),
+    { sections: ["reputation"] }
+  );
+  if (!rec) return null;
+
+  const fm = rec.frontmatter;
   const now = new Date();
 
-  const dims: DimensionSummary[] = [];
-  const dimensionsMap = (fm.dimensions || {}) as Record<string, ReputationDimension>;
-  for (const [name, dim] of Object.entries(dimensionsMap)) {
-    dims.push(dimToSummary(name, dim, now));
-  }
-
-  const domains: DimensionSummary[] = [];
-  const domainMap = (fm.domainCompetence || {}) as Record<string, ReputationDimension>;
-  for (const [name, dim] of Object.entries(domainMap)) {
-    domains.push(dimToSummary(name, dim, now));
-  }
+  const dims: DimensionSummary[] = Object.entries(fm.dimensions ?? {}).map(([name, dim]) =>
+    dimToSummary(name, dim, now)
+  );
+  const domains: DimensionSummary[] = Object.entries(fm.domainCompetence ?? {}).map(
+    ([name, dim]) => dimToSummary(name, dim, now)
+  );
 
   return {
     frontmatter: fm as unknown as ReputationDetail["frontmatter"],
-    body: parsed.body,
+    body: rec.body.trim(),
     dimensions: dims,
     domains,
     signals: (fm.signals as ReputationDetail["signals"]) || [],
@@ -259,38 +252,44 @@ export async function readReputationProfile(slug: string): Promise<ReputationDet
 // Artifacts
 // ---------------------------------------------------------------------------
 
+/**
+ * List knowledge artifact summaries from the active `SocietyStore`.
+ */
 export async function listArtifacts(tagFilter?: string): Promise<ArtifactSummary[]> {
-  const root = getRoot();
-  const dir = join(root, ARTIFACTS_DIR);
-  const files = await listMdFiles(dir);
-  const artifacts: ArtifactSummary[] = [];
+  const records = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.artifacts.list(tagFilter ? { tag: tagFilter } : undefined),
+    { sections: ["artifacts"] }
+  );
 
-  for (const f of files) {
-    const parsed = await parseFile<Record<string, unknown>>(join(dir, f));
-    if (!parsed || parsed.frontmatter.type !== "knowledge-artifact") continue;
-    const fm = parsed.frontmatter;
-    if (tagFilter && !((fm.tags as string[]) || []).includes(tagFilter)) continue;
-    artifacts.push({
-      slug: f.replace(/\.md$/, ""),
-      title: (fm.title as string) || f.replace(/\.md$/, ""),
-      confidence: fm.confidence as number | undefined,
-      version: (fm.version as number) || 1,
-      tags: fm.tags as string[] | undefined,
-      authors: (fm.authors as string[]) || [],
-      created: (fm.created as string) || "",
-      lastModified: fm.lastModified as string | undefined,
-    });
-  }
-  return artifacts;
+  return records.map((rec) => {
+    const fm = rec.frontmatter;
+    return {
+      slug: rec.slug,
+      title: fm.title || rec.slug,
+      confidence: fm.confidence,
+      version: fm.version || 1,
+      tags: fm.tags,
+      authors: fm.authors || [],
+      created: fm.created || "",
+      lastModified: fm.lastModified,
+    };
+  });
 }
 
+/**
+ * Read a knowledge artifact by slug from the active `SocietyStore`.
+ */
 export async function readArtifact(slug: string): Promise<ArtifactDetail | null> {
-  const root = getRoot();
-  const parsed = await parseFile<Record<string, unknown>>(join(root, ARTIFACTS_DIR, `${slug}.md`));
-  if (!parsed) return null;
+  const rec = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.artifacts.get(slug),
+    { sections: ["artifacts"] }
+  );
+  if (!rec) return null;
   return {
-    frontmatter: parsed.frontmatter as unknown as ArtifactDetail["frontmatter"],
-    body: parsed.body,
+    frontmatter: rec.frontmatter as unknown as ArtifactDetail["frontmatter"],
+    body: rec.body.trim(),
   };
 }
 
@@ -298,23 +297,25 @@ export async function readArtifact(slug: string): Promise<ArtifactDetail | null>
 // Contracts
 // ---------------------------------------------------------------------------
 
+/**
+ * List delegation contract summaries with computed weighted evaluation scores.
+ */
 export async function listContracts(statusFilter?: string): Promise<ContractSummary[]> {
-  const root = getRoot();
-  const dir = join(root, CONTRACTS_DIR);
-  const files = await listMdFiles(dir);
-  const contracts: ContractSummary[] = [];
+  const records = await withWorkspaceStore(
+    getRoot(),
+    (store) =>
+      store.contracts.list(
+        statusFilter ? { status: statusFilter as ContractStatus } : undefined
+      ),
+    { sections: ["contracts"] }
+  );
 
-  for (const f of files) {
-    const parsed = await parseFile<Record<string, unknown>>(join(dir, f));
-    if (!parsed || parsed.frontmatter.type !== "delegation-contract") continue;
-    const fm = parsed.frontmatter;
-    if (statusFilter && fm.status !== statusFilter) continue;
-
-    const evaluation = fm.evaluation as
-      | { result?: Record<string, number>; criteria?: Record<string, number> }
-      | undefined;
-    const hasEval = !!evaluation?.result;
+  return records.map((rec) => {
+    const fm = rec.frontmatter;
+    const evaluation = fm.evaluation;
+    const hasEval = Boolean(evaluation?.result);
     let weightedScore: number | undefined;
+
     if (hasEval && evaluation?.result && evaluation?.criteria) {
       let totalW = 0;
       let wSum = 0;
@@ -327,141 +328,161 @@ export async function listContracts(statusFilter?: string): Promise<ContractSumm
       if (totalW > 0) weightedScore = Math.round((wSum / totalW) * 100) / 100;
     }
 
-    const task = (fm.task as { description?: string }) || {};
-    contracts.push({
-      slug: f.replace(/\.md$/, ""),
+    return {
+      slug: rec.slug,
       status: fm.status as ContractSummary["status"],
-      delegator: (fm.delegator as string) || "",
-      delegate: (fm.delegate as string) || "",
-      delegateSlug: (fm.delegateSlug as string) || "",
-      description: task.description || "",
-      deadline: fm.deadline as string | undefined,
-      created: (fm.created as string) || "",
+      delegator: fm.delegator || "",
+      delegate: fm.delegate || "",
+      delegateSlug: fm.delegateSlug || "",
+      description: fm.task?.description || "",
+      deadline: fm.deadline,
+      created: fm.created || "",
       hasEvaluation: hasEval,
       weightedScore,
-    });
-  }
-  return contracts;
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
 
+/**
+ * Read daily memory logs sorted descending by date.
+ */
 export async function readMemoryLogs(limit = 14): Promise<DailyLogSummary[]> {
-  const root = getRoot();
-  const dir = join(root, MEMORY_DIR);
-  const files = await listMdFiles(dir);
-  const logs: DailyLogSummary[] = [];
+  const docs = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.documents.list(`${MEMORY_DIR}/`),
+    { sections: ["memory"] }
+  );
 
-  const sorted = files.sort().reverse().slice(0, limit);
-  for (const f of sorted) {
-    const parsed = await parseFile<Record<string, unknown>>(join(dir, f));
-    if (!parsed) continue;
-    const fm = parsed.frontmatter;
+  const sorted = [...docs].sort((a, b) => b.key.localeCompare(a.key)).slice(0, limit);
+  return sorted.map((doc) => {
+    const fm = doc.frontmatter;
+    const filename = doc.key.slice(`${MEMORY_DIR}/`.length);
     const entries =
       (fm.entries as Array<{ time?: string; content: string; tags?: string[] }>) || [];
-    logs.push({
-      date: (fm.date as string) || f.replace(/\.md$/, ""),
+    return {
+      date: (fm.date as string) || filename.replace(/\.md$/, ""),
       entryCount: entries.length,
       entries,
-    });
-  }
-  return logs;
+    };
+  });
 }
 
+/**
+ * Read `MEMORY.md` frontmatter and body from the active `SocietyStore`.
+ */
 export async function readLongTermMemory(): Promise<{
   frontmatter: MemoryLongtermFrontmatter;
   body: string;
 } | null> {
-  return parseFile<MemoryLongtermFrontmatter>(join(getRoot(), "MEMORY.md"));
+  const doc = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.documents.get("MEMORY.md"),
+    { sections: ["documents"] }
+  );
+  if (!doc) return null;
+  return {
+    frontmatter: doc.frontmatter as unknown as MemoryLongtermFrontmatter,
+    body: doc.body.trim(),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Health & Stats
 // ---------------------------------------------------------------------------
 
+/**
+ * Compute workspace health warnings (missing core docs, overdue contracts, decaying reputation).
+ */
 export async function computeWorkspaceHealth(): Promise<WorkspaceHealth> {
-  const root = getRoot();
-  const warnings: string[] = [];
-  const now = new Date();
-  const MS_PER_DAY = 86400000;
+  return withWorkspaceStore(
+    getRoot(),
+    async (store) => {
+      const warnings: string[] = [];
+      const now = new Date();
+      const MS_PER_DAY = 86400000;
 
-  if (!(await fileExists(join(root, "IDENTITY.md")))) warnings.push("IDENTITY.md missing");
-  if (!(await fileExists(join(root, "SOUL.md")))) warnings.push("SOUL.md missing");
-  if (!(await fileExists(join(root, ".awp", "workspace.json"))))
-    warnings.push(".awp/workspace.json missing");
+      if (!(await store.documents.get("IDENTITY.md"))) warnings.push("IDENTITY.md missing");
+      if (!(await store.documents.get("SOUL.md"))) warnings.push("SOUL.md missing");
+      if (!(await store.getManifest())) warnings.push(".awp/workspace.json missing");
 
-  // Check contract deadlines
-  const conDir = join(root, CONTRACTS_DIR);
-  for (const f of await listMdFiles(conDir)) {
-    const p = await parseFile<Record<string, unknown>>(join(conDir, f));
-    if (!p) continue;
-    const fm = p.frontmatter;
-    if (fm.deadline && (fm.status === "active" || fm.status === "draft")) {
-      if (new Date(fm.deadline as string) < now) {
-        warnings.push(`Contract "${f.replace(/\.md$/, "")}" is past deadline`);
-      }
-    }
-  }
-
-  // Check reputation decay
-  const repDir = join(root, REPUTATION_DIR);
-  for (const f of await listMdFiles(repDir)) {
-    const p = await parseFile<Record<string, unknown>>(join(repDir, f));
-    if (!p) continue;
-    const fm = p.frontmatter;
-    if (fm.lastUpdated) {
-      const days = Math.floor(
-        (now.getTime() - new Date(fm.lastUpdated as string).getTime()) / MS_PER_DAY
-      );
-      if (days > 30) {
-        warnings.push(`${f.replace(/\.md$/, "")} reputation decaying (no signal in ${days} days)`);
-      }
-    }
-  }
-
-  return { ok: warnings.length === 0, warnings };
-}
-
-export async function computeStats(): Promise<WorkspaceStats> {
-  const projects = await listProjects();
-  const artifacts = await listArtifacts();
-  const contracts = await listContracts();
-  const repProfiles = await listReputationProfiles();
-  const memLogs = await readMemoryLogs(999);
-
-  let totalTasks = 0;
-  let activeTasks = 0;
-  let completedTasks = 0;
-  for (const p of projects) {
-    totalTasks += p.taskCount;
-    completedTasks += p.completedCount;
-  }
-  // Count active tasks by reading task files
-  for (const p of projects) {
-    const detail = await readProject(p.slug);
-    if (detail) {
-      for (const t of detail.tasks) {
-        if (t.status === "in-progress" || t.status === "blocked" || t.status === "review") {
-          activeTasks++;
+      for (const contract of await store.contracts.list()) {
+        const fm = contract.frontmatter;
+        if (fm.deadline && (fm.status === "active" || fm.status === "draft")) {
+          if (new Date(fm.deadline) < now) {
+            warnings.push(`Contract "${contract.slug}" is past deadline`);
+          }
         }
       }
-    }
-  }
 
-  return {
-    projects: projects.length,
-    tasks: { total: totalTasks, active: activeTasks, completed: completedTasks },
-    artifacts: artifacts.length,
-    reputationProfiles: repProfiles.length,
-    contracts: {
-      total: contracts.length,
-      active: contracts.filter((c) => c.status === "active").length,
-      evaluated: contracts.filter((c) => c.status === "evaluated").length,
+      for (const rep of await store.reputation.list()) {
+        const fm = rep.frontmatter;
+        if (fm.lastUpdated) {
+          const days = Math.floor(
+            (now.getTime() - new Date(fm.lastUpdated).getTime()) / MS_PER_DAY
+          );
+          if (days > 30) {
+            warnings.push(`${rep.slug} reputation decaying (no signal in ${days} days)`);
+          }
+        }
+      }
+
+      return { ok: warnings.length === 0, warnings };
     },
-    memoryLogs: memLogs.length,
-  };
+    { sections: ["manifest", "documents", "contracts", "reputation"] }
+  );
+}
+
+/**
+ * Compute aggregate workspace statistics from the active `SocietyStore`.
+ */
+export async function computeStats(): Promise<WorkspaceStats> {
+  return withWorkspaceStore(
+    getRoot(),
+    async (store) => {
+      const projects = await store.projects.list();
+      const artifacts = await store.artifacts.list();
+      const contracts = await store.contracts.list();
+      const repProfiles = await store.reputation.list();
+      const memLogs = await store.documents.list(`${MEMORY_DIR}/`);
+
+      let totalTasks = 0;
+      let activeTasks = 0;
+      let completedTasks = 0;
+
+      for (const p of projects) {
+        totalTasks += p.frontmatter.taskCount || 0;
+        completedTasks += p.frontmatter.completedCount || 0;
+        const tasks = await store.tasks.list(p.slug);
+        for (const t of tasks) {
+          if (
+            t.frontmatter.status === "in-progress" ||
+            t.frontmatter.status === "blocked" ||
+            t.frontmatter.status === "review"
+          ) {
+            activeTasks += 1;
+          }
+        }
+      }
+
+      return {
+        projects: projects.length,
+        tasks: { total: totalTasks, active: activeTasks, completed: completedTasks },
+        artifacts: artifacts.length,
+        reputationProfiles: repProfiles.length,
+        contracts: {
+          total: contracts.length,
+          active: contracts.filter((c) => c.frontmatter.status === "active").length,
+          evaluated: contracts.filter((c) => c.frontmatter.status === "evaluated").length,
+        },
+        memoryLogs: memLogs.length,
+      };
+    },
+    { sections: ["projects", "tasks", "artifacts", "contracts", "reputation", "memory"] }
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -477,89 +498,84 @@ const AGENT_COLORS = [
   "#f472b6",
 ];
 
+/**
+ * List societies with experiment counts from the active `SocietyStore`.
+ */
 export async function listSocieties(statusFilter?: string): Promise<SocietySummary[]> {
-  const root = getSocietiesRoot();
-  let entries: string[];
-  try {
-    const all = await readdir(root, { withFileTypes: true });
-    entries = all.filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    return [];
-  }
+  return withWorkspaceStore(
+    getRoot(),
+    async (store) => {
+      const records = await store.societies.list(
+        statusFilter ? { status: statusFilter as "active" | "paused" | "archived" } : undefined
+      );
+      const summaries: SocietySummary[] = [];
 
-  const societies: SocietySummary[] = [];
-  for (const dir of entries) {
-    try {
-      const raw = await readFile(join(root, dir, "society.json"), "utf-8");
-      const config = JSON.parse(raw);
-      if (statusFilter && config.status !== statusFilter) continue;
-
-      let experimentCount = 0;
-      try {
-        const metricFiles = await readdir(join(root, dir, "metrics"));
-        experimentCount = metricFiles.filter((f: string) => f.endsWith(".json")).length;
-      } catch {
-        /* no metrics dir */
+      for (const config of records) {
+        const exps = await store.experiments.list(config.id);
+        summaries.push({
+          id: config.id,
+          manifestoId: config.manifestoId,
+          status: config.status,
+          agentCount: Array.isArray(config.agents) ? config.agents.length : 0,
+          currentCycle: config.currentCycle || 0,
+          createdAt: config.createdAt,
+          experimentCount: exps.length,
+        });
       }
 
-      societies.push({
-        id: config.id,
-        manifestoId: config.manifestoId,
-        status: config.status,
-        agentCount: Array.isArray(config.agents) ? config.agents.length : 0,
-        currentCycle: config.currentCycle || 0,
-        createdAt: config.createdAt,
-        experimentCount,
-      });
-    } catch {
-      /* skip directories without valid society.json */
-    }
-  }
-
-  return societies.sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      return summaries.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+    },
+    { sections: ["societies", "experiments"], societiesRoot: getSocietiesRoot() }
   );
 }
 
+/**
+ * Read detailed society metadata, agent roster, and experiment history.
+ */
 export async function readSocietyDetail(societyId: string): Promise<SocietyDetail | null> {
-  const root = getSocietiesRoot();
-  const societyDir = join(root, societyId);
+  const societiesRoot = getSocietiesRoot();
+  const societyDir = join(societiesRoot, societyId);
 
-  let config;
-  try {
-    const raw = await readFile(join(societyDir, "society.json"), "utf-8");
-    config = JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  return withWorkspaceStore(
+    getRoot(),
+    async (store) => {
+      const config = await store.societies.get(societyId);
+      if (!config) return null;
 
-  // Read agent info
-  const agents: SocietyAgentSummary[] = [];
-  const agentPaths: string[] = config.agents || [];
-  for (const agentPath of agentPaths) {
-    const agentId = agentPath.split("/").pop() || agentPath;
-    const agentDir = join(societyDir, agentId);
-    let name = agentId;
-    let did = "";
+      const storeAgents = await store.agents.list({ societyId });
+      const agentPaths: string[] = config.agents || [];
+      const agents: SocietyAgentSummary[] = [];
 
-    // Read IDENTITY.md for name
-    const identity = await parseFile<Record<string, unknown>>(join(agentDir, "IDENTITY.md"));
-    if (identity) {
-      name = (identity.frontmatter.name as string) || agentId;
-      did = (identity.frontmatter.did as string) || "";
-    }
+      for (const agentPath of agentPaths) {
+        const agentId = agentPath.split("/").pop() || agentPath;
+        const fromStore = storeAgents.find((a) => a.id === agentId);
+        let name = fromStore?.name ?? agentId;
+        let did = fromStore?.did ?? "";
 
-    agents.push({ id: agentId, name, did });
-  }
+        if (!fromStore) {
+          const identityDoc = await withWorkspaceStore(
+            join(societyDir, agentId),
+            (agentStore) => agentStore.documents.get("IDENTITY.md"),
+            { sections: ["documents"], ignoreEnvStore: true }
+          );
+          if (identityDoc) {
+            name = (identityDoc.frontmatter.name as string) || agentId;
+            did = (identityDoc.frontmatter.did as string) || "";
+          }
+        }
 
-  // Read experiments
-  const experiments: ExperimentListItem[] = [];
-  try {
-    const metricFiles = await readdir(join(societyDir, "metrics"));
-    for (const f of metricFiles.filter((mf: string) => mf.endsWith(".json"))) {
-      try {
-        const raw = await readFile(join(societyDir, "metrics", f), "utf-8");
-        const exp: ExperimentResult = JSON.parse(raw);
+        agents.push({ id: agentId, name, did });
+      }
+
+      const expRecords = await store.experiments.list(societyId);
+      const experiments: ExperimentListItem[] = [];
+      const fullExps = new Map<string, ExperimentResult>();
+
+      for (const rec of expRecords) {
+        const exp = rec.data as unknown as ExperimentResult;
+        fullExps.set(exp.experimentId, exp);
         experiments.push({
           experimentId: exp.experimentId,
           societyId: exp.societyId,
@@ -572,60 +588,53 @@ export async function readSocietyDetail(societyId: string): Promise<SocietyDetai
           criteriaMetCount: exp.successCriteriaResults.filter((c) => c.met).length,
           criteriaTotalCount: exp.successCriteriaResults.length,
         });
-      } catch {
-        /* skip invalid experiment files */
       }
-    }
-  } catch {
-    /* no metrics dir */
-  }
 
-  // Attach latest reputation to agents from most recent experiment
-  const sortedExps = [...experiments].sort(
-    (a, b) => new Date(b.endedAt).getTime() - new Date(a.endedAt).getTime()
-  );
-  if (sortedExps.length > 0) {
-    try {
-      const latestRaw = await readFile(
-        join(societyDir, "metrics", sortedExps[0].experimentId + ".json"),
-        "utf-8"
+      const sortedByEnded = [...experiments].sort(
+        (a, b) => new Date(b.endedAt).getTime() - new Date(a.endedAt).getTime()
       );
-      const latest: ExperimentResult = JSON.parse(latestRaw);
-      for (const agent of agents) {
-        const rep =
-          latest.finalReputations[agent.id] ??
-          (agent.did ? latest.finalReputations[agent.did] : undefined);
-        if (rep) {
-          agent.reputation = rep;
+      if (sortedByEnded.length > 0) {
+        const latest = fullExps.get(sortedByEnded[0].experimentId);
+        if (latest) {
+          for (const agent of agents) {
+            const rep =
+              latest.finalReputations[agent.id] ??
+              (agent.did ? latest.finalReputations[agent.did] : undefined);
+            if (rep) agent.reputation = rep;
+          }
         }
       }
-    } catch {
-      /* skip reputation lookup if parse fails */
-    }
-  }
 
-  return {
-    config,
-    agents,
-    experiments: experiments.sort(
-      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-    ),
-  };
+      return {
+        config: config as unknown as SocietyDetail["config"],
+        agents,
+        experiments: experiments.sort(
+          (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+        ),
+      };
+    },
+    { sections: ["societies", "experiments", "agents"], societiesRoot }
+  );
 }
 
+/**
+ * Read a single experiment result by society ID and experiment ID.
+ */
 export async function readExperiment(
   societyId: string,
   experimentId: string
 ): Promise<ExperimentResult | null> {
-  const root = getSocietiesRoot();
-  try {
-    const raw = await readFile(join(root, societyId, "metrics", experimentId + ".json"), "utf-8");
-    return JSON.parse(raw) as ExperimentResult;
-  } catch {
-    return null;
-  }
+  const rec = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.experiments.get(societyId, experimentId),
+    { sections: ["experiments"], societiesRoot: getSocietiesRoot() }
+  );
+  return rec ? (rec.data as unknown as ExperimentResult) : null;
 }
 
+/**
+ * Map experiment cycles to flat chart data points.
+ */
 export function computeCycleDataPoints(experiment: ExperimentResult): CycleDataPoint[] {
   return experiment.cycles.map((c) => ({
     cycle: c.cycleNumber,
@@ -638,16 +647,18 @@ export function computeCycleDataPoints(experiment: ExperimentResult): CycleDataP
 }
 
 // ---------------------------------------------------------------------------
-// Sync / Federation
+// Sync / Federation (snapshot sync utility)
 // ---------------------------------------------------------------------------
 
+/**
+ * Read snapshot sync remote & conflict overview from `.awp/sync`.
+ */
 export async function readSyncOverview(): Promise<SyncOverview> {
   const root = getRoot();
   const remotes: SyncRemoteSummary[] = [];
   let totalArtifactsSynced = 0;
   let totalSignalsSynced = 0;
 
-  // Load remote registry
   try {
     const raw = await readFile(join(root, SYNC_REMOTES_FILE), "utf-8");
     const registry = JSON.parse(raw) as {
@@ -658,7 +669,6 @@ export async function readSyncOverview(): Promise<SyncOverview> {
     };
 
     for (const [name, remote] of Object.entries(registry.remotes)) {
-      // Load per-remote sync state
       let trackedArtifacts = 0;
       let signalsSynced = 0;
 
@@ -691,7 +701,6 @@ export async function readSyncOverview(): Promise<SyncOverview> {
     /* no remotes configured */
   }
 
-  // Load conflicts
   const conflicts: SyncConflictSummary[] = [];
   try {
     const conflictFiles = await readdir(join(root, SYNC_CONFLICTS_DIR));
@@ -726,6 +735,9 @@ export async function readSyncOverview(): Promise<SyncOverview> {
   return { remotes, conflicts, totalArtifactsSynced, totalSignalsSynced };
 }
 
+/**
+ * Load two experiment results for statistical comparison.
+ */
 export async function readExperimentComparison(
   societyA: string,
   experimentA: string,
@@ -738,8 +750,10 @@ export async function readExperimentComparison(
   return { expA, expB };
 }
 
+/**
+ * Compute per-cycle agent reputation trajectories for timeline charts.
+ */
 export function computeReputationTimeline(experiment: ExperimentResult): ReputationTimelineData {
-  // Collect all agent IDs
   const agentIds = Object.keys(experiment.finalReputations);
   const agents = agentIds.map((id, i) => ({
     id,
@@ -747,22 +761,18 @@ export function computeReputationTimeline(experiment: ExperimentResult): Reputat
     color: AGENT_COLORS[i % AGENT_COLORS.length],
   }));
 
-  // Initialize scores at 0.5 (default starting reputation)
   const currentScores: Record<string, number> = {};
   for (const id of agentIds) {
     currentScores[id] = 50;
   }
 
   const points: Array<Record<string, number>> = [];
-
-  // Add initial point
   const initialPoint: Record<string, number> = { cycle: 0 };
   for (const id of agentIds) {
     initialPoint[id] = 50;
   }
   points.push(initialPoint);
 
-  // Apply reputation changes cycle by cycle, averaging per-dimension deltas per agent
   for (const cycle of experiment.cycles) {
     const cycleDeltas = new Map<string, number[]>();
     for (const change of cycle.reputationChanges) {
@@ -798,21 +808,15 @@ export function computeReputationTimeline(experiment: ExperimentResult): Reputat
 
 /**
  * Read the workspace org chart: a forest of organization units with rolled-up
- * member/capability/budget data and structural validation issues. Reuses the
- * OGP tree, summary, capability-resolution, and validation utilities so the
- * dashboard view matches `awp org tree` / `awp org validate` exactly.
+ * member/capability/budget data and structural validation issues.
  */
 export async function readOrgChart(): Promise<OrgChart> {
-  const dir = join(getRoot(), ORGANIZATIONS_DIR);
-  const files = await listMdFiles(dir);
-
-  const orgs: OrganizationFrontmatter[] = [];
-  for (const f of files) {
-    const parsed = await parseFile<OrganizationFrontmatter>(join(dir, f));
-    if (parsed && parsed.frontmatter.type === "organization") {
-      orgs.push(parsed.frontmatter);
-    }
-  }
+  const records = await withWorkspaceStore(
+    getRoot(),
+    (store) => store.orgs.list(),
+    { sections: ["orgs"] }
+  );
+  const orgs: OrganizationFrontmatter[] = records.map((r) => r.frontmatter);
 
   if (orgs.length === 0) {
     return { unitCount: 0, roots: [], issues: [] };
@@ -820,7 +824,6 @@ export async function readOrgChart(): Promise<OrgChart> {
 
   const tree = buildOrgTree(orgs);
   const issues = validateOrgStructure(orgs);
-
   const seenGlobal = new Set<string>();
 
   const build = (id: string, depth: number, visited: Set<string>): OrgUnitNode => {
@@ -828,7 +831,10 @@ export async function readOrgChart(): Promise<OrgChart> {
     const nextVisited = new Set(visited);
     nextVisited.add(id);
 
-    const org = tree.byId.get(id)!;
+    const org = tree.byId.get(id);
+    if (!org) {
+      throw new Error(`Org "${id}" missing from tree`);
+    }
     const summary = getOrgSummary(tree, id);
     const effective = resolveCapabilities(tree, id).effective;
     return {
@@ -854,16 +860,10 @@ export async function readOrgChart(): Promise<OrgChart> {
     };
   };
 
-  // Roots = units with no parent; render each as a tree. Orphans (parent set but
-  // missing) are surfaced as validation issues and also rendered as roots so
-  // nothing silently disappears from the view.
   const roots: OrgUnitNode[] = orgs
     .filter((org) => !org.parent || !tree.byId.has(org.parent))
     .map((org) => build(org.id, 0, new Set()));
 
-  // Pure cycles (every unit in the cycle has a parent inside the cycle) have no
-  // natural root; render one entry point per disconnected cycle so nothing is
-  // silently dropped and recursion always terminates.
   for (const org of orgs) {
     if (!seenGlobal.has(org.id)) {
       roots.push(build(org.id, 0, new Set()));

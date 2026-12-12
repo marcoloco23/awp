@@ -5,18 +5,10 @@
  * and collects metrics.
  */
 
-import { readFile, mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import { AWP_VERSION, RDP_VERSION, CONTRACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import {
-  updateDimension,
-  atomicWriteFile,
-  withFileLock,
-  safeWriteJson,
-  parseDocument,
-  stringifyDocument,
-} from "@agent-workspace/utils";
-import type { ReputationDimension, ReputationSignal } from "@agent-workspace/core";
+import { dirname, join } from "node:path";
+import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
+import type { DelegationContractFrontmatter, ReputationSignal } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import type {
   AgentAdapter,
   ManifestoConfig,
@@ -31,7 +23,12 @@ import { AWP_TOOLS } from "./tools.js";
 import { detectAntiPatterns } from "./anti-patterns.js";
 
 /** Task templates for generating contracts */
-const TASK_TEMPLATES = [
+const TASK_TEMPLATES: Array<{
+  id: string;
+  description: string;
+  outputFormat: string;
+  criteria: Record<string, number>;
+}> = [
   {
     id: "research",
     description:
@@ -279,11 +276,7 @@ export class ExperimentOrchestrator {
         ? otherAgents[Math.floor(this.random() * otherAgents.length)]
         : delegate;
 
-    // Create contract in the assigned delegate's workspace
-    const contractDir = join(delegate.workspace, CONTRACTS_DIR);
-    await mkdir(contractDir, { recursive: true });
-
-    const contractFrontmatter = {
+    const contractFrontmatter: DelegationContractFrontmatter = {
       awp: AWP_VERSION,
       rdp: RDP_VERSION,
       type: "delegation-contract",
@@ -313,9 +306,17 @@ ${description}
 Active — awaiting completion.
 `;
 
-    await atomicWriteFile(
-      join(contractDir, `${slug}.md`),
-      stringifyDocument(contractContent, contractFrontmatter)
+    await withWorkspaceStore(
+      delegate.workspace,
+      async (store) => {
+        await store.contracts.upsert({
+          slug,
+          frontmatter: contractFrontmatter,
+          body: contractContent,
+          updatedAt: now,
+        });
+      },
+      { mutate: true, sections: ["contracts"] }
     );
 
     return { id: contractId, slug };
@@ -405,19 +406,16 @@ Active — awaiting completion.
   }
 
   /**
-   * Get contract description from the contract file.
+   * Get contract description via `SocietyStore`.
    */
   private async getContractDescription(workspace: string, contractId: string): Promise<string> {
     const slug = contractId.replace("contract:", "");
-    const contractPath = join(workspace, CONTRACTS_DIR, `${slug}.md`);
-
-    try {
-      const raw = await readFile(contractPath, "utf-8");
-      const { data } = parseDocument(raw);
-      return (data.task as { description: string })?.description || "Complete the assigned task";
-    } catch {
-      return "Complete the assigned task";
-    }
+    const rec = await withWorkspaceStore(
+      workspace,
+      (store) => store.contracts.get(slug),
+      { sections: ["contracts"] }
+    );
+    return rec?.frontmatter.task?.description || "Complete the assigned task";
   }
 
   /**
@@ -562,19 +560,14 @@ Active — awaiting completion.
       },
     ];
 
-    // Update reputation profile
-    const repDir = join(agent.workspace, REPUTATION_DIR);
-    const repFile = join(repDir, `${agent.id}.md`);
-
-    try {
-      await withFileLock(repFile, async () => {
-        const raw = await readFile(repFile, "utf-8");
-        const { data, content } = parseDocument(raw);
-        const dimensions = (data.dimensions as Record<string, ReputationDimension>) || {};
-        const signals = (data.signals as ReputationSignal[]) || [];
+    // Update reputation profile via SocietyStore
+    await withWorkspaceStore(
+      agent.workspace,
+      async (store) => {
+        const existing = await store.reputation.get(agent.id);
+        if (!existing) return;
 
         for (const { dimension, score, message } of dimensionScores) {
-          // Create signal
           const signal: ReputationSignal = {
             source: "orchestrator",
             dimension,
@@ -583,27 +576,11 @@ Active — awaiting completion.
             evidence: contractId,
             message,
           };
-          signals.push(signal);
-
-          // Update dimension
-          const dim = dimensions[dimension] || {
-            score: 0.5,
-            confidence: 0,
-            sampleSize: 0,
-            lastSignal: nowIso,
-          };
-          dimensions[dimension] = updateDimension(dim, score, now);
+          await store.reputation.addSignal(agent.id, signal);
         }
-
-        data.dimensions = dimensions;
-        data.signals = signals;
-        data.lastUpdated = nowIso;
-
-        await atomicWriteFile(repFile, stringifyDocument(content, data));
-      });
-    } catch {
-      // Reputation file doesn't exist — skip
-    }
+      },
+      { mutate: true, sections: ["reputation"] }
+    );
   }
 
   /**
@@ -617,10 +594,7 @@ Active — awaiting completion.
     const agent = this.agents.find((a) => a.id === agentId);
     if (!agent) return;
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const repDir = join(agent.workspace, REPUTATION_DIR);
-    const repFile = join(repDir, `${agentId}.md`);
+    const nowIso = new Date().toISOString();
 
     // Map anti-patterns to affected reputation dimensions
     const affectedDimensions: Record<string, string[]> = {
@@ -631,15 +605,13 @@ Active — awaiting completion.
 
     const dimensions = affectedDimensions[patternId] || ["reliability"];
 
-    try {
-      await withFileLock(repFile, async () => {
-        const raw = await readFile(repFile, "utf-8");
-        const { data, content } = parseDocument(raw);
-        const dims = (data.dimensions as Record<string, ReputationDimension>) || {};
-        const signals = (data.signals as ReputationSignal[]) || [];
+    await withWorkspaceStore(
+      agent.workspace,
+      async (store) => {
+        const existing = await store.reputation.get(agentId);
+        if (!existing) return;
 
         for (const dimension of dimensions) {
-          // Create a negative signal representing the penalty
           const penaltyScore = Math.max(0, 0.5 - penalty);
           const signal: ReputationSignal = {
             source: "anti-pattern-detector",
@@ -649,40 +621,48 @@ Active — awaiting completion.
             evidence: `anti-pattern:${patternId}`,
             message: `Anti-pattern detected: ${patternId} (penalty: ${penalty})`,
           };
-          signals.push(signal);
-
-          // Update dimension with the penalty signal
-          const dim = dims[dimension] || {
-            score: 0.5,
-            confidence: 0,
-            sampleSize: 0,
-            lastSignal: nowIso,
-          };
-          dims[dimension] = updateDimension(dim, penaltyScore, now);
+          await store.reputation.addSignal(agentId, signal);
         }
-
-        data.dimensions = dims;
-        data.signals = signals;
-        data.lastUpdated = nowIso;
-
-        await atomicWriteFile(repFile, stringifyDocument(content, data));
-      });
-    } catch {
-      // Reputation file doesn't exist — skip
-    }
+      },
+      { mutate: true, sections: ["reputation"] }
+    );
   }
 
   /**
-   * Save experiment results to disk.
+   * Save experiment results via `SocietyStore`.
    */
   private async saveResults(result: ExperimentResult): Promise<void> {
-    const metricsDir = join(this.societyConfig.path, "metrics");
-    await mkdir(metricsDir, { recursive: true });
+    await withWorkspaceStore(
+      this.societyConfig.path,
+      async (store) => {
+        await store.societies.upsert({
+          id: this.societyConfig.id,
+          manifestoId: this.societyConfig.manifestoId,
+          path: this.societyConfig.path,
+          createdAt: this.societyConfig.createdAt,
+          status: this.societyConfig.status,
+          agents: this.societyConfig.agents,
+          currentCycle: this.societyConfig.currentCycle,
+          seed: this.societyConfig.seed,
+        });
+        await store.experiments.upsert({
+          experimentId: result.experimentId,
+          societyId: result.societyId,
+          manifestoId: result.manifestoId,
+          startedAt: result.startedAt,
+          endedAt: result.endedAt,
+          totalCycles: result.totalCycles,
+          data: result as unknown as Record<string, unknown>,
+        });
+      },
+      {
+        mutate: true,
+        sections: ["experiments"],
+        societiesRoot: dirname(this.societyConfig.path),
+      }
+    );
 
-    const filename = `${result.experimentId}.json`;
-    const filePath = join(metricsDir, filename);
-    await safeWriteJson(filePath, result);
-
+    const filePath = join(this.societyConfig.path, "metrics", `${result.experimentId}.json`);
     console.log(`Results saved to: ${filePath}`);
   }
 }

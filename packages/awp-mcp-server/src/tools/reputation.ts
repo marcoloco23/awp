@@ -1,20 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
-import type { ReputationDimension } from "@agent-workspace/core";
-import {
-  getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
-  getAgentDid,
-  computeDecayedScore,
-  updateDimension,
-} from "@agent-workspace/utils";
+import type { ReputationDimension, ReputationSignal } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
+import { getWorkspaceRoot, getAgentDid, computeDecayedScore } from "@agent-workspace/utils";
 
 /**
- * Register reputation-related tools: query, signal
+ * Register reputation-related tools: query, signal.
+ * All persistence flows through `@agent-workspace/store`.
  */
 export function registerReputationTools(server: McpServer): void {
   // --- Tool: awp_reputation_query ---
@@ -34,90 +26,68 @@ export function registerReputationTools(server: McpServer): void {
       const root = getWorkspaceRoot();
 
       if (!slug) {
-        // List all profiles
-        const repDir = join(root, REPUTATION_DIR);
-        let files: string[];
-        try {
-          files = await readdir(repDir);
-        } catch {
-          return {
-            content: [{ type: "text" as const, text: JSON.stringify({ profiles: [] }, null, 2) }],
-          };
-        }
-        const profiles: Record<string, unknown>[] = [];
-        for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-          try {
-            const raw = await readFile(join(repDir, f), "utf-8");
-            const { data } = parseDocument(raw);
-            if (data.type !== "reputation-profile") continue;
-            const signals = data.signals as unknown[] | undefined;
-            const dimensions = data.dimensions as Record<string, unknown> | undefined;
-            const domainCompetence = data.domainCompetence as Record<string, unknown> | undefined;
-            profiles.push({
-              slug: f.replace(/\.md$/, ""),
-              agentName: data.agentName,
-              agentDid: data.agentDid,
-              signalCount: signals?.length || 0,
-              dimensions: Object.keys(dimensions || {}),
-              domains: Object.keys(domainCompetence || {}),
-            });
-          } catch {
-            /* skip */
-          }
-        }
+        const records = await withWorkspaceStore(
+          root,
+          (store) => store.reputation.list(),
+          { sections: ["reputation"] }
+        );
+        const profiles = records.map((rec) => ({
+          slug: rec.slug,
+          agentName: rec.frontmatter.agentName,
+          agentDid: rec.frontmatter.agentDid,
+          signalCount: rec.frontmatter.signals?.length || 0,
+          dimensions: Object.keys(rec.frontmatter.dimensions || {}),
+          domains: Object.keys(rec.frontmatter.domainCompetence || {}),
+        }));
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ profiles }, null, 2) }],
         };
       }
 
-      // Read specific profile
-      const path = join(root, REPUTATION_DIR, `${slug}.md`);
-      try {
-        const raw = await readFile(path, "utf-8");
-        const { data, content } = parseDocument(raw);
-
-        // Apply decay to scores
-        const now = new Date();
-
-        const applyDecay = (dim: ReputationDimension) => {
-          if (!dim?.lastSignal) return dim;
-          const decayedScore = computeDecayedScore(dim, now);
-          return { ...dim, decayedScore };
-        };
-
-        const result: Record<string, unknown> = { ...data, body: content.trim() };
-
-        // Apply decay to dimensions
-        const dimensions = data.dimensions as Record<string, ReputationDimension> | undefined;
-        if (dimensions) {
-          result.dimensions = {};
-          const resultDimensions = result.dimensions as Record<string, unknown>;
-          for (const [name, dim] of Object.entries(dimensions)) {
-            if (dimension && name !== dimension) continue;
-            resultDimensions[name] = applyDecay(dim);
-          }
-        }
-        const domainCompetence = data.domainCompetence as
-          | Record<string, ReputationDimension>
-          | undefined;
-        if (domainCompetence) {
-          result.domainCompetence = {};
-          const resultDomains = result.domainCompetence as Record<string, unknown>;
-          for (const [name, dim] of Object.entries(domainCompetence)) {
-            if (domain && name !== domain) continue;
-            resultDomains[name] = applyDecay(dim);
-          }
-        }
-
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
-        };
-      } catch {
+      const record = await withWorkspaceStore(
+        root,
+        (store) => store.reputation.get(slug),
+        { sections: ["reputation"] }
+      );
+      if (!record) {
         return {
           content: [{ type: "text" as const, text: `Reputation profile "${slug}" not found.` }],
           isError: true,
         };
       }
+
+      const now = new Date();
+      const applyDecay = (dim: ReputationDimension) => {
+        if (!dim?.lastSignal) return dim;
+        return { ...dim, decayedScore: computeDecayedScore(dim, now) };
+      };
+
+      const result: Record<string, unknown> = {
+        ...record.frontmatter,
+        body: record.body.trim(),
+      };
+
+      if (record.frontmatter.dimensions) {
+        const decayedDims: Record<string, unknown> = {};
+        for (const [name, dim] of Object.entries(record.frontmatter.dimensions)) {
+          if (dimension && name !== dimension) continue;
+          decayedDims[name] = applyDecay(dim);
+        }
+        result.dimensions = decayedDims;
+      }
+
+      if (record.frontmatter.domainCompetence) {
+        const decayedDomains: Record<string, unknown> = {};
+        for (const [name, dim] of Object.entries(record.frontmatter.domainCompetence)) {
+          if (domain && name !== domain) continue;
+          decayedDomains[name] = applyDecay(dim);
+        }
+        result.domainCompetence = decayedDomains;
+      }
+
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
+      };
     }
   );
 
@@ -152,87 +122,49 @@ export function registerReputationTools(server: McpServer): void {
       agentName: newName,
     }) => {
       const root = getWorkspaceRoot();
-      const repDir = join(root, REPUTATION_DIR);
-      await mkdir(repDir, { recursive: true });
-      const filePath = join(repDir, `${slug}.md`);
       const sourceDid = await getAgentDid(root);
       const now = new Date();
       const timestamp = now.toISOString();
 
-      const signal: Record<string, unknown> = {
+      const signal: ReputationSignal = {
         source: sourceDid,
         dimension: dim,
         score,
         timestamp,
+        ...(domain ? { domain } : {}),
+        ...(evidence ? { evidence } : {}),
+        ...(message ? { message } : {}),
       };
-      if (domain) signal.domain = domain;
-      if (evidence) signal.evidence = evidence;
-      if (message) signal.message = message;
 
-      let isNew = false;
-      let fileData: { data: Record<string, unknown>; content: string };
-
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        fileData = parseDocument(raw);
-      } catch {
-        // New profile
-        if (!newDid || !newName) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: "Error: agentDid and agentName required for new profiles.",
-              },
-            ],
-            isError: true,
-          };
-        }
-        isNew = true;
-        fileData = {
-          data: {
-            awp: AWP_VERSION,
-            rdp: RDP_VERSION,
-            type: "reputation-profile",
-            id: `reputation:${slug}`,
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const existing = await store.reputation.get(slug);
+          if (!existing && (!newDid || !newName)) {
+            return { error: "Error: agentDid and agentName required for new profiles." };
+          }
+          await store.reputation.addSignal(slug, signal, {
             agentDid: newDid,
             agentName: newName,
-            lastUpdated: timestamp,
-            dimensions: {},
-            domainCompetence: {},
-            signals: [],
-          },
-          content: `\n# ${newName} — Reputation Profile\n\nTracked since ${timestamp.split("T")[0]}.\n`,
+            now,
+          });
+          return { isNew: !existing };
+        },
+        { mutate: true, sections: ["reputation"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
+        return {
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
         };
       }
-
-      fileData.data.lastUpdated = timestamp;
-      const signals = fileData.data.signals as unknown[];
-      signals.push(signal);
-
-      if (!fileData.data.dimensions) fileData.data.dimensions = {};
-      if (!fileData.data.domainCompetence) fileData.data.domainCompetence = {};
-
-      const dimensions = fileData.data.dimensions as Record<string, ReputationDimension>;
-      const domainCompetence = fileData.data.domainCompetence as Record<
-        string,
-        ReputationDimension
-      >;
-
-      if (dim === "domain-competence" && domain) {
-        domainCompetence[domain] = updateDimension(domainCompetence[domain], score, now);
-      } else {
-        dimensions[dim] = updateDimension(dimensions[dim], score, now);
-      }
-
-      const output = stringifyDocument(fileData.content, fileData.data);
-      await writeFile(filePath, output, "utf-8");
 
       return {
         content: [
           {
             type: "text" as const,
-            text: `${isNew ? "Created" : "Updated"} reputation/${slug}.md — ${dim}${domain ? `:${domain}` : ""}: ${score}`,
+            text: `${outcome.isNew ? "Created" : "Updated"} reputation/${slug}.md — ${dim}${domain ? `:${domain}` : ""}: ${score}`,
           },
         ],
       };
