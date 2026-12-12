@@ -8,7 +8,8 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { AgentTask, TaskResult, ToolCall, ToolDefinition, ManifestoConfig } from "./types.js";
 import { BaseAgent, MAX_ITERATIONS, DEFAULT_TIMEOUT_MS } from "./base-agent.js";
 import { AWP_TOOLS, executeToolCall } from "./tools.js";
-import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MAX_TOKENS } from "./constants.js";
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MAX_TOKENS, PRICING } from "./constants.js";
+import type { PolicyEngine } from "./policy-engine.js";
 
 /**
  * Convert OpenAI-style tool definitions to Anthropic format.
@@ -32,9 +33,11 @@ export class AnthropicAgent extends BaseAgent {
     workspace: string,
     private readonly model: string = DEFAULT_ANTHROPIC_MODEL,
     apiKey?: string,
-    manifesto?: ManifestoConfig
+    manifesto?: ManifestoConfig,
+    policyEngine?: PolicyEngine,
+    orgSlug?: string
   ) {
-    super(id, workspace, manifesto);
+    super(id, workspace, manifesto, policyEngine, orgSlug);
     this.client = new Anthropic({
       apiKey: apiKey || process.env.ANTHROPIC_API_KEY,
     });
@@ -86,6 +89,27 @@ export class AnthropicAgent extends BaseAgent {
 
         iterations++;
 
+        const actorDid = this._did ?? (await this.getAgentDid());
+
+        if (this.policyEngine) {
+          const preAuth = await this.policyEngine.authorizeLlmCall({
+            actorDid,
+            orgSlug: this.orgSlug,
+            model: this.model,
+          });
+          if (!preAuth.allowed) {
+            return {
+              success: false,
+              toolCalls,
+              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              durationMs: Date.now() - startTime,
+              error: preAuth.reason,
+              haltedReason: preAuth.reason,
+              rawResponse,
+            };
+          }
+        }
+
         // Call Anthropic
         const response = await this.client.messages.create({
           model: this.model,
@@ -96,8 +120,35 @@ export class AnthropicAgent extends BaseAgent {
         });
 
         // Track tokens
-        totalInputTokens += response.usage.input_tokens;
-        totalOutputTokens += response.usage.output_tokens;
+        const turnInput = response.usage.input_tokens;
+        const turnOutput = response.usage.output_tokens;
+        totalInputTokens += turnInput;
+        totalOutputTokens += turnOutput;
+
+        if (this.policyEngine) {
+          const turnSpend =
+            (turnInput * PRICING.anthropic.input + turnOutput * PRICING.anthropic.output) /
+            1_000_000;
+          const usageDecision = await this.policyEngine.recordLlmUsage({
+            actorDid,
+            orgSlug: this.orgSlug,
+            inputTokens: turnInput,
+            outputTokens: turnOutput,
+            spend: turnSpend,
+            model: this.model,
+          });
+          if (!usageDecision.allowed) {
+            return {
+              success: false,
+              toolCalls,
+              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              durationMs: Date.now() - startTime,
+              error: usageDecision.reason,
+              haltedReason: usageDecision.reason,
+              rawResponse,
+            };
+          }
+        }
 
         // Process response content blocks
         const toolUseBlocks: Anthropic.ToolUseBlock[] = [];
@@ -133,8 +184,19 @@ export class AnthropicAgent extends BaseAgent {
           const funcName = toolUse.name;
           const funcArgs = toolUse.input as Record<string, unknown>;
 
-          // Execute the tool
-          const result = await executeToolCall(this.workspace, funcName, funcArgs);
+          // Execute the tool through PolicyEngine when attached
+          const result = await executeToolCall(
+            this.workspace,
+            funcName,
+            funcArgs,
+            this.policyEngine
+              ? {
+                  policyEngine: this.policyEngine,
+                  actorDid,
+                  orgSlug: this.orgSlug,
+                }
+              : undefined
+          );
 
           const tc: ToolCall = {
             id: toolUse.id,
@@ -145,6 +207,31 @@ export class AnthropicAgent extends BaseAgent {
             durationMs: Date.now() - callStart,
           };
           toolCalls.push(tc);
+
+          if (result.pausedForApproval) {
+            return {
+              success: false,
+              paused: true,
+              pendingApprovalId: result.approvalId,
+              haltedReason: result.result,
+              toolCalls,
+              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              durationMs: Date.now() - startTime,
+              rawResponse,
+            };
+          }
+
+          if (result.budgetExceeded) {
+            return {
+              success: false,
+              error: result.result,
+              haltedReason: result.result,
+              toolCalls,
+              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              durationMs: Date.now() - startTime,
+              rawResponse,
+            };
+          }
 
           // Add to tool results
           toolResults.push({

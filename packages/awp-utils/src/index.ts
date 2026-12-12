@@ -114,3 +114,19 @@ export {
   checkMemberGates,
   getOrgSummary,
 } from "./organization.js";
+
+// Unified Governance Policy utilities
+export {
+  DEFAULT_IMMUTABLE_CONSTITUTION_FILES,
+  DEFAULT_GOVERNANCE_POLICY,
+  createGovernancePolicy,
+  migrateSwarmGovernanceToOrgEscalation,
+  migrateSoulGovernanceToCapabilities,
+  normalizeLegacyGovernance,
+  isConstitutionPath,
+  parseDeathTriggerCondition,
+  type LegacyManifestoInput,
+  type GovernanceNormalizationSources,
+  type NormalizedGovernanceResult,
+  type ParsedDeathTriggerCondition,
+} from "./policy.js";

@@ -25,11 +25,21 @@ export function registerSwarmTools(server: McpServer): void {
         name: z.string().optional().describe("Swarm name"),
         goal: z.string().describe("Swarm goal/objective"),
         projectId: z.string().optional().describe("Optional linked project ID"),
-        humanLead: z.string().optional().describe("Human lead user ID"),
-        vetoPower: z.boolean().optional().describe("Human veto power"),
+        orgId: z
+          .string()
+          .optional()
+          .describe("Owning OGP organization ID (org:<slug>) — preferred over legacy governance"),
+        humanLead: z
+          .string()
+          .optional()
+          .describe("Deprecated: Human lead user ID (prefer OGP orgId + OrgEscalation)"),
+        vetoPower: z
+          .boolean()
+          .optional()
+          .describe("Deprecated: Human veto power (prefer OGP orgId + OrgEscalation)"),
       },
     },
-    async ({ slug, name, goal, projectId, humanLead, vetoPower }) => {
+    async ({ slug, name, goal, projectId, orgId, humanLead, vetoPower }) => {
       const root = getWorkspaceRoot();
       const now = new Date().toISOString();
       const swarmName =
@@ -57,6 +67,7 @@ export function registerSwarmTools(server: McpServer): void {
             created: now,
             roles: [],
             ...(projectId ? { projectId } : {}),
+            ...(orgId ? { orgId } : {}),
             ...(humanLead || vetoPower !== undefined
               ? {
                   governance: {

@@ -19,6 +19,9 @@ export const CDP_VERSION = "1.0";
 /** Current OGP (Organization Protocol) version */
 export const OGP_VERSION = "1.0";
 
+/** Current Governance Policy schema version */
+export const POLICY_VERSION = "1.0";
+
 /** Required workspace files */
 export const REQUIRED_FILES = ["IDENTITY.md", "SOUL.md"] as const;
 
@@ -86,6 +89,7 @@ export const FILE_TYPE_MAP: Record<string, string> = {
   task: "projects/",
   swarm: "swarms/",
   organization: "organizations/",
+  "governance-policy": "POLICY.md",
 };
 
 const BUNDLED_SCHEMAS_DIR = join(__dirname, "..", "schemas");

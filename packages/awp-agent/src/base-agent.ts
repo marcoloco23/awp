@@ -18,6 +18,7 @@ import type {
   AgentReputation,
   ManifestoConfig,
 } from "./types.js";
+import type { PolicyEngine } from "./policy-engine.js";
 
 /** Maximum tool call iterations to prevent infinite loops */
 export const MAX_ITERATIONS = 20;
@@ -35,12 +36,28 @@ export const DEFAULT_TIMEOUT_MS = 60_000;
  */
 export abstract class BaseAgent implements AgentAdapter {
   protected _did: string | null = null;
+  protected policyEngine?: PolicyEngine;
+  protected orgSlug?: string;
 
   constructor(
     public readonly id: string,
     public readonly workspace: string,
-    protected readonly manifesto?: ManifestoConfig
-  ) {}
+    protected readonly manifesto?: ManifestoConfig,
+    policyEngine?: PolicyEngine,
+    orgSlug?: string
+  ) {
+    this.policyEngine = policyEngine;
+    this.orgSlug = orgSlug;
+  }
+
+  /**
+   * Attach a deterministic `PolicyEngine` (and optional OGP `orgSlug`) to
+   * enforce budgets, constitution locks, and HitL approvals on every turn.
+   */
+  attachPolicyEngine(policyEngine: PolicyEngine, orgSlug?: string): void {
+    this.policyEngine = policyEngine;
+    if (orgSlug !== undefined) this.orgSlug = orgSlug;
+  }
 
   /**
    * Get the agent's DID. Must call getIdentity() first.

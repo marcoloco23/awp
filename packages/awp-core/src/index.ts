@@ -52,12 +52,34 @@ export type {
   OrgKPI,
 } from "./types/organization.js";
 
+export type {
+  PolicyEnforcementMode,
+  PolicyDecisionOutcome,
+  ConstitutionMutator,
+  ConstitutionPolicy,
+  PropagationPolicy,
+  SpawnPolicy,
+  DeathTriggerMetric,
+  ComparisonOperator,
+  DeathTriggerAction,
+  DeathTriggerRule,
+  LifecyclePolicy,
+  HighBlastRadiusArgRule,
+  ApprovalPolicy,
+  AntiPatternRule,
+  JuryPolicy,
+  GovernancePolicy,
+  PartialGovernancePolicy,
+  PolicyFrontmatter,
+} from "./types/policy.js";
+
 export {
   AWP_VERSION,
   SMP_VERSION,
   RDP_VERSION,
   CDP_VERSION,
   OGP_VERSION,
+  POLICY_VERSION,
   REQUIRED_FILES,
   OPTIONAL_FILES,
   ALL_WORKSPACE_FILES,

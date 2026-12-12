@@ -50,7 +50,11 @@ export function computeBudgetDebit(
       ? { toolCalls: (existingBudget.consumption.toolCalls ?? 0) + delta.toolCalls }
       : {}),
     ...(delta.spend !== undefined
-      ? { spend: (existingBudget.consumption.spend ?? 0) + delta.spend }
+      ? {
+          spend:
+            Math.round(((existingBudget.consumption.spend ?? 0) + delta.spend) * 1_000_000) /
+            1_000_000,
+        }
       : {}),
   };
 

@@ -1,4 +1,5 @@
 import type { BaseFrontmatter } from "./workspace.js";
+import type { PartialGovernancePolicy } from "./policy.js";
 
 /**
  * Depth tier of an organization unit. Tiers descend org > division > team.
@@ -162,6 +163,8 @@ export interface OrganizationFrontmatter extends BaseFrontmatter {
   projects?: string[];
   /** Owned CDP swarm:<slug> IDs (reference, not nesting) */
   swarms?: string[];
+  /** Optional declarative Public Governance Graph / policy overrides for this unit */
+  policy?: PartialGovernancePolicy;
   /** Classification tags */
   tags?: string[];
 }

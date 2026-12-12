@@ -1,7 +1,8 @@
 import type { BaseFrontmatter } from "./workspace.js";
 
 /**
- * Human governance settings for a swarm
+ * Human governance settings for a swarm.
+ * @deprecated Unified into OGP `OrgEscalation` and `GovernancePolicy` (`orgId` back-reference).
  */
 export interface SwarmGovernance {
   /** User ID of the human lead (e.g., 'user:marc') */
@@ -46,7 +47,10 @@ export interface SwarmFrontmatter extends BaseFrontmatter {
   status: "recruiting" | "active" | "completed" | "disbanded";
   /** Swarm creation timestamp (ISO 8601) */
   created: string;
-  /** Optional human governance settings */
+  /**
+   * Optional human governance settings.
+   * @deprecated Prefer linking to an OGP unit via `orgId` and configuring `OrgEscalation` / `GovernancePolicy`.
+   */
   governance?: SwarmGovernance;
   /** Roles needed for this swarm */
   roles: SwarmRole[];

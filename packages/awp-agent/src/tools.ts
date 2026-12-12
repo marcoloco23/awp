@@ -1,15 +1,67 @@
 /**
- * AWP tools in OpenAI function calling format.
+ * AWP tools in OpenAI function calling format with deterministic tool-layer
+ * PolicyEngine enforcement.
  *
- * These tool definitions mirror the MCP server tools but are formatted
- * for OpenAI's function calling API.
+ * All constitution immutability checks, action-level HitL approvals, propagation
+ * circuit breakers, and tool-call budget debits are enforced here at the tool
+ * boundary rather than via LLM prompts.
  */
 
 import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter } from "@agent-workspace/core";
 import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
-import { getAgentDid, stripUndefined } from "@agent-workspace/utils";
+import {
+  getAgentDid,
+  isConstitutionPath,
+  stripUndefined,
+} from "@agent-workspace/utils";
+import type { PolicyDecision, PolicyEngine } from "./policy-engine.js";
 import type { ToolDefinition } from "./types.js";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool Execution Context & Result
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Optional deterministic governance context passed into `executeToolCall`.
+ */
+export interface ToolExecutionContext {
+  /** Active `PolicyEngine` enforcing budgets, constitution lock, propagation, and HitL */
+  policyEngine?: PolicyEngine;
+  /** Calling actor DID (defaults to workspace agent DID) */
+  actorDid?: string;
+  /** OGP organization slug for nested budget & capability resolution */
+  orgSlug?: string;
+  /** Principal class requesting mutation (defaults to `"agent"`) */
+  principalType?: "agent" | "human_owner";
+  /** Passed `rule_patch` proposal ID when amending constitution via supermajority */
+  rulePatchProposalId?: string;
+  /** Existing HitL approval ID when resuming a paused irreversible/high-blast-radius action */
+  approvalId?: string;
+  /** Optional explicit capability identifier override for custom tools */
+  capability?: string;
+  /** Optional explicit irreversibility flag for custom tools */
+  irreversible?: boolean;
+  /** Optional action confidence (0.0-1.0) checked against escalation threshold */
+  confidence?: number;
+}
+
+/**
+ * Structured outcome returned by `executeToolCall`.
+ */
+export interface ToolExecutionResult {
+  result: string;
+  isError?: boolean;
+  isComplete?: boolean;
+  /** True when execution paused cleanly awaiting HitL approval */
+  pausedForApproval?: boolean;
+  /** Persisted pending approval ID when `pausedForApproval` is true */
+  approvalId?: string;
+  /** True when halted by an atomic OGP budget circuit breaker */
+  budgetExceeded?: boolean;
+  /** PolicyEngine decision that evaluated this invocation, when attached */
+  policyDecision?: PolicyDecision;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool Definitions
@@ -172,60 +224,213 @@ export const AWP_TOOLS: ToolDefinition[] = [
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Constitution & Policy Target Resolution
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CONSTITUTION_TOOL_TARGETS: Record<string, string> = {
+  awp_identity_write: "IDENTITY.md",
+  awp_soul_write: "SOUL.md",
+  awp_heartbeat_write: "HEARTBEAT.md",
+  awp_policy_write: "POLICY.md",
+};
+
+function resolveTargetPath(name: string, args: Record<string, unknown>): string | undefined {
+  if (name in CONSTITUTION_TOOL_TARGETS) {
+    return CONSTITUTION_TOOL_TARGETS[name];
+  }
+  if (name === "awp_document_write" || name === "awp_workspace_write") {
+    const key = (args.path ?? args.key ?? args.file) as string | undefined;
+    return key;
+  }
+  if (name === "awp_artifact_write" && typeof args.slug === "string") {
+    const slug = args.slug;
+    if (slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
+      return slug;
+    }
+    return `artifacts/${slug}.md`;
+  }
+  return undefined;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Tool Execution
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Execute a tool call and return the result as a string.
+ * Execute a tool call and return the result.
  *
- * @param workspace - Path to the agent's workspace
- * @param name - Tool name
- * @param args - Tool arguments
- * @returns Result string or error message
+ * Enforces `PolicyEngine` rules deterministically at the tool layer when
+ * `context.policyEngine` is supplied, and always guards against worker self-edits
+ * to immutable constitution files (`IDENTITY.md`, `SOUL.md`, schedules, policy).
  */
 export async function executeToolCall(
   workspace: string,
   name: string,
-  args: Record<string, unknown>
-): Promise<{ result: string; isError?: boolean; isComplete?: boolean }> {
+  args: Record<string, unknown>,
+  context?: ToolExecutionContext
+): Promise<ToolExecutionResult> {
   try {
+    const targetPath = resolveTargetPath(name, args);
+
+    // Hard constitution guard even when no PolicyEngine instance was injected
+    if (
+      !context?.policyEngine &&
+      targetPath &&
+      isConstitutionPath(targetPath) &&
+      context?.principalType !== "human_owner"
+    ) {
+      return {
+        result: `Policy denied: worker agents have read-only access to immutable constitution file "${targetPath}"`,
+        isError: true,
+      };
+    }
+
+    // Deterministic PolicyEngine gate (status, constitution, directory limit, HitL, budget)
+    let policyDecision: PolicyDecision | undefined;
+    if (context?.policyEngine) {
+      const actorDid = context.actorDid ?? (await getAgentDid(workspace));
+      const isDirectoryQuery = name === "awp_directory_query";
+
+      // Message send uses dedicated propagation circuit breaker
+      if (name === "awp_message_send") {
+        const msgDecision = await context.policyEngine.evaluateMessageSend({
+          actorDid,
+          orgId: context.orgSlug ? `org:${context.orgSlug}` : undefined,
+          channel: String(args.channel ?? "general"),
+          recipientDid: typeof args.recipientDid === "string" ? args.recipientDid : undefined,
+          body: String(args.body ?? ""),
+          hopCount: typeof args.hopCount === "number" ? args.hopCount : 0,
+          maxHops: typeof args.maxHops === "number" ? args.maxHops : undefined,
+          originatorDid: typeof args.originatorDid === "string" ? args.originatorDid : undefined,
+          delegationChain: Array.isArray(args.delegationChain)
+            ? (args.delegationChain as string[])
+            : undefined,
+        });
+        if (!msgDecision.allowed) {
+          return {
+            result: `Policy blocked message (${msgDecision.rule}): ${msgDecision.reason}`,
+            isError: true,
+            policyDecision: msgDecision,
+          };
+        }
+        return {
+          result: `Message sent on channel "${String(args.channel ?? "general")}"`,
+          policyDecision: msgDecision,
+        };
+      }
+
+      policyDecision = await context.policyEngine.authorizeToolCall({
+        actorDid,
+        toolName: name,
+        toolArgs: args,
+        orgSlug: context.orgSlug,
+        capability: context.capability,
+        irreversible: context.irreversible,
+        targetPath,
+        principalType: context.principalType,
+        rulePatchProposalId: context.rulePatchProposalId,
+        approvalId: context.approvalId,
+        confidence: context.confidence ?? (typeof args.confidence === "number" ? args.confidence : undefined),
+        isDirectoryQuery,
+      });
+
+      if (!policyDecision.allowed) {
+        if (policyDecision.outcome === "require_approval") {
+          return {
+            result: `Paused for HitL approval (${policyDecision.approval?.id ?? "pending"}): ${policyDecision.reason}`,
+            isError: false,
+            pausedForApproval: true,
+            approvalId: policyDecision.approval?.id,
+            policyDecision,
+          };
+        }
+        return {
+          result: `Policy blocked tool "${name}" (${policyDecision.rule}): ${policyDecision.reason}`,
+          isError: true,
+          budgetExceeded: policyDecision.rule === "budget",
+          policyDecision,
+        };
+      }
+    }
+
     switch (name) {
       case "awp_artifact_read":
-        return await executeArtifactRead(workspace, args.slug as string);
+        return {
+          ...(await executeArtifactRead(workspace, args.slug as string)),
+          policyDecision,
+        };
 
       case "awp_artifact_write":
-        return await executeArtifactWrite(workspace, {
-          slug: args.slug as string,
-          title: args.title as string | undefined,
-          content: args.content as string,
-          confidence: args.confidence as number | undefined,
-          message: args.message as string | undefined,
-        });
+        return {
+          ...(await executeArtifactWrite(workspace, {
+            slug: args.slug as string,
+            title: args.title as string | undefined,
+            content: args.content as string,
+            confidence: args.confidence as number | undefined,
+            message: args.message as string | undefined,
+          })),
+          policyDecision,
+        };
 
       case "awp_artifact_list":
-        return await executeArtifactList(workspace, args.tag as string | undefined);
+        return {
+          ...(await executeArtifactList(workspace, args.tag as string | undefined)),
+          policyDecision,
+        };
 
       case "awp_contract_accept":
-        return await executeContractAccept(workspace, args.slug as string);
+        return {
+          ...(await executeContractAccept(workspace, args.slug as string)),
+          policyDecision,
+        };
 
       case "awp_contract_complete":
-        return await executeContractComplete(workspace, {
-          slug: args.slug as string,
-          outputSlug: args.outputSlug as string | undefined,
-          message: args.message as string | undefined,
-        });
+        return {
+          ...(await executeContractComplete(workspace, {
+            slug: args.slug as string,
+            outputSlug: args.outputSlug as string | undefined,
+            message: args.message as string | undefined,
+          })),
+          policyDecision,
+        };
 
       case "awp_reputation_query":
-        return await executeReputationQuery(workspace, args.slug as string);
+        return {
+          ...(await executeReputationQuery(workspace, args.slug as string)),
+          policyDecision,
+        };
+
+      case "awp_document_write":
+      case "awp_workspace_write":
+      case "awp_identity_write":
+      case "awp_soul_write":
+      case "awp_heartbeat_write":
+      case "awp_policy_write":
+        return {
+          ...(await executeDocumentWrite(
+            workspace,
+            targetPath ?? String(args.path ?? args.key ?? ""),
+            String(args.content ?? ""),
+            (args.frontmatter as Record<string, unknown> | undefined) ?? undefined
+          )),
+          policyDecision,
+        };
+
+      case "awp_directory_query":
+        return {
+          result: JSON.stringify({ query: args.query ?? "", status: "ok" }),
+          policyDecision,
+        };
 
       case "task_complete":
         return {
           result: `Task complete: ${args.summary as string}`,
           isComplete: true,
+          policyDecision,
         };
 
       default:
-        return { result: `Unknown tool: ${name}`, isError: true };
+        return { result: `Unknown tool: ${name}`, isError: true, policyDecision };
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -236,6 +441,41 @@ export async function executeToolCall(
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool Implementations (backed by @agent-workspace/store)
 // ─────────────────────────────────────────────────────────────────────────────
+
+async function executeDocumentWrite(
+  workspace: string,
+  docKey: string,
+  content: string,
+  frontmatter?: Record<string, unknown>
+): Promise<{ result: string; isError?: boolean }> {
+  if (!docKey) {
+    return { result: "Missing document path/key", isError: true };
+  }
+  const now = new Date().toISOString();
+  await withWorkspaceStore(
+    workspace,
+    async (store) => {
+      const existing = await store.documents.get(docKey);
+      await store.documents.upsert({
+        key: docKey,
+        docType:
+          (typeof frontmatter?.type === "string" ? frontmatter.type : undefined) ??
+          existing?.docType ??
+          "document",
+        frontmatter: {
+          ...(existing?.frontmatter ?? { awp: AWP_VERSION }),
+          ...(frontmatter ?? {}),
+          lastModified: now,
+        },
+        body: `\n${content}\n`,
+        updatedAt: now,
+      });
+    },
+    { mutate: true, sections: ["documents"] }
+  );
+
+  return { result: `Updated ${docKey}` };
+}
 
 async function executeArtifactRead(
   workspace: string,
@@ -278,8 +518,14 @@ async function executeArtifactWrite(
     confidence?: number;
     message?: string;
   }
-): Promise<{ result: string }> {
+): Promise<{ result: string; isError?: boolean }> {
   const { slug, title, content: bodyContent, confidence, message } = params;
+  if (slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
+    return {
+      result: `Invalid artifact slug "${slug}": path traversal characters are forbidden`,
+      isError: true,
+    };
+  }
   const did = await getAgentDid(workspace);
   const now = new Date().toISOString();
 

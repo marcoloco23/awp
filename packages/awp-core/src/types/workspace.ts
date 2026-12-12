@@ -76,9 +76,14 @@ export interface SoulFrontmatter extends BaseFrontmatter {
   vibe?: string;
   /** Core values that guide behavior */
   values?: SoulValue[];
-  /** Behavioral boundaries and constraints */
+  /**
+   * Behavioral boundaries and constraints
+   */
   boundaries?: SoulBoundary[];
-  /** Governance rules for human oversight */
+  /**
+   * Governance rules for human oversight.
+   * @deprecated Use `GovernancePolicy` (`packages/awp-core/src/types/policy.ts`) with OGP `OrgCapability` / `OrgEscalation`.
+   */
   governance?: SoulGovernance;
 }
 
@@ -102,7 +107,10 @@ export interface SoulBoundary {
   severity: "hard" | "soft";
 }
 
-/** Governance rules defining what requires human approval */
+/**
+ * Governance rules defining what requires human approval.
+ * @deprecated Unified into `GovernancePolicy.approvals` and OGP `OrgCapability`.
+ */
 export interface SoulGovernance {
   /** Actions that always require human approval */
   humanApprovalRequired?: string[];
@@ -201,6 +209,7 @@ import type { DelegationContractFrontmatter } from "./contract.js";
 import type { ProjectFrontmatter, TaskFrontmatter } from "./project.js";
 import type { SwarmFrontmatter } from "./swarm.js";
 import type { OrganizationFrontmatter } from "./organization.js";
+import type { PolicyFrontmatter } from "./policy.js";
 
 /**
  * Union of all frontmatter types
@@ -220,7 +229,8 @@ export type AnyFrontmatter =
   | ProjectFrontmatter
   | TaskFrontmatter
   | SwarmFrontmatter
-  | OrganizationFrontmatter;
+  | OrganizationFrontmatter
+  | PolicyFrontmatter;
 
 /**
  * A parsed AWP workspace file containing YAML frontmatter and markdown body.

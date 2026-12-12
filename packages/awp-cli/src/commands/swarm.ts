@@ -4,6 +4,7 @@ import {
   findCandidatesForRole,
   autoRecruitSwarm,
   getSwarmStaffingSummary,
+  migrateSwarmGovernanceToOrgEscalation,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles } from "../lib/reputation.js";
@@ -315,15 +316,24 @@ export async function swarmShowCommand(swarmSlug: string): Promise<void> {
   console.log(`Created:  ${fm.created}`);
   if (fm.projectId) console.log(`Project:  ${fm.projectId}`);
 
+  if (fm.orgId) console.log(`Org:      ${fm.orgId}`);
+
   if (fm.governance) {
+    const warnings: string[] = [];
+    const escalation = migrateSwarmGovernanceToOrgEscalation(fm.governance, (w) =>
+      warnings.push(w)
+    );
     console.log("");
-    console.log("Governance");
-    console.log("----------");
-    if (fm.governance.humanLead) console.log(`  Human Lead: ${fm.governance.humanLead}`);
-    if (fm.governance.vetoPower !== undefined)
-      console.log(`  Veto Power: ${fm.governance.vetoPower}`);
-    if (fm.governance.escalationThreshold !== undefined)
-      console.log(`  Escalation Threshold: ${fm.governance.escalationThreshold}`);
+    console.log("Governance (Legacy -> OGP Escalation)");
+    console.log("-------------------------------------");
+    if (escalation.escalateTo) console.log(`  Escalate To (Human Lead): ${escalation.escalateTo}`);
+    if (escalation.vetoPower !== undefined)
+      console.log(`  Veto Power:               ${escalation.vetoPower}`);
+    if (escalation.confidenceThreshold !== undefined)
+      console.log(`  Confidence Threshold:     ${escalation.confidenceThreshold}`);
+    for (const w of warnings) {
+      console.log(`  [Deprecated] ${w}`);
+    }
   }
 
   console.log("");
