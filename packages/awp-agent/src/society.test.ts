@@ -119,9 +119,10 @@ describe("SocietyManager.createSociety", () => {
     expect(society.id).toBe("test-society");
     expect(society.agents).toHaveLength(2);
     await access(join(society.path, "society.json"));
-    // Each agent should have its own workspace.json
+    // Each agent should have its own workspace.json and per-agent Ed25519 key
     for (const a of society.agents) {
       await access(join(a, ".awp", "workspace.json"));
+      await access(join(a, ".awp", "private-key.pem"));
       await access(join(a, "IDENTITY.md"));
       await access(join(a, "SOUL.md"));
     }

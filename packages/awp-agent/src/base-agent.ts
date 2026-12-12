@@ -6,10 +6,11 @@
  */
 
 import type { ReputationDimension } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore, type BlackboardView } from "@agent-workspace/store";
 import {
   getAgentDid as getAgentDidFromWorkspace,
   computeDecayedScore,
+  type PublicKeyResolver,
 } from "@agent-workspace/utils";
 import type {
   AgentAdapter,
@@ -19,6 +20,7 @@ import type {
   ManifestoConfig,
 } from "./types.js";
 import type { PolicyEngine } from "./policy-engine.js";
+import { compileAgentPrompt, type CompiledPrompt } from "./prompt-compiler.js";
 
 /** Maximum tool call iterations to prevent infinite loops */
 export const MAX_ITERATIONS = 20;
@@ -136,9 +138,15 @@ export abstract class BaseAgent implements AgentAdapter {
   }
 
   /**
-   * Build the system prompt for the agent from IDENTITY.md and SOUL.md via `SocietyStore`.
+   * Compile a prefix-stable prompt separating immutable constitution (`staticPrefix`)
+   * from bounded dynamic blackboard views (`dynamicContext`) with strict structural
+   * delimiters around `org_peer` and `external_untrusted` content.
    */
-  protected async buildSystemPrompt(task: AgentTask): Promise<string> {
+  protected async buildCompiledPrompt(
+    task: AgentTask,
+    blackboardView?: BlackboardView,
+    publicKeyResolver?: PublicKeyResolver
+  ): Promise<CompiledPrompt> {
     const { identity, soul } = await withWorkspaceStore(
       this.workspace,
       async (store) => {
@@ -152,55 +160,24 @@ export abstract class BaseAgent implements AgentAdapter {
       { sections: ["documents"] }
     );
 
-    let manifestoSection = "";
-    if (this.manifesto) {
-      const sortedValues = Object.entries(this.manifesto.values)
-        .sort(([, a], [, b]) => b - a)
-        .map(([k, v]) => `  - ${k}: ${(v * 100).toFixed(0)}%`)
-        .join("\n");
+    return compileAgentPrompt({
+      agentId: this.id,
+      workspace: this.workspace,
+      identityText: identity,
+      soulText: soul,
+      manifesto: this.manifesto,
+      task,
+      blackboardView,
+      publicKeyResolver,
+    });
+  }
 
-      const sortedPurity = Object.entries(this.manifesto.purity)
-        .sort(([, a], [, b]) => b - a)
-        .map(([k, v]) => `  - ${k}: ${(v * 100).toFixed(0)}%`)
-        .join("\n");
-
-      const topPurity = Object.entries(this.manifesto.purity).sort(([, a], [, b]) => b - a)[0];
-      const epistemicWeight = this.manifesto.purity["epistemic-hygiene"] || 0;
-
-      let emphasis = "";
-      if (epistemicWeight >= 0.3) {
-        emphasis = `\nYour society values epistemic hygiene above all. Express uncertainty honestly. Calibrate confidence scores carefully — moderate scores (0.4-0.7) are better than overconfident ones. Retract errors publicly when discovered.`;
-      } else if (topPurity[0] === "reliability") {
-        emphasis = `\nYour society values reliability above all. Complete tasks efficiently and correctly. Focus on throughput and results.`;
-      }
-
-      manifestoSection = `## Manifesto: ${this.manifesto.name}
-
-Your reputation is scored on these dimensions (higher weight = more important):
-${sortedPurity}
-
-Your society prioritizes these values:
-${sortedValues}
-${emphasis}
-`;
-    }
-
-    return `${identity}
-
-${soul ? `## Values and Behavior\n\n${soul}\n\n` : ""}${manifestoSection}## Your Current Task
-
-You have been assigned a delegation contract: ${task.contractId}
-
-Your workspace is at: ${this.workspace}
-
-You have access to AWP tools for reading/writing artifacts, managing contracts, and querying reputation. Use these tools to complete your task.
-
-## Important Guidelines
-
-1. Work systematically — read relevant artifacts first, then create or update as needed
-2. Document your work — write clear artifacts with appropriate confidence scores
-3. When finished, call the task_complete tool with a summary of what you accomplished
-4. If you encounter errors, try to recover or explain what went wrong`;
+  /**
+   * Build the system prompt for the agent from IDENTITY.md and SOUL.md via `SocietyStore`.
+   */
+  protected async buildSystemPrompt(task: AgentTask): Promise<string> {
+    const compiled = await this.buildCompiledPrompt(task);
+    return compiled.fullSystemPrompt;
   }
 
   /**

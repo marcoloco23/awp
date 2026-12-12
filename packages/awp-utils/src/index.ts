@@ -22,13 +22,79 @@ export {
   suggestValidValue,
 } from "./validation.js";
 
-// Reputation utilities
+// Reputation utilities (Track A EWMA + Track B EscRepVote/CARP)
 export {
   computeConfidence,
   computeDecayedScore,
   updateDimension,
   computeWeightedScore,
+  createInitialReporterIntegrity,
+  recordAccurateReport,
+  recordFalseReport,
+  updateReporterIntegrity,
+  computeDualTrackWeight,
+  type ReporterIntegrityOptions,
+  type ReporterEvaluationResult,
 } from "./reputation.js";
+
+// Cryptographic provenance & Ed25519 key utilities
+export {
+  encodeBase58,
+  decodeBase58,
+  publicKeyToDidKey,
+  generateAgentKeyPair,
+  keyPairFromPrivatePem,
+  didKeyToPublicKey,
+  multibaseToPublicKey,
+  loadOrCreateWorkspaceKeyPair,
+  AgentKeyRegistry,
+  minTrustTier,
+  computeContentHash,
+  canonicalProvenancePayload,
+  signProvenanceEnvelope,
+  extendProvenanceEnvelope,
+  verifyProvenanceEnvelope,
+  assertValidProvenanceEnvelope,
+  ProvenanceVerificationError,
+  type AgentKeyPair,
+  type PublicKeyResolver,
+  type SignEnvelopeInput,
+  type RelayEnvelopeInput,
+  type ProvenanceVerificationCode,
+  type ProvenanceVerificationResult,
+} from "./provenance.js";
+
+// Sybil resistance, principal independence & voting bloc detection
+export {
+  checkIndependence,
+  computeKendallTau,
+  computeHHI,
+  detectVotingBlocs,
+  type AttributedObservation,
+  type IndependenceOptions,
+  type WeightedObservation,
+  type SybilCluster,
+  type IndependenceCheckResult,
+  type HHIResult,
+  type VotingHistoryEntry,
+  type VotingBloc,
+  type BlocDetectionOptions,
+  type BlocDetectionResult,
+} from "./sybil.js";
+
+// Sampled peer juries, randomized review order & ordinal social choice
+export {
+  createSeededRng,
+  randomizeReviewOrder,
+  samplePeerJury,
+  computeCopelandRanking,
+  computeMinimaxRanking,
+  type JuryCandidate,
+  type JurySampleOptions,
+  type JurySampleResult,
+  type WeightedRankingBallot,
+  type OrdinalRankingResult,
+} from "./voting.js";
 
 // Frontmatter utilities
 export {

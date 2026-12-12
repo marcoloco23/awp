@@ -31,6 +31,7 @@ import type {
   MessageContentType,
   MessageRecord,
   ProposalKind,
+  ProvenanceEnvelope,
   SocietyStore,
   TrustTier,
 } from "@agent-workspace/store";
@@ -184,11 +185,15 @@ export interface MessageSendRequest {
   maxHops?: number;
   /** Original author DID (defaults to `actorDid` on hop 0) */
   originatorDid?: string;
+  /** Accountable human principal of the originator, when known */
+  humanOwner?: string;
   /** Ordered delegation/relay DID chain (defaults to `[originatorDid]` or `[originatorDid, actorDid]`) */
   delegationChain?: string[];
   trustTier?: TrustTier;
   contentHash?: string;
   signature?: string;
+  /** Optional signed provenance envelope preserved onto the persisted MessageRecord */
+  envelope?: ProvenanceEnvelope;
   ttlExpiresAt?: string;
   metadata?: Record<string, unknown>;
   /** Persist the message to `store.messages` when allowed (default: true) */
@@ -871,10 +876,12 @@ export class PolicyEngine {
         hopCount: effectiveHopCount,
         maxHops: effectiveMaxHops,
         originatorDid: request.originatorDid ?? chain[0] ?? request.actorDid,
+        ...(request.humanOwner ? { humanOwner: request.humanOwner } : {}),
         delegationChain: chain,
         trustTier: request.trustTier ?? "org_peer",
         ...(request.contentHash ? { contentHash: request.contentHash } : {}),
         ...(request.signature ? { signature: request.signature } : {}),
+        ...(request.envelope ? { envelope: request.envelope } : {}),
         ...(request.ttlExpiresAt ? { ttlExpiresAt: request.ttlExpiresAt } : {}),
         ...(request.metadata ? { metadata: request.metadata } : {}),
         createdAt: now.toISOString(),

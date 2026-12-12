@@ -26,7 +26,14 @@ export type {
   ReputationProfileFrontmatter,
   ReputationDimension,
   ReputationSignal,
+  ReporterIntegrityState,
 } from "./types/reputation.js";
+
+export type {
+  TrustTier,
+  BlackboardChannelKind,
+  ProvenanceEnvelope,
+} from "./types/provenance.js";
 
 export type {
   DelegationContractFrontmatter,
@@ -104,4 +111,12 @@ export {
   REPUTATION_DECAY_RATE,
   REPUTATION_BASELINE,
   MS_PER_MONTH,
+  // Track B reporter integrity constants (EscRepVote + CARP)
+  REPORTER_INTEGRITY_PRIOR_ALPHA,
+  REPORTER_INTEGRITY_PRIOR_BETA,
+  REPORTER_INTEGRITY_PENALTY_SCALE,
+  REPORTER_INTEGRITY_DEADBAND,
+  REPORTER_INTEGRITY_ACCURATE_REWARD,
+  // Blackboard constants
+  BLACKBOARD_CHANNELS,
 } from "./constants.js";

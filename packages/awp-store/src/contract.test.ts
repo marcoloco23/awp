@@ -413,6 +413,15 @@ function runSocietyStoreContractSuite(
         const pruned = await h.store.messages.pruneExpired("2026-06-01T03:00:00.000Z");
         expect(pruned).toBe(1);
         expect(await h.store.messages.list({ channel: "general" })).toHaveLength(1);
+        expect(await h.store.messages.delete("msg-2")).toBe(true);
+        expect(await h.store.messages.list({ channel: "general" })).toHaveLength(0);
+
+        // Artifact TTL expiry pruning
+        await h.store.artifacts.upsert(
+          makeArtifact("expiring-art", { ttlExpiresAt: "2026-06-01T02:00:00.000Z" })
+        );
+        expect(await h.store.artifacts.pruneExpired("2026-06-01T03:00:00.000Z")).toBe(1);
+        expect(await h.store.artifacts.get("expiring-art")).toBeNull();
       } finally {
         await h.cleanup();
       }
@@ -439,9 +448,12 @@ function runSocietyStoreContractSuite(
             agentDid: "did:awp:agent-a",
             agentName: "Agent A",
             now: new Date("2026-06-01T00:00:00.000Z"),
+            reportEvaluation: { referenceScore: 0.85 },
           }
         );
         expect(rep1.frontmatter.dimensions?.reliability?.score).toBe(0.9);
+        expect(rep1.reporterIntegrity?.alpha).toBe(3);
+        expect(rep1.reporterIntegrity?.falseReportCount).toBe(0);
         const rep2 = await h.store.reputation.addSignal(
           "agent-a",
           {

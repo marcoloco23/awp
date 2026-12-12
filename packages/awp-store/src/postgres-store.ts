@@ -724,6 +724,13 @@ export class PostgresStore implements SocietyStore {
       const res = await this.execQuery("DELETE FROM awp_artifacts WHERE slug = $1", [slug]);
       return (res.rowCount ?? 0) > 0;
     },
+    pruneExpired: async (nowIso: string = new Date().toISOString()): Promise<number> => {
+      const res = await this.execQuery(
+        "DELETE FROM awp_artifacts WHERE ttl_expires_at IS NOT NULL AND ttl_expires_at <= $1",
+        [nowIso]
+      );
+      return res.rowCount ?? 0;
+    },
   };
 
   readonly messages: SocietyStore["messages"] = {
@@ -784,6 +791,10 @@ export class PostgresStore implements SocietyStore {
         [senderDid, sinceIso]
       );
       return Number(res.rows[0]?.cnt ?? 0);
+    },
+    delete: async (id: string): Promise<boolean> => {
+      const res = await this.execQuery("DELETE FROM awp_messages WHERE id = $1", [id]);
+      return (res.rowCount ?? 0) > 0;
     },
     pruneExpired: async (nowIso: string = new Date().toISOString()): Promise<number> => {
       const res = await this.execQuery(
@@ -902,7 +913,13 @@ export class PostgresStore implements SocietyStore {
           record.frontmatter.agentDid,
           JSON.stringify(record.frontmatter),
           record.body,
-          record.integrity ? JSON.stringify(record.integrity) : null,
+          record.reporterIntegrity ?? record.integrity ?? record.frontmatter.reporterIntegrity
+            ? JSON.stringify(
+                record.reporterIntegrity ??
+                  record.integrity ??
+                  record.frontmatter.reporterIntegrity
+              )
+            : null,
           record.updatedAt,
         ]
       );
@@ -1517,7 +1534,12 @@ export class PostgresStore implements SocietyStore {
       updatedAt: String(row.updated_at),
     };
     if (row.integrity_json) {
-      record.integrity = decodeJson<ReputationRecord["integrity"]>(row.integrity_json);
+      const integrity = decodeJson<ReputationRecord["integrity"]>(row.integrity_json);
+      record.integrity = integrity;
+      record.reporterIntegrity = integrity;
+    } else if (record.frontmatter.reporterIntegrity) {
+      record.integrity = record.frontmatter.reporterIntegrity;
+      record.reporterIntegrity = record.frontmatter.reporterIntegrity;
     }
     return record;
   }
