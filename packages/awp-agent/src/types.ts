@@ -10,11 +10,33 @@ import type {
   ReputationDimension,
   DelegationContractFrontmatter,
   GovernancePolicy,
+  ModelTier,
 } from "@agent-workspace/core";
+import type { AgentSeat, BlackboardView } from "@agent-workspace/store";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool Types (OpenAI function calling format)
+// Tool Types (OpenAI function calling format with strict JSON-schema fields)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Property schema descriptor inside a tool's JSON Schema parameters.
+ */
+export interface ToolPropertySchema {
+  type: string;
+  description?: string;
+  enum?: string[];
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  items?: ToolPropertySchema;
+  properties?: Record<string, ToolPropertySchema>;
+  required?: string[];
+  additionalProperties?: boolean;
+  [key: string]: unknown;
+}
 
 /**
  * JSON Schema for tool parameters.
@@ -22,15 +44,9 @@ import type {
  */
 export interface ToolParameterSchema {
   type: "object";
-  properties: Record<
-    string,
-    {
-      type: string;
-      description?: string;
-      enum?: string[];
-    }
-  >;
+  properties: Record<string, ToolPropertySchema>;
   required?: string[];
+  additionalProperties?: boolean;
   [key: string]: unknown;
 }
 
@@ -43,6 +59,7 @@ export interface ToolDefinition {
     name: string;
     description: string;
     parameters: ToolParameterSchema;
+    strict?: boolean;
   };
 }
 
@@ -56,6 +73,30 @@ export interface ToolCall {
   result?: string;
   error?: string;
   durationMs?: number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Prefix Cache Telemetry
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Prefix cache hit metrics tracked per homogeneous worker cell.
+ */
+export interface CellCacheMetrics {
+  /** Cell identifier (e.g., `"cell:team-a:contributor"`) */
+  cellId: string;
+  /** SHA-256 hex digest of the frozen `staticPrefix` */
+  staticPrefixHash: string;
+  /** Number of LLM requests observed in this cell */
+  requests: number;
+  /** Total input tokens across requests (uncached + cached + cacheCreation) */
+  inputTokens: number;
+  /** Input tokens served from provider prefix cache */
+  cachedInputTokens: number;
+  /** Input tokens written into provider prefix cache */
+  cacheCreationTokens: number;
+  /** Aggregate cache hit ratio (`cachedInputTokens / inputTokens`) in `[0, 1]` */
+  cacheHitRatio: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -78,6 +119,22 @@ export interface AgentTask {
   outputFormat?: string;
   /** Expected output artifact slug */
   outputSlug?: string;
+  /** OGP accountability seat for tiered model routing */
+  seat?: AgentSeat;
+  /** OGP organization ID (`org:<slug>`) */
+  orgId?: string;
+  /** Homogeneous worker cell identifier for prefix cache tracking */
+  cellId?: string;
+  /** True when this task represents an escalated dispute requiring frontier/verifier routing */
+  escalated?: boolean;
+  /** True when a deterministic verifier can evaluate this task without frontier LLM spend */
+  hasDeterministicVerifier?: boolean;
+  /** Deterministic RNG / replay seed */
+  seed?: number;
+  /** Pre-fetched bounded stigmergic blackboard view (`<= 2-4K` tokens) */
+  blackboardView?: BlackboardView;
+  /** Use the minimal 7-tool worker kernel instead of legacy `AWP_TOOLS` */
+  useWorkerKernel?: boolean;
 }
 
 /**
@@ -90,11 +147,31 @@ export interface TaskResult {
   output?: string;
   /** All tool calls made during execution */
   toolCalls: ToolCall[];
-  /** Token usage */
+  /** Token usage (total input includes cachedInput & cacheCreation when reported) */
   tokens: {
     input: number;
     output: number;
+    cachedInput?: number;
+    cacheCreation?: number;
   };
+  /** Exact USD spend computed from provider usage fields & model pricing table */
+  costUsd?: number;
+  /** Prefix cache hit ratio (`cachedInput / input`) in `[0, 1]` */
+  cacheHitRatio?: number;
+  /** Number of explicit `PARSE_FALLBACK` events triggered by malformed model output */
+  parseFallbackCount?: number;
+  /** Resolved model identifier used for execution */
+  model?: string;
+  /** Resolved provider identifier used for execution */
+  provider?: string;
+  /** Resolved routing tier (`cheap` | `mid` | `frontier`) */
+  tier?: ModelTier;
+  /** Homogeneous worker cell identifier */
+  cellId?: string;
+  /** SHA-256 hex digest of the frozen static prefix */
+  staticPrefixHash?: string;
+  /** True when response was served from exact `(promptHash, seed)` replay cache */
+  fromReplayCache?: boolean;
   /** Execution time in milliseconds */
   durationMs: number;
   /** Error message if task failed */
@@ -129,6 +206,12 @@ export interface AgentAdapter {
   readonly workspace: string;
   /** Agent's DID (decentralized identifier) */
   readonly did: string;
+  /** Optional OGP accountability seat for tiered model routing */
+  readonly seat?: AgentSeat;
+  /** Optional homogeneous worker cell ID for prefix cache tracking */
+  readonly cellId?: string;
+  /** Optional provider ID for per-provider token-bucket scheduling */
+  readonly providerId?: string;
 
   /**
    * Execute a task and return the result.
@@ -266,6 +349,22 @@ export interface CycleMetrics {
   successRate: number;
   /** Total tokens used (input + output) */
   totalTokens: number;
+  /** Total input tokens used (including cachedInput & cacheCreation) */
+  totalInputTokens?: number;
+  /** Total input tokens served from prefix cache */
+  totalCachedInputTokens?: number;
+  /** Total output tokens used */
+  totalOutputTokens?: number;
+  /** Exact total USD spend for this cycle */
+  totalCostUsd?: number;
+  /** Aggregate prefix cache hit ratio (`totalCachedInputTokens / totalInputTokens`) */
+  cacheHitRatio?: number;
+  /** Per-cell prefix cache statistics */
+  cellCacheMetrics?: Record<string, CellCacheMetrics>;
+  /** Number of explicit `PARSE_FALLBACK` events in this cycle */
+  parseFallbackCount?: number;
+  /** Ratio of `PARSE_FALLBACK` events per attempted task */
+  parseFallbackRate?: number;
   /** Total execution time in milliseconds */
   totalDurationMs: number;
   /** Average task duration */
@@ -305,6 +404,14 @@ export interface ExperimentResult {
     totalFailures: number;
     overallSuccessRate: number;
     totalTokens: number;
+    totalInputTokens?: number;
+    totalCachedInputTokens?: number;
+    totalOutputTokens?: number;
+    totalCostUsd?: number;
+    cacheHitRatio?: number;
+    cellCacheMetrics?: Record<string, CellCacheMetrics>;
+    parseFallbackCount?: number;
+    parseFallbackRate?: number;
     totalDurationMs: number;
     avgCycleDurationMs: number;
   };

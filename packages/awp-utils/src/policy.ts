@@ -183,6 +183,20 @@ export function createGovernancePolicy(
       ...DEFAULT_GOVERNANCE_POLICY.jury,
       ...(overrides.jury ?? {}),
     },
+    ...(overrides.routing !== undefined
+      ? {
+          routing: {
+            ...overrides.routing,
+            ...(overrides.routing.tiers ? { tiers: { ...overrides.routing.tiers } } : {}),
+            ...(overrides.routing.seatTiers
+              ? { seatTiers: { ...overrides.routing.seatTiers } }
+              : {}),
+            ...(overrides.routing.orgOverrides
+              ? { orgOverrides: { ...overrides.routing.orgOverrides } }
+              : {}),
+          },
+        }
+      : {}),
     ...(overrides.deprecationWarnings && overrides.deprecationWarnings.length > 0
       ? { deprecationWarnings: [...overrides.deprecationWarnings] }
       : {}),

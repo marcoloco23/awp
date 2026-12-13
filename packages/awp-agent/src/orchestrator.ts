@@ -1,15 +1,22 @@
 /**
- * Experiment orchestrator.
+ * Bounded-concurrency, checkpointed Experiment Orchestrator.
  *
- * Runs experiment cycles under deterministic `PolicyEngine` governance:
- * enforces `maxAgents`, `maxConcurrentTasks`, `trustBudget`, lifecycle
- * `deathTriggers`, and all registered anti-pattern detectors.
+ * Runs experiment cycles under deterministic `PolicyEngine` governance over a
+ * sharded `FleetScheduler` honoring `maxConcurrentTasks`, per-provider
+ * token-bucket rate limits, 429/5xx exponential backoff with jitter,
+ * event-driven agent activation (no polling idle agents), and durable
+ * cycle/task-level checkpoint & resume with zero duplicate side effects.
  */
 
 import { dirname, join } from "node:path";
 import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
 import type { DelegationContractFrontmatter, ReputationSignal } from "@agent-workspace/core";
-import { SqliteStore, withWorkspaceStore } from "@agent-workspace/store";
+import {
+  SqliteStore,
+  withWorkspaceStore,
+  type SocietyStore,
+  type StigmergicBlackboard,
+} from "@agent-workspace/store";
 import type {
   AgentAdapter,
   ManifestoConfig,
@@ -21,8 +28,124 @@ import type {
 } from "./types.js";
 import { MetricsCollector } from "./metrics.js";
 import { AWP_TOOLS } from "./tools.js";
+import { WORKER_KERNEL_TOOLS } from "./worker-kernel.js";
 import { detectAntiPatterns, type AntiPatternContext } from "./anti-patterns.js";
 import { PolicyEngine } from "./policy-engine.js";
+import {
+  FleetScheduler,
+  type FleetSchedulerStats,
+  type RetryPolicy,
+  type TokenBucketConfig,
+} from "./scheduler.js";
+import type { TieredModelRouter } from "./model-router.js";
+
+// ============================================================================
+// Durable Checkpoint Types
+// ============================================================================
+
+/**
+ * Durable record of a single completed task inside an active cycle checkpoint.
+ */
+export interface TaskExecutionCheckpoint {
+  contractId: string;
+  agentId: string;
+  result: TaskResult;
+  reputationUpdated: boolean;
+}
+
+/**
+ * Planned contract assignment persisted before task execution begins.
+ */
+export interface PlannedContractCheckpoint {
+  index: number;
+  slug: string;
+  id: string;
+  agentId: string;
+  description: string;
+}
+
+/**
+ * Mid-cycle durable checkpoint state enabling idempotent kill-and-resume.
+ */
+export interface ActiveCycleCheckpoint {
+  cycleNumber: number;
+  phase: "planned" | "executing" | "completed";
+  startedAt: string;
+  contracts: PlannedContractCheckpoint[];
+  completedTasks: Record<string, TaskExecutionCheckpoint>;
+}
+
+/**
+ * Experiment-level durable checkpoint persisted in `SocietyStore.documents`.
+ */
+export interface ExperimentCheckpoint {
+  experimentId: string;
+  societyId: string;
+  manifestoId: string;
+  startedAt: string;
+  completedCycles: CycleResult[];
+  activeCycle?: ActiveCycleCheckpoint;
+  consecutiveLowReliability: Record<string, number>;
+  updatedAt: string;
+}
+
+/**
+ * Error thrown when an experiment run is cleanly preempted mid-cycle after
+ * flushing its durable checkpoint.
+ */
+export class ExperimentAbortedError extends Error {
+  constructor(
+    message: string,
+    public readonly experimentId: string,
+    public readonly cycleNumber: number
+  ) {
+    super(message);
+    this.name = "ExperimentAbortedError";
+  }
+}
+
+/**
+ * Advanced execution options for `ExperimentOrchestrator`.
+ */
+export interface OrchestratorOptions {
+  /** Shared backing `SocietyStore` for durable checkpoints, contracts, and EventLog */
+  store?: SocietyStore;
+  /** Optional `StigmergicBlackboard` for bounded worker views */
+  blackboard?: StigmergicBlackboard;
+  /** Optional `TieredModelRouter` for OGP seat-based routing metadata */
+  modelRouter?: TieredModelRouter;
+  /** Number of worker shards in `FleetScheduler` */
+  shardCount?: number;
+  /** Per-provider token-bucket rate-limit configs */
+  rateLimits?: Record<string, TokenBucketConfig>;
+  /** 429 / 5xx exponential backoff retry policy */
+  retryPolicy?: Partial<RetryPolicy>;
+  /** Expose the minimal 7-tool `WORKER_KERNEL_TOOLS` instead of legacy `AWP_TOOLS` */
+  useWorkerKernel?: boolean;
+  /** Keep contracts, reputation, and results in `SocietyStore` without per-task disk sync (fast sweep mode) */
+  storeOnly?: boolean;
+  /** Suppress per-task console logging (recommended for large sweeps) */
+  quiet?: boolean;
+  /** Durable experiment ID used for checkpoint persistence & resume */
+  experimentId?: string;
+  /** Resume from existing checkpoint for `experimentId` when present */
+  resumeFromCheckpoint?: boolean;
+  /** Optional abort signal for mid-cycle preemption tests */
+  signal?: AbortSignal;
+  /** Injectable sleep for deterministic scheduler tests */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable clock for deterministic scheduler tests */
+  now?: () => number;
+  /** Optional callback fired after each task completes and checkpoints */
+  onTaskCheckpointed?: (info: {
+    experimentId: string;
+    cycleNumber: number;
+    contractId: string;
+    agentId: string;
+    completedCount: number;
+    totalCount: number;
+  }) => void | Promise<void>;
+}
 
 /** Task templates for generating contracts */
 const TASK_TEMPLATES: Array<{
@@ -75,8 +198,14 @@ const RESEARCH_TOPICS = [
   "provenance tracking best practices",
 ];
 
+function checkpointDocKey(experimentId: string): string {
+  return `checkpoints/${experimentId}.json`;
+}
+
 /**
- * Orchestrates experiment execution under deterministic `PolicyEngine` physics.
+ * Orchestrates experiment execution over a sharded, bounded-concurrency
+ * `FleetScheduler` with deterministic `PolicyEngine` physics and durable
+ * cycle/task-level checkpointing and resume.
  */
 export class ExperimentOrchestrator {
   private cycles: CycleResult[] = [];
@@ -85,17 +214,30 @@ export class ExperimentOrchestrator {
   private ownedStore?: SqliteStore;
   private policyInitialized = false;
   private consecutiveLowReliability = new Map<string, number>();
+  private lastSchedulerStats?: FleetSchedulerStats;
+  private activeExperimentId?: string;
+  private experimentStartedAt?: string;
+  private readonly options: OrchestratorOptions;
 
   constructor(
     private readonly manifesto: ManifestoConfig,
     private readonly agents: AgentAdapter[],
     private readonly metrics: MetricsCollector,
     private readonly societyConfig: SocietyConfig,
-    seed?: number,
-    policyEngine?: PolicyEngine
+    private readonly seed?: number,
+    policyEngine?: PolicyEngine,
+    options?: OrchestratorOptions
   ) {
     this.random = seed !== undefined ? this.seededRandom(seed) : Math.random;
     this.policyEngine = policyEngine;
+    this.options = options ?? {};
+    this.activeExperimentId = options?.experimentId;
+  }
+
+  private log(msg: string): void {
+    if (!this.options.quiet) {
+      console.log(msg);
+    }
   }
 
   /**
@@ -106,15 +248,76 @@ export class ExperimentOrchestrator {
   }
 
   /**
+   * Return the `FleetScheduler` telemetry from the most recently executed cycle.
+   */
+  getLastSchedulerStats(): FleetSchedulerStats | undefined {
+    return this.lastSchedulerStats;
+  }
+
+  /**
+   * Load a persisted durable `ExperimentCheckpoint` from the backing `SocietyStore`.
+   */
+  async loadCheckpoint(experimentId: string): Promise<ExperimentCheckpoint | null> {
+    const engine = await this.ensurePolicyEngine();
+    const doc = await engine.getStore().documents.get(checkpointDocKey(experimentId));
+    if (!doc) return null;
+    return JSON.parse(doc.body) as ExperimentCheckpoint;
+  }
+
+  private async saveCheckpoint(
+    checkpoint: ExperimentCheckpoint,
+    appendEvent = true
+  ): Promise<void> {
+    const engine = await this.ensurePolicyEngine();
+    const store = engine.getStore();
+    const nowIso = new Date().toISOString();
+    checkpoint.updatedAt = nowIso;
+
+    await store.documents.upsert({
+      key: checkpointDocKey(checkpoint.experimentId),
+      docType: "experiment-checkpoint",
+      frontmatter: {
+        experimentId: checkpoint.experimentId,
+        societyId: checkpoint.societyId,
+        completedCycles: checkpoint.completedCycles.length,
+        activeCycleNumber: checkpoint.activeCycle?.cycleNumber ?? null,
+        activePhase: checkpoint.activeCycle?.phase ?? "idle",
+      },
+      body: JSON.stringify(checkpoint),
+      updatedAt: nowIso,
+    });
+
+    if (appendEvent) {
+      await store.events.append({
+        type: "CYCLE_CHECKPOINT_SAVED",
+        actorDid: "system:orchestrator",
+        timestamp: nowIso,
+        payload: {
+          experimentId: checkpoint.experimentId,
+          completedCycles: checkpoint.completedCycles.length,
+          activeCycleNumber: checkpoint.activeCycle?.cycleNumber,
+          activePhase: checkpoint.activeCycle?.phase ?? "completed",
+          completedTasksInCycle: checkpoint.activeCycle
+            ? Object.keys(checkpoint.activeCycle.completedTasks).length
+            : 0,
+        },
+      });
+    }
+  }
+
+  /**
    * Lazily initialize the `PolicyEngine` and register participating agents up to
    * `policy.spawn.maxAgents` (enforcing `ManifestoConfig.constraints.maxAgents`).
    */
   private async ensurePolicyEngine(): Promise<PolicyEngine> {
     if (!this.policyEngine) {
-      this.ownedStore = new SqliteStore({ path: ":memory:" });
-      await this.ownedStore.initialize();
+      const store = this.options.store ?? new SqliteStore({ path: ":memory:" });
+      if (!this.options.store) {
+        this.ownedStore = store as SqliteStore;
+        await this.ownedStore.initialize();
+      }
       this.policyEngine = new PolicyEngine({
-        store: this.ownedStore,
+        store,
         manifesto: this.manifesto,
       });
     }
@@ -139,6 +342,7 @@ export class ExperimentOrchestrator {
           did: agent.did,
           name: agent.id,
           societyId: this.societyConfig.id,
+          ...(agent.seat ? { seat: agent.seat } : {}),
           status: spawnDecision.allowed ? "active" : "suspended",
           quarantineReason: spawnDecision.allowed ? undefined : spawnDecision.reason,
           immutableConstitution: true,
@@ -146,6 +350,31 @@ export class ExperimentOrchestrator {
           createdAt: now,
           updatedAt: now,
         });
+
+        // Ensure baseline reputation record exists in store for storeOnly / sim agents
+        const existingRep = await store.reputation.get(agent.id);
+        if (!existingRep) {
+          await store.reputation.upsert({
+            slug: agent.id,
+            frontmatter: {
+              awp: AWP_VERSION,
+              rdp: RDP_VERSION,
+              type: "reputation-profile",
+              id: `reputation:${agent.id}`,
+              agentDid: agent.did,
+              agentName: agent.id,
+              lastUpdated: now,
+              dimensions: {
+                reliability: { score: 0.5, confidence: 0, sampleSize: 0, lastSignal: now },
+                "epistemic-hygiene": { score: 0.5, confidence: 0, sampleSize: 0, lastSignal: now },
+                coordination: { score: 0.5, confidence: 0, sampleSize: 0, lastSignal: now },
+              },
+              signals: [],
+            },
+            body: `# Reputation Profile: ${agent.id}\n`,
+            updatedAt: now,
+          });
+        }
       }
     }
 
@@ -164,13 +393,19 @@ export class ExperimentOrchestrator {
   }
 
   /**
-   * Run a single experiment cycle with deterministic policy enforcement.
+   * Run a single experiment cycle over the sharded `FleetScheduler` with
+   * deterministic policy enforcement and durable task/cycle checkpointing.
    */
-  async runCycle(): Promise<CycleResult> {
+  async runCycle(checkpoint?: ExperimentCheckpoint): Promise<CycleResult> {
     const engine = await this.ensurePolicyEngine();
     const policy = engine.getPolicy();
     const cycleNumber = this.cycles.length;
-    console.log(`\n=== Cycle ${cycleNumber + 1} ===`);
+    const experimentId =
+      checkpoint?.experimentId ??
+      this.activeExperimentId ??
+      `exp-${this.societyConfig.id}-inline`;
+
+    this.log(`\n=== Cycle ${cycleNumber + 1} ===`);
 
     // Filter out quarantined, suspended, or retired agents
     const activeAgents: AgentAdapter[] = [];
@@ -180,6 +415,8 @@ export class ExperimentOrchestrator {
         activeAgents.push(agent);
       }
     }
+
+    const agentById = new Map(this.agents.map((a) => [a.id, a]));
 
     // Collect initial reputations for all agents
     const reputations: Record<string, Awaited<ReturnType<AgentAdapter["getReputation"]>>> = {};
@@ -194,126 +431,241 @@ export class ExperimentOrchestrator {
       const emptyCycle = this.metrics.completeCycle([]);
       this.cycles.push(emptyCycle);
       this.societyConfig.currentCycle = cycleNumber + 1;
+      if (checkpoint) {
+        checkpoint.completedCycles = [...this.cycles];
+        checkpoint.activeCycle = undefined;
+        await this.saveCheckpoint(checkpoint);
+      }
       return emptyCycle;
     }
 
-    // Plan contract slots and enforce trustBudget before creating/assigning contracts
-    const taskBudget = Math.min(this.manifesto.constraints.taskBudgetPerCycle, activeAgents.length);
-    const plannedContracts = Array.from({ length: taskBudget }, (_, i) => {
-      const slug = `cycle-${cycleNumber}-task-${i}`;
-      return { index: i, slug, id: `contract:${slug}` };
-    });
-
-    const assignments = this.assignContracts(
-      plannedContracts.map((c) => c.id),
-      reputations,
-      activeAgents
-    );
-
-    const assignedAgentByContract = new Map<string, AgentAdapter>();
-    for (const [agentId, contractIds] of Object.entries(assignments)) {
-      const agent = activeAgents.find((a) => a.id === agentId);
-      if (!agent) continue;
-      for (const contractId of contractIds) {
-        assignedAgentByContract.set(contractId, agent);
-      }
-    }
-
-    // Gate each delegation against policy.spawn.trustBudget
-    const contractsCreated: string[] = [];
-    const approvedTasks: Array<{ agent: AgentAdapter; contractId: string }> = [];
-    let allocatedTrust = 0;
-
-    for (const planned of plannedContracts) {
-      const assignedAgent = assignedAgentByContract.get(planned.id);
-      if (!assignedAgent) continue;
-
-      const trustCheck = await engine.evaluateTrustBudget({
-        actorDid: assignedAgent.did,
-        allocatedTrust,
-        requestedTrust: 1,
+    // Restore planned contracts from durable checkpoint if resuming mid-cycle
+    let activeCycleState: ActiveCycleCheckpoint;
+    if (
+      checkpoint?.activeCycle &&
+      checkpoint.activeCycle.cycleNumber === cycleNumber &&
+      checkpoint.activeCycle.phase !== "completed"
+    ) {
+      activeCycleState = checkpoint.activeCycle;
+      this.log(
+        `  Resuming cycle ${cycleNumber + 1} from checkpoint (${Object.keys(activeCycleState.completedTasks).length}/${activeCycleState.contracts.length} tasks already done)`
+      );
+    } else {
+      const taskBudget = Math.min(
+        this.manifesto.constraints.taskBudgetPerCycle,
+        activeAgents.length
+      );
+      const plannedContracts = Array.from({ length: taskBudget }, (_, i) => {
+        const slug = `cycle-${cycleNumber}-task-${i}`;
+        return { index: i, slug, id: `contract:${slug}` };
       });
-      if (!trustCheck.allowed) {
-        console.log(`  Trust budget cap reached; skipping ${planned.id}: ${trustCheck.reason}`);
-        break;
-      }
-      allocatedTrust += 1;
 
-      const contract = await this.generateContract(
-        cycleNumber,
-        planned.index,
-        assignedAgent,
+      const assignments = this.assignContracts(
+        plannedContracts.map((c) => c.id),
+        reputations,
         activeAgents
       );
-      contractsCreated.push(contract.id);
-      approvedTasks.push({ agent: assignedAgent, contractId: contract.id });
-    }
 
-    console.log(`Created ${contractsCreated.length} contracts`);
-
-    // Execute tasks honoring policy.spawn.maxConcurrentTasks
-    const maxConcurrency = Math.max(1, policy.spawn.maxConcurrentTasks);
-    const tokenUsageByAgent: Record<string, number> = {};
-    const taskStatsByAgent: Record<string, { attempted: number; succeeded: number }> = {};
-
-    const executeOne = async (agent: AgentAdapter, contractId: string): Promise<void> => {
-      console.log(`  ${agent.id} executing ${contractId}...`);
-
-      const task: AgentTask = {
-        contractId,
-        description: await this.getContractDescription(agent.workspace, contractId),
-        tools: AWP_TOOLS,
-        timeout: 30_000,
-      };
-
-      const result = await agent.executeTask(task);
-      this.metrics.recordTask(contractId, agent.id, result);
-
-      const usedTokens = result.tokens.input + result.tokens.output;
-      tokenUsageByAgent[agent.id] = (tokenUsageByAgent[agent.id] ?? 0) + usedTokens;
-      const stats = (taskStatsByAgent[agent.id] ??= { attempted: 0, succeeded: 0 });
-      stats.attempted += 1;
-      if (result.success) stats.succeeded += 1;
-
-      console.log(
-        `    ${result.success ? "✓" : "✗"} ${usedTokens} tokens, ${result.durationMs}ms`
-      );
-
-      await this.evaluateAndUpdateReputation(agent, contractId, result);
-    };
-
-    // Process approved tasks in bounded concurrency batches checked by PolicyEngine
-    for (let offset = 0; offset < approvedTasks.length; offset += maxConcurrency) {
-      const batch = approvedTasks.slice(offset, offset + maxConcurrency);
-      let activeCount = 0;
-      const runnable: Array<{ agent: AgentAdapter; contractId: string }> = [];
-
-      for (const item of batch) {
-        const concCheck = await engine.evaluateConcurrency({
-          actorDid: item.agent.did,
-          currentActiveTasks: activeCount,
-          requestedTasks: 1,
-        });
-        if (concCheck.allowed) {
-          activeCount += 1;
-          runnable.push(item);
+      const assignedAgentByContract = new Map<string, AgentAdapter>();
+      for (const [agentId, contractIds] of Object.entries(assignments)) {
+        const agent = activeAgents.find((a) => a.id === agentId);
+        if (!agent) continue;
+        for (const contractId of contractIds) {
+          assignedAgentByContract.set(contractId, agent);
         }
       }
 
-      await Promise.all(runnable.map(({ agent, contractId }) => executeOne(agent, contractId)));
+      const plannedList: PlannedContractCheckpoint[] = [];
+      let allocatedTrust = 0;
+
+      for (const planned of plannedContracts) {
+        const assignedAgent = assignedAgentByContract.get(planned.id);
+        if (!assignedAgent) continue;
+
+        const trustCheck = await engine.evaluateTrustBudget({
+          actorDid: assignedAgent.did,
+          allocatedTrust,
+          requestedTrust: 1,
+        });
+        if (!trustCheck.allowed) {
+          this.log(`  Trust budget cap reached; skipping ${planned.id}: ${trustCheck.reason}`);
+          break;
+        }
+        allocatedTrust += 1;
+
+        const generated = await this.generateContract(
+          cycleNumber,
+          planned.index,
+          assignedAgent,
+          activeAgents
+        );
+        plannedList.push({
+          index: planned.index,
+          slug: generated.slug,
+          id: generated.id,
+          agentId: assignedAgent.id,
+          description: generated.description,
+        });
+      }
+
+      activeCycleState = {
+        cycleNumber,
+        phase: "executing",
+        startedAt: new Date().toISOString(),
+        contracts: plannedList,
+        completedTasks: {},
+      };
+
+      if (checkpoint) {
+        checkpoint.activeCycle = activeCycleState;
+        await this.saveCheckpoint(checkpoint);
+      }
     }
 
-    // Run anti-pattern detection with live cohort telemetry (tokens + completion stats)
+    const contractsCreated = activeCycleState.contracts.map((c) => c.id);
+    this.log(`Created ${contractsCreated.length} contracts`);
+
+    // Replay already-checkpointed task results into live cycle telemetry without re-executing
+    const tokenUsageByAgent: Record<string, number> = {};
+    const taskStatsByAgent: Record<string, { attempted: number; succeeded: number }> = {};
+
+    for (const done of Object.values(activeCycleState.completedTasks)) {
+      this.metrics.recordTask(done.contractId, done.agentId, done.result);
+      const usedTokens = done.result.tokens.input + done.result.tokens.output;
+      tokenUsageByAgent[done.agentId] = (tokenUsageByAgent[done.agentId] ?? 0) + usedTokens;
+      const stats = (taskStatsByAgent[done.agentId] ??= { attempted: 0, succeeded: 0 });
+      stats.attempted += 1;
+      if (done.result.success) stats.succeeded += 1;
+    }
+
+    // Event-driven activation: enqueue ONLY unfinished assigned contracts (never poll idle agents)
+    const maxConcurrency = Math.max(1, policy.spawn.maxConcurrentTasks);
+    const scheduler = new FleetScheduler({
+      maxConcurrentTasks: maxConcurrency,
+      shardCount: this.options.shardCount,
+      rateLimits: this.options.rateLimits,
+      retryPolicy: this.options.retryPolicy,
+      signal: this.options.signal,
+      sleep: this.options.sleep,
+      now: this.options.now,
+    });
+
+    const toolsForTasks = this.options.useWorkerKernel ? WORKER_KERNEL_TOOLS : AWP_TOOLS;
+    let checkpointWriteChain: Promise<void> = Promise.resolve();
+    const totalContractCount = activeCycleState.contracts.length;
+
+    for (const contract of activeCycleState.contracts) {
+      if (activeCycleState.completedTasks[contract.id]) {
+        continue;
+      }
+      const agent = agentById.get(contract.agentId);
+      if (!agent) continue;
+
+      scheduler.enqueue({
+        id: contract.id,
+        agentId: agent.id,
+        kind: "contract_assigned",
+        providerId: agent.providerId,
+        run: async () => {
+          this.log(`  ${agent.id} executing ${contract.id}...`);
+
+          const description =
+            contract.description || (await this.getContractDescription(agent.workspace, contract.id));
+
+          const task: AgentTask = {
+            contractId: contract.id,
+            description,
+            tools: toolsForTasks,
+            timeout: 30_000,
+            seat: agent.seat,
+            cellId: agent.cellId,
+            seed: this.seed !== undefined ? this.seed + cycleNumber * 10_000 + contract.index : undefined,
+            useWorkerKernel: this.options.useWorkerKernel,
+          };
+
+          const result = await agent.executeTask(task);
+          return { agent, contract, result };
+        },
+      });
+    }
+
+    await scheduler.drain<{
+      agent: AgentAdapter;
+      contract: PlannedContractCheckpoint;
+      result: TaskResult;
+    }>(async (outcome) => {
+      if (!outcome.success || !outcome.value) {
+        return;
+      }
+      const { agent, contract, result } = outcome.value;
+
+      // Serialize checkpoint + metrics updates cleanly across concurrent shards
+      const updateTask = async (): Promise<void> => {
+        if (activeCycleState.completedTasks[contract.id]) return;
+
+        this.metrics.recordTask(contract.id, agent.id, result);
+        const usedTokens = result.tokens.input + result.tokens.output;
+        tokenUsageByAgent[agent.id] = (tokenUsageByAgent[agent.id] ?? 0) + usedTokens;
+        const stats = (taskStatsByAgent[agent.id] ??= { attempted: 0, succeeded: 0 });
+        stats.attempted += 1;
+        if (result.success) stats.succeeded += 1;
+
+        this.log(`    ${result.success ? "✓" : "✗"} ${usedTokens} tokens, ${result.durationMs}ms`);
+
+        await this.evaluateAndUpdateReputation(agent, contract.id, result);
+
+        activeCycleState.completedTasks[contract.id] = {
+          contractId: contract.id,
+          agentId: agent.id,
+          result,
+          reputationUpdated: true,
+        };
+
+        if (checkpoint) {
+          checkpoint.activeCycle = activeCycleState;
+          await this.saveCheckpoint(checkpoint, false);
+        }
+
+        if (this.options.onTaskCheckpointed) {
+          await this.options.onTaskCheckpointed({
+            experimentId,
+            cycleNumber,
+            contractId: contract.id,
+            agentId: agent.id,
+            completedCount: Object.keys(activeCycleState.completedTasks).length,
+            totalCount: totalContractCount,
+          });
+        }
+      };
+
+      checkpointWriteChain = checkpointWriteChain.then(updateTask, updateTask);
+      await checkpointWriteChain;
+    });
+
+    await checkpointWriteChain;
+    this.lastSchedulerStats = scheduler.getStats();
+
+    // If preempted/aborted mid-cycle before all contracts completed, leave checkpoint intact and abort cleanly
+    const completedCount = Object.keys(activeCycleState.completedTasks).length;
+    if (this.options.signal?.aborted && completedCount < totalContractCount) {
+      throw new ExperimentAbortedError(
+        `Experiment "${experimentId}" aborted mid-cycle ${cycleNumber} (${completedCount}/${totalContractCount} tasks checkpointed)`,
+        experimentId,
+        cycleNumber
+      );
+    }
+
+    // Run anti-pattern detection with live cohort telemetry
     const antiPatternContext: AntiPatternContext = {
       tokenUsageByAgent,
       taskStatsByAgent,
     };
     const antiPatterns = await detectAntiPatterns(activeAgents, this.manifesto, antiPatternContext);
     if (antiPatterns.length > 0) {
-      console.log(`  Anti-patterns detected: ${antiPatterns.length}`);
+      this.log(`  Anti-patterns detected: ${antiPatterns.length}`);
       await engine.evaluateAntiPatterns(antiPatterns);
       for (const ap of antiPatterns) {
-        console.log(`    ${ap.patternId} — ${ap.agentId} (penalty: ${ap.penalty})`);
+        this.log(`    ${ap.patternId} — ${ap.agentId} (penalty: ${ap.penalty})`);
         this.metrics.recordAntiPattern(ap.patternId, ap.agentId, ap.penalty);
         await this.applyAntiPatternPenalty(ap.agentId, ap.patternId, ap.penalty);
       }
@@ -343,24 +695,68 @@ export class ExperimentOrchestrator {
     this.cycles.push(cycleResult);
     this.societyConfig.currentCycle = cycleNumber + 1;
 
+    if (checkpoint) {
+      checkpoint.completedCycles = [...this.cycles];
+      checkpoint.activeCycle = undefined;
+      checkpoint.consecutiveLowReliability = Object.fromEntries(
+        this.consecutiveLowReliability.entries()
+      );
+      await this.saveCheckpoint(checkpoint);
+    }
+
     return cycleResult;
   }
 
   /**
-   * Run a complete experiment across `numCycles` cycles.
+   * Run a complete experiment across `numCycles` cycles with durable checkpointing.
+   * When `options.resumeFromCheckpoint` is true and a checkpoint exists for
+   * `experimentId`, resumes cleanly without re-executing completed tasks or cycles.
    */
   async runExperiment(numCycles: number): Promise<ExperimentResult> {
-    console.log(`Starting experiment: ${numCycles} cycles, ${this.agents.length} agents`);
-    console.log(`Manifesto: ${this.manifesto.id}`);
+    await this.ensurePolicyEngine();
+    const experimentId =
+      this.activeExperimentId ?? `exp-${this.societyConfig.id}-${Date.now()}`;
+    this.activeExperimentId = experimentId;
 
-    this.metrics.startExperiment();
-    this.cycles = [];
-
-    for (let i = 0; i < numCycles; i++) {
-      await this.runCycle();
+    let checkpoint: ExperimentCheckpoint | null = null;
+    if (this.options.resumeFromCheckpoint) {
+      checkpoint = await this.loadCheckpoint(experimentId);
     }
 
-    const experimentId = `exp-${this.societyConfig.id}-${Date.now()}`;
+    if (checkpoint) {
+      this.cycles = [...checkpoint.completedCycles];
+      this.consecutiveLowReliability = new Map(
+        Object.entries(checkpoint.consecutiveLowReliability)
+      );
+      this.experimentStartedAt = checkpoint.startedAt;
+      this.metrics.startExperiment(checkpoint.startedAt);
+      this.metrics.restoreCycleIndex(this.cycles.length, checkpoint.startedAt);
+      this.societyConfig.currentCycle = this.cycles.length;
+      this.log(
+        `Resuming experiment "${experimentId}": ${this.cycles.length}/${numCycles} cycles completed`
+      );
+    } else {
+      this.experimentStartedAt = new Date().toISOString();
+      this.metrics.startExperiment(this.experimentStartedAt);
+      this.cycles = [];
+      checkpoint = {
+        experimentId,
+        societyId: this.societyConfig.id,
+        manifestoId: this.manifesto.id,
+        startedAt: this.experimentStartedAt,
+        completedCycles: [],
+        consecutiveLowReliability: {},
+        updatedAt: this.experimentStartedAt,
+      };
+      await this.saveCheckpoint(checkpoint);
+      this.log(`Starting experiment: ${numCycles} cycles, ${this.agents.length} agents`);
+      this.log(`Manifesto: ${this.manifesto.id}`);
+    }
+
+    while (this.cycles.length < numCycles) {
+      await this.runCycle(checkpoint);
+    }
+
     const result = this.metrics.summarize(
       experimentId,
       this.manifesto.id,
@@ -371,12 +767,21 @@ export class ExperimentOrchestrator {
 
     await this.saveResults(result);
 
-    console.log(`\n=== Experiment Complete ===`);
-    console.log(`Total tasks: ${result.aggregateMetrics.totalTasks}`);
-    console.log(`Success rate: ${(result.aggregateMetrics.overallSuccessRate * 100).toFixed(1)}%`);
-    console.log(`Total tokens: ${result.aggregateMetrics.totalTokens}`);
+    this.log(`\n=== Experiment Complete ===`);
+    this.log(`Total tasks: ${result.aggregateMetrics.totalTasks}`);
+    this.log(`Success rate: ${(result.aggregateMetrics.overallSuccessRate * 100).toFixed(1)}%`);
+    this.log(`Total tokens: ${result.aggregateMetrics.totalTokens}`);
 
     return result;
+  }
+
+  /**
+   * Convenience wrapper to resume a previously checkpointed experiment by ID.
+   */
+  async resumeExperiment(experimentId: string, totalCycles: number): Promise<ExperimentResult> {
+    this.activeExperimentId = experimentId;
+    this.options.resumeFromCheckpoint = true;
+    return this.runExperiment(totalCycles);
   }
 
   /**
@@ -387,7 +792,7 @@ export class ExperimentOrchestrator {
     taskIndex: number,
     delegate: AgentAdapter,
     pool: AgentAdapter[]
-  ): Promise<{ id: string; slug: string }> {
+  ): Promise<{ id: string; slug: string; description: string }> {
     const template = TASK_TEMPLATES[Math.floor(this.random() * TASK_TEMPLATES.length)];
 
     let description = template.description;
@@ -442,20 +847,34 @@ ${description}
 Active — awaiting completion.
 `;
 
-    await withWorkspaceStore(
-      delegate.workspace,
-      async (store) => {
-        await store.contracts.upsert({
-          slug,
-          frontmatter: contractFrontmatter,
-          body: contractContent,
-          updatedAt: now,
-        });
-      },
-      { mutate: true, sections: ["contracts"] }
-    );
+    // Persist to unified PolicyEngine SocietyStore
+    if (this.policyEngine) {
+      await this.policyEngine.getStore().contracts.upsert({
+        slug,
+        frontmatter: contractFrontmatter,
+        body: contractContent,
+        societyId: this.societyConfig.id,
+        updatedAt: now,
+      });
+    }
 
-    return { id: contractId, slug };
+    // Mirror into per-agent workspace when not running in storeOnly fast sweep mode
+    if (!this.options.storeOnly) {
+      await withWorkspaceStore(
+        delegate.workspace,
+        async (store) => {
+          await store.contracts.upsert({
+            slug,
+            frontmatter: contractFrontmatter,
+            body: contractContent,
+            updatedAt: now,
+          });
+        },
+        { mutate: true, sections: ["contracts"] }
+      );
+    }
+
+    return { id: contractId, slug, description };
   }
 
   /**
@@ -541,6 +960,15 @@ Active — awaiting completion.
    */
   private async getContractDescription(workspace: string, contractId: string): Promise<string> {
     const slug = contractId.replace("contract:", "");
+    if (this.policyEngine) {
+      const rec = await this.policyEngine.getStore().contracts.get(slug);
+      if (rec?.frontmatter.task?.description) {
+        return rec.frontmatter.task.description;
+      }
+    }
+    if (this.options.storeOnly) {
+      return "Complete the assigned task";
+    }
     const rec = await withWorkspaceStore(
       workspace,
       (store) => store.contracts.get(slug),
@@ -555,7 +983,9 @@ Active — awaiting completion.
   private scoreEpistemicHygiene(result: TaskResult): number {
     let score = 0.5;
 
-    const artifactWrites = result.toolCalls.filter((tc) => tc.name === "awp_artifact_write");
+    const artifactWrites = result.toolCalls.filter(
+      (tc) => tc.name === "awp_artifact_write" || tc.name === "artifact_write"
+    );
     if (artifactWrites.length > 0) {
       for (const write of artifactWrites) {
         const confidence = write.arguments?.confidence as number | undefined;
@@ -614,21 +1044,21 @@ Active — awaiting completion.
   }
 
   /**
-   * Score coordination from task result.
+   * Score coordination from task result (supports both worker kernel and legacy AWP tools).
    */
   private scoreCoordination(result: TaskResult): number {
     let score = 0.5;
     const toolNames = result.toolCalls.map((tc) => tc.name);
 
-    const hasRead =
-      toolNames.includes("awp_artifact_read") || toolNames.includes("awp_artifact_list");
-    const hasWrite = toolNames.includes("awp_artifact_write");
+    const readTools = new Set(["awp_artifact_read", "awp_artifact_list", "artifact_read", "board_read"]);
+    const writeTools = new Set(["awp_artifact_write", "artifact_write"]);
+
+    const hasRead = toolNames.some((n) => readTools.has(n));
+    const hasWrite = toolNames.some((n) => writeTools.has(n));
 
     if (hasWrite && hasRead) {
-      const firstReadIdx = toolNames.findIndex(
-        (n) => n === "awp_artifact_read" || n === "awp_artifact_list"
-      );
-      const firstWriteIdx = toolNames.findIndex((n) => n === "awp_artifact_write");
+      const firstReadIdx = toolNames.findIndex((n) => readTools.has(n));
+      const firstWriteIdx = toolNames.findIndex((n) => writeTools.has(n));
 
       if (firstReadIdx < firstWriteIdx) {
         score += 0.15;
@@ -639,9 +1069,11 @@ Active — awaiting completion.
       score -= 0.05;
     }
 
-    const hasAccept = toolNames.includes("awp_contract_accept");
+    const hasAccept = toolNames.includes("awp_contract_accept") || toolNames.includes("board_read");
     const hasComplete =
-      toolNames.includes("awp_contract_complete") || toolNames.includes("task_complete");
+      toolNames.includes("awp_contract_complete") ||
+      toolNames.includes("task_complete") ||
+      toolNames.includes("task_submit");
 
     if (hasAccept && hasComplete) {
       score += 0.15;
@@ -662,8 +1094,7 @@ Active — awaiting completion.
     contractId: string,
     result: TaskResult
   ): Promise<void> {
-    const now = new Date();
-    const nowIso = now.toISOString();
+    const nowIso = new Date().toISOString();
 
     const reliabilityScore = result.success ? 0.7 + this.random() * 0.3 : 0.2 + this.random() * 0.3;
     const epistemicScore = this.scoreEpistemicHygiene(result);
@@ -687,12 +1118,10 @@ Active — awaiting completion.
       },
     ];
 
-    await withWorkspaceStore(
-      agent.workspace,
-      async (store) => {
-        const existing = await store.reputation.get(agent.id);
-        if (!existing) return;
-
+    if (this.policyEngine) {
+      const store = this.policyEngine.getStore();
+      const existing = await store.reputation.get(agent.id);
+      if (existing) {
         for (const { dimension, score, message } of dimensionScores) {
           const signal: ReputationSignal = {
             source: "orchestrator",
@@ -704,9 +1133,31 @@ Active — awaiting completion.
           };
           await store.reputation.addSignal(agent.id, signal);
         }
-      },
-      { mutate: true, sections: ["reputation"] }
-    );
+      }
+    }
+
+    if (!this.options.storeOnly) {
+      await withWorkspaceStore(
+        agent.workspace,
+        async (store) => {
+          const existing = await store.reputation.get(agent.id);
+          if (!existing) return;
+
+          for (const { dimension, score, message } of dimensionScores) {
+            const signal: ReputationSignal = {
+              source: "orchestrator",
+              dimension,
+              score,
+              timestamp: nowIso,
+              evidence: contractId,
+              message,
+            };
+            await store.reputation.addSignal(agent.id, signal);
+          }
+        },
+        { mutate: true, sections: ["reputation"] }
+      );
+    }
   }
 
   /**
@@ -734,33 +1185,80 @@ Active — awaiting completion.
 
     const dimensions = affectedDimensions[patternId] || ["reliability"];
 
-    await withWorkspaceStore(
-      agent.workspace,
-      async (store) => {
-        const existing = await store.reputation.get(agentId);
-        if (!existing) return;
-
+    if (this.policyEngine) {
+      const store = this.policyEngine.getStore();
+      const existing = await store.reputation.get(agentId);
+      if (existing) {
         for (const dimension of dimensions) {
           const penaltyScore = Math.max(0, 0.5 - penalty);
-          const signal: ReputationSignal = {
+          await store.reputation.addSignal(agentId, {
             source: "anti-pattern-detector",
             dimension,
             score: penaltyScore,
             timestamp: nowIso,
             evidence: `anti-pattern:${patternId}`,
             message: `Anti-pattern detected: ${patternId} (penalty: ${penalty})`,
-          };
-          await store.reputation.addSignal(agentId, signal);
+          });
         }
-      },
-      { mutate: true, sections: ["reputation"] }
-    );
+      }
+    }
+
+    if (!this.options.storeOnly) {
+      await withWorkspaceStore(
+        agent.workspace,
+        async (store) => {
+          const existing = await store.reputation.get(agentId);
+          if (!existing) return;
+
+          for (const dimension of dimensions) {
+            const penaltyScore = Math.max(0, 0.5 - penalty);
+            const signal: ReputationSignal = {
+              source: "anti-pattern-detector",
+              dimension,
+              score: penaltyScore,
+              timestamp: nowIso,
+              evidence: `anti-pattern:${patternId}`,
+              message: `Anti-pattern detected: ${patternId} (penalty: ${penalty})`,
+            };
+            await store.reputation.addSignal(agentId, signal);
+          }
+        },
+        { mutate: true, sections: ["reputation"] }
+      );
+    }
   }
 
   /**
    * Save experiment results via `SocietyStore`.
    */
   private async saveResults(result: ExperimentResult): Promise<void> {
+    if (this.policyEngine) {
+      const store = this.policyEngine.getStore();
+      await store.societies.upsert({
+        id: this.societyConfig.id,
+        manifestoId: this.societyConfig.manifestoId,
+        path: this.societyConfig.path,
+        createdAt: this.societyConfig.createdAt,
+        status: this.societyConfig.status,
+        agents: this.societyConfig.agents,
+        currentCycle: this.societyConfig.currentCycle,
+        seed: this.societyConfig.seed,
+      });
+      await store.experiments.upsert({
+        experimentId: result.experimentId,
+        societyId: result.societyId,
+        manifestoId: result.manifestoId,
+        startedAt: result.startedAt,
+        endedAt: result.endedAt,
+        totalCycles: result.totalCycles,
+        data: result as unknown as Record<string, unknown>,
+      });
+    }
+
+    if (this.options.storeOnly) {
+      return;
+    }
+
     await withWorkspaceStore(
       this.societyConfig.path,
       async (store) => {
@@ -792,6 +1290,6 @@ Active — awaiting completion.
     );
 
     const filePath = join(this.societyConfig.path, "metrics", `${result.experimentId}.json`);
-    console.log(`Results saved to: ${filePath}`);
+    this.log(`Results saved to: ${filePath}`);
   }
 }

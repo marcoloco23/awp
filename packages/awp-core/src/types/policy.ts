@@ -226,6 +226,41 @@ export interface JuryPolicy {
 }
 
 /**
+ * Cost/capability tier used by the tiered model router.
+ */
+export type ModelTier = "cheap" | "mid" | "frontier";
+
+/**
+ * Target LLM endpoint configuration for one routing tier.
+ */
+export interface ModelTierTarget {
+  /** Provider identifier (e.g., `"openai"`, `"anthropic"`, `"openai-compatible"`, `"openrouter"`, `"vllm"`) */
+  provider: string;
+  /** Model identifier registered in the pricing table or compatible endpoint */
+  model: string;
+  /** Optional OpenAI-compatible base URL override */
+  baseURL?: string;
+}
+
+/**
+ * Policy-driven tiered model routing configuration mapping OGP seats
+ * (`contributor`, `tool`, `accountable`, `arbiter`) and escalated disputes to
+ * cost/capability tiers.
+ */
+export interface ModelRoutingPolicy {
+  /** Per-tier model/provider targets */
+  tiers?: Partial<Record<ModelTier, ModelTierTarget>>;
+  /** Explicit seat-to-tier mapping overrides */
+  seatTiers?: Partial<Record<"contributor" | "accountable" | "arbiter" | "tool", ModelTier>>;
+  /** Route escalated disputes to frontier (default: `"frontier"`) */
+  escalationTier?: ModelTier;
+  /** Prefer deterministic verifiers over frontier LLMs when available (default: true) */
+  preferDeterministicVerifier?: boolean;
+  /** Optional per-org unit tier or model overrides keyed by `org:<slug>` or `<slug>` */
+  orgOverrides?: Record<string, ModelTier | ModelTierTarget>;
+}
+
+/**
  * Declarative Public Governance Graph / unified runtime policy document.
  * Parameterizes an OGP organization hierarchy (`org -> division -> team -> agent`)
  * and supersedes fragmented `SwarmGovernance`, `SoulGovernance`, and
@@ -258,6 +293,8 @@ export interface GovernancePolicy {
   antiPatterns: AntiPatternRule[];
   /** Peer-jury and collective-decision governance parameters (Phase 3 hook) */
   jury?: JuryPolicy;
+  /** Tiered model routing policy mapping OGP seats to cheap/mid/frontier models (Phase 4) */
+  routing?: ModelRoutingPolicy;
   /** Non-fatal deprecation warnings collected when normalizing legacy schemas */
   deprecationWarnings?: string[];
 }
@@ -279,6 +316,7 @@ export interface PartialGovernancePolicy {
   approvals?: Partial<ApprovalPolicy>;
   antiPatterns?: AntiPatternRule[];
   jury?: Partial<JuryPolicy>;
+  routing?: ModelRoutingPolicy;
   deprecationWarnings?: string[];
 }
 

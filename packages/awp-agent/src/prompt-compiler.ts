@@ -1,19 +1,34 @@
 /**
  * Prefix-stable prompt compiler with strict structural provenance delimiters.
  *
- * Separates immutable agent constitution (`staticPrefix`, byte-stable for
- * Phase 4 provider prompt caching) from bounded dynamic blackboard context
- * (`dynamicContext`), wrapping every `org_peer` and `external_untrusted` item
- * inside breakout-proof structural delimiters carrying full provenance metadata.
+ * Freezes the immutable society rulebook (manifesto + trust boundaries),
+ * role schema (identity + soul + OGP seat), and canonical tool definitions
+ * byte-identically inside `staticPrefix` for provider prompt caching (`>=85%`
+ * hit target on homogeneous worker cells), and appends only a bounded
+ * per-turn `dynamicContext` wrapping `org_peer` and `external_untrusted` items
+ * inside breakout-proof structural delimiters.
  */
 
+import { createHash } from "node:crypto";
 import type { ProvenanceEnvelope } from "@agent-workspace/core";
-import { estimateTokens, type BlackboardView, type BlackboardViewItem } from "@agent-workspace/store";
+import {
+  canonicalJson,
+  estimateTokens,
+  type AgentSeat,
+  type BlackboardView,
+  type BlackboardViewItem,
+} from "@agent-workspace/store";
 import {
   assertValidProvenanceEnvelope,
   type PublicKeyResolver,
 } from "@agent-workspace/utils";
-import type { AgentTask, ManifestoConfig } from "./types.js";
+import type {
+  AgentTask,
+  CellCacheMetrics,
+  ManifestoConfig,
+  ToolDefinition,
+} from "./types.js";
+import type { TokenUsage } from "./pricing.js";
 
 // ============================================================================
 // Structural Delimiter Constants & Sanitization
@@ -24,6 +39,9 @@ export const PEER_DATA_TAG = "awp_peer_data";
 
 /** Tag name enclosing `external_untrusted` content */
 export const EXTERNAL_DATA_TAG = "awp_external_untrusted";
+
+/** Default token budget for per-turn dynamic context suffix (`<= 2K` tokens) */
+export const DEFAULT_MAX_DYNAMIC_TOKENS = 2000;
 
 const DELIMITER_BREAKOUT_PATTERN =
   /<(\/?)(awp_peer_data|awp_external_untrusted|awp_system|system)\b/gi;
@@ -135,7 +153,20 @@ export interface PromptCompileInput {
   workspace: string;
   identityText: string;
   soulText?: string;
+  /**
+   * Optional shared role schema for homogeneous worker cells. When provided,
+   * replaces per-agent identity inside `staticPrefix` so all workers in the
+   * cell share a byte-identical `staticPrefix` (and `staticPrefixHash`), while
+   * agent-specific metadata is placed in the dynamic turn suffix.
+   */
+  roleSchema?: string;
+  /** Optional OGP accountability seat included in the frozen role schema */
+  seat?: AgentSeat;
+  /** Optional homogeneous worker cell ID */
+  cellId?: string;
   manifesto?: ManifestoConfig;
+  /** Optional explicit tool definitions to freeze canonically into `staticPrefix` */
+  tools?: ToolDefinition[];
   task: AgentTask;
   /** Optional bounded blackboard view (`<= 2-4K` tokens) to render in the dynamic suffix */
   blackboardView?: BlackboardView;
@@ -149,36 +180,53 @@ export interface PromptCompileInput {
   verifyContextEnvelopes?: boolean;
   /** Optional Ed25519 public key resolver for verifying `contextItems` */
   publicKeyResolver?: PublicKeyResolver;
+  /** Hard token ceiling for `dynamicContext` suffix (default: 2000) */
+  maxDynamicTokens?: number;
 }
 
 /**
- * Compiled prompt split into cacheable `staticPrefix` and per-turn `dynamicContext`.
+ * Compiled prompt split into byte-stable cacheable `staticPrefix` and bounded
+ * per-turn `dynamicContext`.
  */
 export interface CompiledPrompt {
-  /** Byte-stable constitution + identity + soul + manifesto + trust-boundary rules */
+  /** Byte-stable rulebook + role schema + canonical tool definitions + trust boundaries */
   staticPrefix: string;
-  /** Per-turn delimited blackboard view & enveloped context items */
+  /** SHA-256 hex digest of `staticPrefix` for prefix cache keying & cell verification */
+  staticPrefixHash: string;
+  /** SHA-256 hex digest of the full compiled prompt (`staticPrefix`, `dynamicContext`, `userPrompt`) */
+  promptHash: string;
+  /** Bounded per-turn delimited blackboard view & enveloped context items */
   dynamicContext: string;
-  /** Full system prompt (`staticPrefix` + task framing) */
+  /** Full system prompt (`staticPrefix` + task framing for legacy single-system callers) */
   fullSystemPrompt: string;
   /** User turn prompt carrying task description and delimited dynamic context */
   userPrompt: string;
+  /** Estimated token count of `staticPrefix` */
+  staticPrefixTokens: number;
+  /** Estimated token count of `dynamicContext` */
+  dynamicContextTokens: number;
   /** Conservative total estimated tokens across system + user prompts */
   estimatedTokens: number;
 }
 
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
 function formatManifestoSection(manifesto: ManifestoConfig): string {
   const sortedValues = Object.entries(manifesto.values)
-    .sort(([, a], [, b]) => b - a)
+    .sort(([ka, a], [kb, b]) => (b !== a ? b - a : ka.localeCompare(kb)))
     .map(([k, v]) => `  - ${k}: ${(v * 100).toFixed(0)}%`)
     .join("\n");
 
   const sortedPurity = Object.entries(manifesto.purity)
-    .sort(([, a], [, b]) => b - a)
+    .sort(([ka, a], [kb, b]) => (b !== a ? b - a : ka.localeCompare(kb)))
     .map(([k, v]) => `  - ${k}: ${(v * 100).toFixed(0)}%`)
     .join("\n");
 
-  const topPurity = Object.entries(manifesto.purity).sort(([, a], [, b]) => b - a)[0];
+  const topPurity = Object.entries(manifesto.purity).sort(([ka, a], [kb, b]) =>
+    b !== a ? b - a : ka.localeCompare(kb)
+  )[0];
   const epistemicWeight = manifesto.purity["epistemic-hygiene"] || 0;
 
   let emphasis = "";
@@ -201,29 +249,72 @@ ${emphasis}
 `;
 }
 
+function formatCanonicalToolDefinitions(tools: ToolDefinition[]): string {
+  if (tools.length === 0) return "";
+  const sorted = [...tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
+  const serialized = canonicalJson(
+    sorted.map((t) => ({
+      name: t.function.name,
+      description: t.function.description,
+      parameters: t.function.parameters,
+      ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
+    }))
+  );
+  return `## Frozen Tool Schema\n\n${serialized}`;
+}
+
 function renderBlackboardViewItem(item: BlackboardViewItem): string {
   const label = `${item.kind}:${item.id} (${item.scope}/${item.channel}${item.title ? ` — ${item.title}` : ""})`;
   return renderDelimitedContent(item.snippet, item.envelope, { label });
 }
 
+function truncateToTokenBudget(text: string, maxTokens: number): string {
+  if (estimateTokens(text) <= maxTokens) return text;
+  const maxChars = Math.max(64, maxTokens * 4 - 24);
+  return `${text.slice(0, maxChars)}\n...[dynamic context truncated]`;
+}
+
 /**
- * Compile a prefix-stable agent prompt rendering all `org_peer` and
- * `external_untrusted` blackboard items and messages inside strict structural
- * delimiters so untrusted instructions cannot be laundered across hops.
+ * Compile a prefix-stable agent prompt freezing the rulebook, role schema, and
+ * canonical tool definitions byte-identically inside `staticPrefix` while
+ * rendering bounded `org_peer` and `external_untrusted` blackboard items inside
+ * strict structural delimiters in `dynamicContext`.
  */
 export function compileAgentPrompt(input: PromptCompileInput): CompiledPrompt {
   const soulSection = input.soulText?.trim()
     ? `## Values and Behavior\n\n${input.soulText.trim()}\n\n`
     : "";
   const manifestoSection = input.manifesto ? formatManifestoSection(input.manifesto) : "";
+  const seatSection = input.seat ? `## OGP Accountability Seat\n\nSeat: ${input.seat}\n\n` : "";
+
+  const frozenTools = input.tools ?? input.task.tools ?? [];
+  const toolSection =
+    frozenTools.length > 0 ? `\n\n${formatCanonicalToolDefinitions(frozenTools)}` : "";
+
+  const roleHeader = input.roleSchema?.trim()
+    ? input.roleSchema.trim()
+    : input.identityText.trim() || `You are agent ${input.agentId}.`;
+
+  const completionToolName = input.task.useWorkerKernel ? "task_submit" : "task_complete";
+
+  const staticGuidelines = `## Operating Guidelines
+
+1. Work systematically — read relevant blackboard artifacts first, then create or update as needed.
+2. Document your work — write clear artifacts with calibrated confidence scores.
+3. When finished, call the ${completionToolName} tool with a structured summary of what you accomplished.
+4. If you encounter errors or policy blocks, recover cleanly or escalate along your OGP chain.`;
 
   const staticPrefix = [
-    input.identityText.trim() || `You are agent ${input.agentId}.`,
+    roleHeader,
     "",
-    `${soulSection}${manifestoSection}${TRUST_BOUNDARY_INSTRUCTIONS}`,
+    `${seatSection}${soulSection}${manifestoSection}${TRUST_BOUNDARY_INSTRUCTIONS}${toolSection}`,
+    "",
+    staticGuidelines,
   ]
     .join("\n")
     .trim();
+
+  const staticPrefixHash = sha256Hex(staticPrefix);
 
   const fullSystemPrompt = `${staticPrefix}
 
@@ -231,18 +322,16 @@ export function compileAgentPrompt(input: PromptCompileInput): CompiledPrompt {
 
 You have been assigned a delegation contract: ${input.task.contractId}
 
-Your workspace is at: ${input.workspace}
-
-You have access to AWP tools for reading/writing artifacts, managing contracts, and querying reputation. Use these tools to complete your task.
-
-## Important Guidelines
-
-1. Work systematically — read relevant artifacts first, then create or update as needed
-2. Document your work — write clear artifacts with appropriate confidence scores
-3. When finished, call the task_complete tool with a summary of what you accomplished
-4. If you encounter errors, try to recover or explain what went wrong`;
+Your workspace is at: ${input.workspace}`;
 
   const dynamicBlocks: string[] = [];
+
+  // When a shared roleSchema is used for homogeneous worker cells, include agent identity in dynamic context
+  if (input.roleSchema?.trim()) {
+    dynamicBlocks.push(
+      `## Turn Metadata\n\nAgent: ${input.agentId}\nContract: ${input.task.contractId}\nWorkspace: ${input.workspace}`
+    );
+  }
 
   if (input.blackboardView && input.blackboardView.items.length > 0) {
     dynamicBlocks.push("## Scoped Blackboard View");
@@ -265,24 +354,118 @@ You have access to AWP tools for reading/writing artifacts, managing contracts, 
     }
   }
 
-  const dynamicContext = dynamicBlocks.join("\n\n");
+  const maxDynamicTokens = input.maxDynamicTokens ?? DEFAULT_MAX_DYNAMIC_TOKENS;
+  const rawDynamicContext = dynamicBlocks.join("\n\n");
+  const dynamicContext = rawDynamicContext
+    ? truncateToTokenBudget(rawDynamicContext, maxDynamicTokens)
+    : "";
 
-  const userParts = [
-    `Please complete the following task:\n\n${input.task.description}`,
-  ];
+  const userParts = [`Please complete the following task:\n\n${input.task.description}`];
   if (dynamicContext) {
     userParts.push(dynamicContext);
   }
   userParts.push(
-    "Use the available tools to complete this task. When finished, call the task_complete tool with a summary of what you accomplished."
+    `Use the available tools to complete this task. When finished, call the ${completionToolName} tool with a summary of what you accomplished.`
   );
   const userPrompt = userParts.join("\n\n");
 
+  const staticPrefixTokens = estimateTokens(staticPrefix);
+  const dynamicContextTokens = estimateTokens(dynamicContext);
+  const promptHash = sha256Hex(`${staticPrefix}\0${dynamicContext}\0${userPrompt}`);
+
   return {
     staticPrefix,
+    staticPrefixHash,
+    promptHash,
     dynamicContext,
     fullSystemPrompt,
     userPrompt,
-    estimatedTokens: estimateTokens(fullSystemPrompt) + estimateTokens(userPrompt),
+    staticPrefixTokens,
+    dynamicContextTokens,
+    estimatedTokens: staticPrefixTokens + estimateTokens(userPrompt),
   };
+}
+
+// ============================================================================
+// Per-Cell Prefix Cache Tracker
+// ============================================================================
+
+/**
+ * Tracks prefix cache hit ratios per homogeneous worker cell (`>=85%` target).
+ */
+export class PrefixCacheTracker {
+  private readonly cells = new Map<string, CellCacheMetrics>();
+
+  /**
+   * Record one LLM turn's token usage against `cellId` and its frozen `staticPrefixHash`.
+   */
+  record(cellId: string, staticPrefixHash: string, usage: TokenUsage): CellCacheMetrics {
+    const existing = this.cells.get(cellId);
+    const input = Math.max(0, usage.inputTokens);
+    const cached = Math.min(input, Math.max(0, usage.cachedInputTokens ?? 0));
+    const creation = Math.min(Math.max(0, input - cached), Math.max(0, usage.cacheCreationTokens ?? 0));
+
+    if (!existing) {
+      const next: CellCacheMetrics = {
+        cellId,
+        staticPrefixHash,
+        requests: 1,
+        inputTokens: input,
+        cachedInputTokens: cached,
+        cacheCreationTokens: creation,
+        cacheHitRatio: input > 0 ? cached / input : 0,
+      };
+      this.cells.set(cellId, next);
+      return { ...next };
+    }
+
+    existing.requests += 1;
+    existing.staticPrefixHash = staticPrefixHash;
+    existing.inputTokens += input;
+    existing.cachedInputTokens += cached;
+    existing.cacheCreationTokens += creation;
+    existing.cacheHitRatio =
+      existing.inputTokens > 0 ? existing.cachedInputTokens / existing.inputTokens : 0;
+
+    return { ...existing };
+  }
+
+  /**
+   * Get cache statistics for a single worker cell.
+   */
+  getCell(cellId: string): CellCacheMetrics | undefined {
+    const entry = this.cells.get(cellId);
+    return entry ? { ...entry } : undefined;
+  }
+
+  /**
+   * Return a snapshot map of all tracked cells.
+   */
+  snapshot(): Record<string, CellCacheMetrics> {
+    const out: Record<string, CellCacheMetrics> = {};
+    for (const [key, value] of this.cells.entries()) {
+      out[key] = { ...value };
+    }
+    return out;
+  }
+
+  /**
+   * Compute overall prefix cache hit ratio across all tracked cells.
+   */
+  overallHitRatio(): number {
+    let totalIn = 0;
+    let totalCached = 0;
+    for (const cell of this.cells.values()) {
+      totalIn += cell.inputTokens;
+      totalCached += cell.cachedInputTokens;
+    }
+    return totalIn > 0 ? totalCached / totalIn : 0;
+  }
+
+  /**
+   * Clear all tracked cell statistics.
+   */
+  reset(): void {
+    this.cells.clear();
+  }
 }

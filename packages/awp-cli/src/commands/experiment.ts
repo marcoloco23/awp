@@ -148,12 +148,17 @@ export async function experimentRunCommand(options: {
     console.log(`Total tokens: ${result.aggregateMetrics.totalTokens}`);
     console.log(`Duration: ${(result.aggregateMetrics.totalDurationMs / 1000).toFixed(1)}s`);
 
-    // Estimate cost based on provider
-    const cost = estimateCost(
-      provider as typeof PROVIDERS.OPENAI,
-      result.aggregateMetrics.totalTokens
-    );
-    console.log(`Est. cost: $${cost.toFixed(4)}`);
+    // Report exact USD spend from provider usage fields when available
+    const cost =
+      result.aggregateMetrics.totalCostUsd !== undefined &&
+      result.aggregateMetrics.totalCostUsd > 0
+        ? result.aggregateMetrics.totalCostUsd
+        : estimateCost(model, {
+            inputTokens: result.aggregateMetrics.totalInputTokens ?? 0,
+            cachedInputTokens: result.aggregateMetrics.totalCachedInputTokens ?? 0,
+            outputTokens: result.aggregateMetrics.totalOutputTokens ?? 0,
+          });
+    console.log(`Total cost: $${cost.toFixed(6)}`);
   } catch (error) {
     console.error("Error running experiment:", error instanceof Error ? error.message : error);
     process.exit(1);
