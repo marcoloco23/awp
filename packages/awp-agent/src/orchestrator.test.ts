@@ -229,4 +229,74 @@ describe("ExperimentOrchestrator", () => {
       await rm(wsC, { recursive: true, force: true });
     }
   });
+
+  it("enforces manifesto constraints (maxAgents, trustBudget, maxConcurrentTasks) and deathTriggers via PolicyEngine", async () => {
+    class LowReliabilityAgent extends FakeAgent {
+      override async getReputation(): Promise<AgentReputation> {
+        const now = new Date().toISOString();
+        return {
+          agentDid: this.did,
+          agentName: this.id,
+          dimensions: {
+            reliability: { score: 0.2, confidence: 0.8, sampleSize: 5, lastSignal: now },
+          },
+          overallScore: 0.2,
+        };
+      }
+    }
+
+    const wsC = await makeAgentWorkspace("did:awp:c");
+    try {
+      const constrainedManifesto: ManifestoConfig = {
+        ...manifesto,
+        constraints: {
+          maxAgents: 2,
+          maxConcurrentTasks: 1,
+          maxContractsPerAgent: 3,
+          taskBudgetPerCycle: 5,
+          trustBudget: 1,
+        },
+        lifecycle: {
+          birthRequires: [],
+          deathTriggers: [{ condition: "reliability < 0.3", action: "suspend" }],
+        },
+      };
+
+      const agents = [
+        new LowReliabilityAgent("a", wsA, "did:awp:a"),
+        new FakeAgent("b", wsB, "did:awp:b"),
+        new FakeAgent("c", wsC, "did:awp:c"),
+      ];
+
+      const orch = new ExperimentOrchestrator(
+        constrainedManifesto,
+        agents,
+        new MetricsCollector(),
+        society,
+        42
+      );
+
+      // Cycle 1: maxAgents=2 suspends 3rd agent, trustBudget=1 caps delegations to 1 contract
+      const c1 = await orch.runCycle();
+      expect(c1.contractsCreated).toHaveLength(1);
+      expect(c1.metrics.tasksAttempted).toBe(1);
+
+      const engine = orch.getPolicyEngine()!;
+      expect((await engine.getStore().agents.get("c"))?.status).toBe("suspended");
+      // Death trigger suspended low-reliability agent "a" at end of cycle 1
+      expect((await engine.getStore().agents.get("a"))?.status).toBe("suspended");
+      expect((await engine.getStore().agents.get("b"))?.status).toBe("active");
+
+      // Cycle 2: only active agent "b" executes
+      const c2 = await orch.runCycle();
+      expect(c2.tasksExecuted).toHaveLength(1);
+      expect(c2.tasksExecuted[0].agentId).toBe("b");
+
+      // Hash-chained EventLog captures every policy_decision cleanly
+      const chain = await engine.getStore().events.verifyChain();
+      expect(chain.valid).toBe(true);
+    } finally {
+      await rm(wsC, { recursive: true, force: true });
+    }
+  });
 });

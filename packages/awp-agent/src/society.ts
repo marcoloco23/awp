@@ -8,13 +8,18 @@
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
-import type { ReputationProfileFrontmatter, WorkspaceManifest } from "@agent-workspace/core";
+import type {
+  PartialGovernancePolicy,
+  ReputationProfileFrontmatter,
+  WorkspaceManifest,
+} from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   safeWriteJson,
   withFileLock,
   parseDocument,
   getSocietiesRoot,
+  normalizeLegacyGovernance,
 } from "@agent-workspace/utils";
 import type { SocietyConfig, ManifestoConfig } from "./types.js";
 
@@ -407,9 +412,22 @@ Initial reputation profile for experiment participant.
 }
 
 /**
- * Parse a manifesto file and extract configuration.
+ * Options for `parseManifesto`.
  */
-export async function parseManifesto(path: string): Promise<ManifestoConfig> {
+export interface ParseManifestoOptions {
+  /** Custom sink for deprecation warnings (defaults to `console.warn`) */
+  onDeprecationWarning?: (message: string) => void;
+}
+
+/**
+ * Parse a manifesto file and extract configuration, normalizing legacy
+ * `governance` / `constraints` / `lifecycle` blocks into a unified
+ * `GovernancePolicy` attached at `config.policy`.
+ */
+export async function parseManifesto(
+  path: string,
+  options?: ParseManifestoOptions
+): Promise<ManifestoConfig> {
   const raw = await readFile(path, "utf-8");
   const { data } = parseDocument(raw);
 
@@ -424,6 +442,58 @@ export async function parseManifesto(path: string): Promise<ManifestoConfig> {
     throw new Error(`Manifesto missing required field: version`);
   }
 
+  const rawConstraints = data.constraints as Record<string, number> | undefined;
+  const rawGov = data.governance as Record<string, unknown> | undefined;
+  const rawLifecycle = data.lifecycle as Record<string, unknown> | undefined;
+  const rawPolicy = data.policy as PartialGovernancePolicy | undefined;
+
+  const constraints = {
+    maxAgents: rawConstraints?.maxAgents || 10,
+    maxConcurrentTasks: rawConstraints?.maxConcurrentTasks || 20,
+    maxContractsPerAgent: rawConstraints?.maxContractsPerAgent || 5,
+    taskBudgetPerCycle: rawConstraints?.taskBudgetPerCycle || 10,
+    trustBudget: rawConstraints?.trustBudget || 100,
+  };
+
+  const governance = {
+    humanApprovalRequired: (rawGov?.humanApprovalRequired as string[]) || [],
+    escalationThreshold: (rawGov?.escalationThreshold as number) ?? 0.3,
+    vetoPower: (rawGov?.vetoPower as boolean) ?? true,
+  };
+
+  const lifecycle = {
+    birthRequires: (rawLifecycle?.birthRequires as string[]) || [],
+    deathTriggers:
+      (rawLifecycle?.deathTriggers as Array<{
+        condition: string;
+        action: string;
+      }>) || [],
+  };
+
+  const antiPatterns =
+    (data.antiPatterns as Array<{
+      id: string;
+      detector: string;
+      penalty: number;
+      threshold?: number;
+      window?: string;
+    }>) || [];
+
+  const { policy } = normalizeLegacyGovernance(
+    {
+      manifesto: {
+        id: data.id,
+        name: data.name,
+        constraints,
+        ...(rawGov ? { governance } : {}),
+        lifecycle,
+        antiPatterns,
+        policy: rawPolicy,
+      },
+    },
+    { warn: options?.onDeprecationWarning ?? ((msg) => console.warn(`[AWP deprecation] ${msg}`)) }
+  );
+
   return {
     id: data.id,
     name: data.name,
@@ -431,30 +501,11 @@ export async function parseManifesto(path: string): Promise<ManifestoConfig> {
     values: (data.values as Record<string, number>) || {},
     fitness: (data.fitness as Record<string, number>) || {},
     purity: (data.purity as Record<string, number>) || {},
-    constraints: {
-      maxAgents: (data.constraints as Record<string, number>)?.maxAgents || 10,
-      maxConcurrentTasks: (data.constraints as Record<string, number>)?.maxConcurrentTasks || 20,
-      maxContractsPerAgent: (data.constraints as Record<string, number>)?.maxContractsPerAgent || 5,
-      taskBudgetPerCycle: (data.constraints as Record<string, number>)?.taskBudgetPerCycle || 10,
-      trustBudget: (data.constraints as Record<string, number>)?.trustBudget || 100,
-    },
-    governance: {
-      humanApprovalRequired:
-        ((data.governance as Record<string, unknown>)?.humanApprovalRequired as string[]) || [],
-      escalationThreshold:
-        ((data.governance as Record<string, unknown>)?.escalationThreshold as number) || 0.3,
-      vetoPower: ((data.governance as Record<string, unknown>)?.vetoPower as boolean) ?? true,
-    },
-    lifecycle: {
-      birthRequires: ((data.lifecycle as Record<string, unknown>)?.birthRequires as string[]) || [],
-      deathTriggers:
-        ((data.lifecycle as Record<string, unknown>)?.deathTriggers as Array<{
-          condition: string;
-          action: string;
-        }>) || [],
-    },
-    antiPatterns:
-      (data.antiPatterns as Array<{ id: string; detector: string; penalty: number }>) || [],
+    constraints,
+    governance,
+    policy,
+    lifecycle,
+    antiPatterns,
     successCriteria:
       (data.successCriteria as Array<{
         id: string;

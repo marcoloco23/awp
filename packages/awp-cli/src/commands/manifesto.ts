@@ -6,7 +6,8 @@
 
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
-import { parseDocument } from "@agent-workspace/utils";
+import type { PartialGovernancePolicy } from "@agent-workspace/core";
+import { normalizeLegacyGovernance, parseDocument } from "@agent-workspace/utils";
 
 /** Required fields in a manifesto */
 const REQUIRED_FIELDS = [
@@ -177,24 +178,35 @@ export async function manifestoShowCommand(path: string): Promise<void> {
       console.log();
     }
 
-    // Governance
-    if (data.governance && typeof data.governance === "object") {
-      const gov = data.governance as Record<string, unknown>;
-      console.log("┌─ Governance ────────────────────────────────────────────────────");
-      if (gov.humanApprovalRequired && Array.isArray(gov.humanApprovalRequired)) {
-        console.log(
-          `│  Human Approval Required: ${gov.humanApprovalRequired.join(", ") || "none"}`
-        );
-      }
-      if (gov.escalationThreshold !== undefined) {
-        console.log(`│  Escalation Threshold:    ${gov.escalationThreshold}`);
-      }
-      if (gov.vetoPower !== undefined) {
-        console.log(`│  Veto Power:              ${gov.vetoPower ? "yes" : "no"}`);
-      }
-      console.log("└────────────────────────────────────────────────────────────────");
-      console.log();
+    // Governance / Unified Policy
+    const { policy, warnings } = normalizeLegacyGovernance({
+      manifesto: {
+        id: typeof data.id === "string" ? data.id : undefined,
+        name: typeof data.name === "string" ? data.name : undefined,
+        constraints: data.constraints as Record<string, number> | undefined,
+        governance: data.governance as
+          | {
+              humanApprovalRequired?: string[];
+              escalationThreshold?: number;
+              vetoPower?: boolean;
+            }
+          | undefined,
+        policy: data.policy as PartialGovernancePolicy | undefined,
+      },
+    });
+    console.log("┌─ Governance Policy (Unified OGP) ───────────────────────────────");
+    console.log(`│  Mode:                    ${policy.mode}`);
+    console.log(
+      `│  Human Approval Required: ${policy.approvals.requireApprovalForCapabilities.join(", ") || "none"}`
+    );
+    console.log(`│  Escalation Threshold:    ${policy.approvals.escalationThreshold}`);
+    console.log(`│  Veto Power:              ${policy.approvals.vetoPower ? "yes" : "no"}`);
+    console.log(`│  Max Hops / Fan-Out:      ${policy.propagation.maxHops} / ${policy.propagation.maxFanOutPerWindow}`);
+    for (const warning of warnings) {
+      console.log(`│  [Deprecated]             ${warning}`);
     }
+    console.log("└────────────────────────────────────────────────────────────────");
+    console.log();
 
     // Anti-patterns
     if (data.antiPatterns && Array.isArray(data.antiPatterns) && data.antiPatterns.length > 0) {

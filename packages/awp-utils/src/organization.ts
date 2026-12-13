@@ -109,11 +109,16 @@ export interface OrgSummary {
 // Budget-line helpers
 // ---------------------------------------------------------------------------
 
+/** Round monetary spend to micro-units (6 decimals) to avoid IEEE-754 drift (e.g. 0.1 + 0.2). */
+function roundSpend(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
 function addBudgetLines(a: OrgBudgetLine, b: OrgBudgetLine): OrgBudgetLine {
   return {
     tokens: (a.tokens ?? 0) + (b.tokens ?? 0),
     toolCalls: (a.toolCalls ?? 0) + (b.toolCalls ?? 0),
-    spend: (a.spend ?? 0) + (b.spend ?? 0),
+    spend: roundSpend((a.spend ?? 0) + (b.spend ?? 0)),
   };
 }
 
@@ -313,7 +318,8 @@ export function rollupBudget(tree: OrgTree, orgId: string): BudgetRollup {
   const exceededLines: string[] = [];
   for (const key of BUDGET_KEYS) {
     const limit = allocation[key];
-    if (limit !== undefined && (subtreeConsumption[key] ?? 0) > limit) {
+    const used = key === "spend" ? roundSpend(subtreeConsumption[key] ?? 0) : (subtreeConsumption[key] ?? 0);
+    if (limit !== undefined && used > (key === "spend" ? roundSpend(limit) : limit)) {
       exceededLines.push(key);
     }
   }
@@ -346,8 +352,10 @@ export function checkBudget(
     if (limit === undefined) continue;
     const used = rollup.subtreeConsumption[key] ?? 0;
     const want = requested[key] ?? 0;
-    remaining[key] = limit - used;
-    if (used + want > limit) exceededLines.push(key);
+    const total = key === "spend" ? roundSpend(used + want) : used + want;
+    const normLimit = key === "spend" ? roundSpend(limit) : limit;
+    remaining[key] = key === "spend" ? roundSpend(normLimit - used) : normLimit - used;
+    if (total > normLimit) exceededLines.push(key);
   }
 
   return { withinBudget: exceededLines.length === 0, remaining, exceededLines };

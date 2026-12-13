@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
+import { PolicyEngine } from "@agent-workspace/agent";
 import { AWP_VERSION, OGP_VERSION } from "@agent-workspace/core";
 import type {
   OrgBudget,
@@ -101,18 +102,31 @@ export function registerOrganizationTools(server: McpServer): void {
           }
 
           const warnings: string[] = [];
+          const manifest = await store.getManifest();
+          const defaultDid = manifest?.agent?.did ?? "did:awp:unknown";
           const existingOrgs = await store.orgs.list();
           if (parentId) {
             const tree = buildOrgTree(existingOrgs.map((o) => o.frontmatter));
             if (!tree.byId.has(parentId)) {
               return { error: `Parent organization "${parentId}" not found.` };
             }
-            const check = canSpawnChild(tree, parentId, kind as OrgKind);
-            if (!check.allowed) warnings.push(...check.reasons);
+            const policyMode =
+              process.env.AWP_POLICY_MODE === "enforced" ? "enforced" : "advisory";
+            const engine = new PolicyEngine({ store, mode: policyMode });
+            const spawnDecision = await engine.evaluateSpawnOrg({
+              actorDid: accountableAgent || defaultDid,
+              parentOrgId: parentId,
+              childKind: kind as OrgKind,
+            });
+            if (!spawnDecision.allowed) {
+              return { error: `Policy blocked org spawn: ${spawnDecision.reason}` };
+            }
+            if (spawnDecision.advisoryOverride) {
+              const check = canSpawnChild(tree, parentId, kind as OrgKind);
+              warnings.push(...check.reasons);
+            }
           }
 
-          const manifest = await store.getManifest();
-          const defaultDid = manifest?.agent?.did ?? "did:awp:unknown";
           const now = new Date().toISOString();
           const orgName =
             name ||

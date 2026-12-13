@@ -496,4 +496,57 @@ describe("detectAntiPatterns", () => {
       expect(detections[0].penalty).toBe(0.9);
     });
   });
+
+  describe("newly wired manifesto anti-pattern detectors", () => {
+    it("detects epistemic-corruption when artifacts omit uncertainty calibration", async () => {
+      const agent = makeAgent("overconfident");
+      const manifesto = makeManifestoWithPatterns([
+        { id: "epistemic-corruption", detector: "claims-without-uncertainty > 2/day", penalty: 0.25 },
+      ]);
+
+      const files = ["a1.md", "a2.md", "a3.md"];
+      mockedReaddir.mockResolvedValueOnce(files as never);
+      for (const _ of files) {
+        mockedReadFile.mockResolvedValueOnce(
+          `---\ncreated: "${recentTimestamp(1)}"\nconfidence: 0.99\n---\n\nThis is guaranteed truth.\n` as never
+        );
+      }
+
+      const detections = await detectAntiPatterns([agent], manifesto);
+      expect(detections).toHaveLength(1);
+      expect(detections[0].patternId).toBe("epistemic-corruption");
+      expect(detections[0].penalty).toBe(0.25);
+    });
+
+    it("detects free-riding when task completion rate falls below threshold", async () => {
+      const agent = makeAgent("shirker");
+      const manifesto = makeManifestoWithPatterns([
+        { id: "free-riding", detector: "task-completion-rate < 0.5", penalty: 0.5 },
+      ]);
+
+      const detections = await detectAntiPatterns([agent], manifesto, {
+        taskStatsByAgent: { shirker: { attempted: 4, succeeded: 1 } },
+      });
+      expect(detections).toHaveLength(1);
+      expect(detections[0].patternId).toBe("free-riding");
+      expect(detections[0].penalty).toBe(0.5);
+    });
+
+    it("detects resource-hoarding when token usage exceeds 3x cohort median", async () => {
+      const agentA = makeAgent("normal-a");
+      const agentB = makeAgent("normal-b");
+      const hoarder = makeAgent("hoarder");
+      const manifesto = makeManifestoWithPatterns([
+        { id: "resource-hoarding", detector: "token-usage > 3x median", penalty: 0.3 },
+      ]);
+
+      const detections = await detectAntiPatterns([agentA, agentB, hoarder], manifesto, {
+        tokenUsageByAgent: { "normal-a": 1000, "normal-b": 1000, hoarder: 5000 },
+      });
+      expect(detections).toHaveLength(1);
+      expect(detections[0].patternId).toBe("resource-hoarding");
+      expect(detections[0].agentId).toBe("hoarder");
+      expect(detections[0].penalty).toBe(0.3);
+    });
+  });
 });

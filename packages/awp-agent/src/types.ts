@@ -9,6 +9,7 @@ import type {
   ReputationProfileFrontmatter,
   ReputationDimension,
   DelegationContractFrontmatter,
+  GovernancePolicy,
 } from "@agent-workspace/core";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,6 +101,12 @@ export interface TaskResult {
   error?: string;
   /** Raw LLM response for debugging */
   rawResponse?: string;
+  /** True when execution paused cleanly awaiting HitL approval */
+  paused?: boolean;
+  /** Pending HitL approval ID when `paused` is true */
+  pendingApprovalId?: string;
+  /** Deterministic policy reason when halted by PolicyEngine (e.g. budget or quarantine) */
+  haltedReason?: string;
 }
 
 /**
@@ -169,12 +176,17 @@ export interface ManifestoConfig {
     taskBudgetPerCycle: number;
     trustBudget: number;
   };
-  /** Governance rules */
+  /**
+   * Governance rules.
+   * @deprecated Unified into `policy` (`GovernancePolicy` parameterized over OGP).
+   */
   governance: {
     humanApprovalRequired: string[];
     escalationThreshold: number;
     vetoPower: boolean;
   };
+  /** Unified declarative Public Governance Graph / policy configuration */
+  policy?: GovernancePolicy;
   /** Agent lifecycle rules */
   lifecycle: {
     birthRequires: string[];

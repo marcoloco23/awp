@@ -51,7 +51,9 @@ export async function inspectCommand(): Promise<void> {
     if (sfm.vibe) console.log(`  Vibe:       ${sfm.vibe}`);
     if (sfm.values?.length) console.log(`  Values:     ${sfm.values.length} defined`);
     if (sfm.boundaries?.length) console.log(`  Boundaries: ${sfm.boundaries.length} defined`);
-    if (sfm.governance) console.log(`  Governance: configured`);
+    if (sfm.governance) {
+      console.log(`  Governance: configured (deprecated — migrate to OGP GovernancePolicy)`);
+    }
   } catch {
     console.log("\n  (Could not read SOUL.md)");
   }

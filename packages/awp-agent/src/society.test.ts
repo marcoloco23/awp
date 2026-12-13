@@ -93,9 +93,13 @@ describe("parseManifesto", () => {
     // repo root, so the test is portable across machines and CI.
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
     const path = join(repoRoot, "templates/manifestos/baseline.md");
-    const cfg = await parseManifesto(path);
+    const warnings: string[] = [];
+    const cfg = await parseManifesto(path, { onDeprecationWarning: (w) => warnings.push(w) });
     expect(typeof cfg.id).toBe("string");
     expect(cfg.id.length).toBeGreaterThan(0);
+    expect(cfg.policy).toBeDefined();
+    expect(cfg.policy?.mode).toBe("enforced");
+    expect(warnings.some((w) => w.includes("ManifestoConfig.governance is deprecated"))).toBe(true);
   });
 });
 
