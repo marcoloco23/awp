@@ -1,13 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, CDP_VERSION, SWARMS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
 import type { SwarmRole, ReputationProfileFrontmatter } from "@agent-workspace/core";
 import {
   getWorkspaceRoot,
   parseDocument,
+  stringifyDocument,
   findCandidatesForRole,
   autoRecruitSwarm,
   getSwarmStaffingSummary,
@@ -44,7 +44,7 @@ async function loadReputationProfiles(root: string): Promise<ReputationProfileFr
       const raw = await readFile(join(repDir, f), "utf-8");
       const { data } = parseDocument(raw);
       if (data.type === "reputation-profile") {
-        profiles.push(data as ReputationProfileFrontmatter);
+        profiles.push(data as unknown as ReputationProfileFrontmatter);
       }
     } catch {
       /* skip */
@@ -116,7 +116,7 @@ export function registerSwarmTools(server: McpServer): void {
       }
 
       const body = `\n# ${swarmName}\n\n${goal}\n`;
-      const output = matter.stringify(body, data);
+      const output = stringifyDocument(body, data);
       await writeFile(filePath, output, "utf-8");
 
       return {
@@ -314,7 +314,7 @@ export function registerSwarmTools(server: McpServer): void {
             swarmData.data.status = "active";
           }
 
-          const output = matter.stringify(swarmData.content, swarmData.data);
+          const output = stringifyDocument(swarmData.content, swarmData.data);
           await writeFile(filePath, output, "utf-8");
         }
 
@@ -424,7 +424,7 @@ export function registerSwarmTools(server: McpServer): void {
         swarmData.data.status = "active";
       }
 
-      const output = matter.stringify(swarmData.content, swarmData.data);
+      const output = stringifyDocument(swarmData.content, swarmData.data);
       await writeFile(filePath, output, "utf-8");
 
       return {
@@ -492,7 +492,7 @@ export function registerSwarmTools(server: McpServer): void {
         };
       }
 
-      const output = matter.stringify(swarmData.content, swarmData.data);
+      const output = stringifyDocument(swarmData.content, swarmData.data);
       await writeFile(filePath, output, "utf-8");
 
       return {
@@ -556,7 +556,7 @@ export function registerSwarmTools(server: McpServer): void {
       roles.push(newRole);
       swarmData.data.roles = roles;
 
-      const output = matter.stringify(swarmData.content, swarmData.data);
+      const output = stringifyDocument(swarmData.content, swarmData.data);
       await writeFile(filePath, output, "utf-8");
 
       return {

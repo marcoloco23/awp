@@ -4,6 +4,7 @@ dist/
 .next/
 coverage/
 *.tsbuildinfo
+packages/awp-core/schemas/
 
 # AWP private keys (NEVER commit these)
 .awp/private-key.pem

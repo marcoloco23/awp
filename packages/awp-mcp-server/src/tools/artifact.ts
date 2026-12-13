@@ -1,11 +1,16 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, SMP_VERSION, ARTIFACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import { getWorkspaceRoot,
-  parseDocument, getAgentDid, computeDecayedScore, stripUndefined } from "@agent-workspace/utils";
+import {
+  getWorkspaceRoot,
+  parseDocument,
+  stringifyDocument,
+  getAgentDid,
+  computeDecayedScore,
+  stripUndefined,
+} from "@agent-workspace/utils";
 import type { ReputationDimension } from "@agent-workspace/core";
 
 /**
@@ -144,7 +149,7 @@ export function registerArtifactTools(server: McpServer): void {
         };
       }
 
-      const output = matter.stringify(fileData.content, stripUndefined(fileData.data) as Record<string, unknown>);
+      const output = stringifyDocument(fileData.content, stripUndefined(fileData.data) as Record<string, unknown>);
       await writeFile(filePath, output, "utf-8");
 
       return {
@@ -457,7 +462,7 @@ export function registerArtifactTools(server: McpServer): void {
         confidence: tfm.confidence,
       });
 
-      const output = matter.stringify(target.content, stripUndefined(tfm) as Record<string, unknown>);
+      const output = stringifyDocument(target.content, stripUndefined(tfm) as Record<string, unknown>);
       await writeFile(join(root, ARTIFACTS_DIR, `${targetSlug}.md`), output, "utf-8");
 
       return {

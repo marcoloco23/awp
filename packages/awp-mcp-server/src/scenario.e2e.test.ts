@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import matter from "gray-matter";
+import { parseDocument, stringifyDocument } from "@agent-workspace/utils";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -46,7 +46,7 @@ async function makeWorkspace(label: string): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\nResearch agent.\n", {
+    stringifyDocument("\nResearch agent.\n", {
       awp: "1.0.0",
       type: "identity",
       name: `Agent ${label}`,
@@ -55,7 +55,7 @@ async function makeWorkspace(label: string): Promise<string> {
   );
   await writeFile(
     join(dir, "SOUL.md"),
-    matter.stringify("\nValues.\n", {
+    stringifyDocument("\nValues.\n", {
       awp: "1.0.0",
       type: "soul",
       values: ["reliability", "epistemic-hygiene"],
@@ -63,7 +63,7 @@ async function makeWorkspace(label: string): Promise<string> {
   );
   await writeFile(
     join(dir, "USER.md"),
-    matter.stringify("\nThe user.\n", { awp: "1.0.0", type: "user", name: "Human" }),
+    stringifyDocument("\nThe user.\n", { awp: "1.0.0", type: "user", name: "Human" }),
   );
   return dir;
 }
@@ -289,7 +289,7 @@ describe("MCP protocol end-to-end agent scenario", () => {
 
       // Verify the peer received the version-2 artifact on disk
       const peerArt = await readFile(join(peer, "artifacts", "patterns.md"), "utf-8");
-      const peerParsed = matter(peerArt);
+      const peerParsed = parseDocument(peerArt);
       expect(peerParsed.data.version).toBe(2);
       expect(peerParsed.content).toContain("deeper review");
 

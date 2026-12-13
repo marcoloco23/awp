@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import * as z from "zod";
-import { getWorkspaceRoot } from "@agent-workspace/utils";
+import { getSocietiesRoot } from "@agent-workspace/utils";
 
 // Re-use types from agent package (loaded dynamically as JSON)
 import type { ExperimentResult } from "@agent-workspace/agent";
@@ -10,12 +10,6 @@ import {
   compareExperiments,
   computeDescriptiveStats,
 } from "@agent-workspace/agent";
-
-const SOCIETIES_DIR = "societies";
-
-function getSocietiesRoot(): string {
-  return process.env.AWP_SOCIETIES || join(getWorkspaceRoot(), SOCIETIES_DIR);
-}
 
 async function loadExperiment(
   societyId: string,

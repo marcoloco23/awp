@@ -34,22 +34,31 @@ describe("atomicWriteFile", () => {
     expect(content).toBe("nested");
   });
 
-  it("creates .bak on overwrite", async () => {
+  it("does not create .bak by default", async () => {
     const filePath = join(testDir, "test.md");
     await writeFile(filePath, "original", "utf-8");
     await atomicWriteFile(filePath, "updated");
 
     expect(await readFile(filePath, "utf-8")).toBe("updated");
+    expect(existsSync(`${filePath}.bak`)).toBe(false);
+  });
+
+  it("creates .bak on overwrite when backup=true", async () => {
+    const filePath = join(testDir, "test.md");
+    await writeFile(filePath, "original", "utf-8");
+    await atomicWriteFile(filePath, "updated", { backup: true });
+
+    expect(await readFile(filePath, "utf-8")).toBe("updated");
     expect(await readFile(`${filePath}.bak`, "utf-8")).toBe("original");
   });
 
-  it("rotates backups on repeated overwrites", async () => {
+  it("rotates backups on repeated overwrites when backup=true", async () => {
     const filePath = join(testDir, "test.md");
 
     await writeFile(filePath, "v1", "utf-8");
-    await atomicWriteFile(filePath, "v2");
-    await atomicWriteFile(filePath, "v3");
-    await atomicWriteFile(filePath, "v4");
+    await atomicWriteFile(filePath, "v2", { backup: true });
+    await atomicWriteFile(filePath, "v3", { backup: true });
+    await atomicWriteFile(filePath, "v4", { backup: true });
 
     expect(await readFile(filePath, "utf-8")).toBe("v4");
     expect(await readFile(`${filePath}.bak`, "utf-8")).toBe("v3");
@@ -79,7 +88,7 @@ describe("atomicWriteFile", () => {
 
     await writeFile(filePath, "v1", "utf-8");
     for (let i = 2; i <= 6; i++) {
-      await atomicWriteFile(filePath, `v${i}`, { maxBackups: 2 });
+      await atomicWriteFile(filePath, `v${i}`, { backup: true, maxBackups: 2 });
     }
 
     // Should only keep 2 backups: .bak and .bak.1
@@ -142,6 +151,52 @@ describe("withFileLock", () => {
     expect(parseInt(finalValue, 10)).toBe(5);
     // Results should contain all values 1-5
     expect(results.sort()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("strictly enforces mutual exclusion across concurrent same-process coroutines with async work", async () => {
+    const filePath = join(testDir, "mutex.txt");
+    await writeFile(filePath, "0", "utf-8");
+
+    let activeHolders = 0;
+    let maxConcurrentHolders = 0;
+
+    await Promise.all(
+      Array.from({ length: 8 }, () =>
+        withFileLock(filePath, async () => {
+          activeHolders++;
+          maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
+          const current = parseInt(await readFile(filePath, "utf-8"), 10);
+          // Yield across timers so any broken re-entrant lock would overlap here
+          await new Promise((r) => setTimeout(r, 15));
+          await writeFile(filePath, String(current + 1), "utf-8");
+          activeHolders--;
+        })
+      )
+    );
+
+    expect(maxConcurrentHolders).toBe(1);
+    expect(parseInt(await readFile(filePath, "utf-8"), 10)).toBe(8);
+  });
+
+  it("does not unlink a lock file replaced by a different owner token", async () => {
+    const filePath = join(testDir, "owner.txt");
+    const lockPath = `${filePath}.lock`;
+    const foreignPayload = JSON.stringify({
+      pid: process.pid,
+      token: "foreign-owner-token",
+      createdAt: new Date().toISOString(),
+    });
+
+    await withFileLock(filePath, async () => {
+      // Simulate another owner taking over the lock file
+      await writeFile(lockPath, foreignPayload, "utf-8");
+    });
+
+    // Release must preserve the foreign owner's lock file
+    expect(existsSync(lockPath)).toBe(true);
+    const remaining = JSON.parse(await readFile(lockPath, "utf-8")) as { token?: string };
+    expect(remaining.token).toBe("foreign-owner-token");
+    await rm(lockPath, { force: true });
   });
 
   it("supports nested lock counting", async () => {

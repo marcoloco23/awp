@@ -1,21 +1,70 @@
 import { readFile } from "node:fs/promises";
-import matter from "gray-matter";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { BaseFrontmatter, WorkspaceFile } from "@agent-workspace/core";
 import { atomicWriteFile } from "./safe-io.js";
 
 /**
- * Parse a frontmatter document, bypassing gray-matter's content cache.
- *
- * gray-matter memoizes parses by content and returns a shallow copy whose
- * `data` object is shared with the cached entry. Read-modify-write callers
- * mutate `data` before writing back, which poisons that shared cache — a later
- * read of a file whose content matches an earlier one can then return stale,
- * mutated frontmatter. Long-lived processes (the MCP server) are especially
- * exposed. Passing an options object makes gray-matter skip the cache and
- * return a fresh, safe-to-mutate result.
+ * Result of parsing a Markdown document with optional YAML frontmatter.
  */
-export function parseDocument(raw: string): matter.GrayMatterFile<string> {
-  return matter(raw, {});
+export interface ParsedDocument {
+  /** Parsed YAML frontmatter object (empty object when no frontmatter is present) */
+  data: Record<string, unknown>;
+  /** Markdown body content following the frontmatter block */
+  content: string;
+}
+
+const FRONTMATTER_REGEX =
+  /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+const EMPTY_FRONTMATTER_REGEX = /^\uFEFF?---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+
+/**
+ * Parse a Markdown document with optional YAML frontmatter.
+ *
+ * Completely stateless and cache-free: every call parses fresh objects so
+ * read-modify-write callers can safely mutate `data` without poisoning
+ * subsequent parses of identical content.
+ *
+ * @param raw - Raw Markdown file content
+ * @returns Fresh `{ data, content }` object
+ */
+export function parseDocument(raw: string): ParsedDocument {
+  const emptyMatch = EMPTY_FRONTMATTER_REGEX.exec(raw);
+  if (emptyMatch) {
+    return { data: {}, content: emptyMatch[1] ?? "" };
+  }
+
+  const match = FRONTMATTER_REGEX.exec(raw);
+  if (!match) {
+    return { data: {}, content: raw };
+  }
+
+  const [, yamlBlock, content] = match;
+  const parsed: unknown = parseYaml(yamlBlock);
+  const data =
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+
+  return { data, content: content ?? "" };
+}
+
+/**
+ * Serialize Markdown content and YAML frontmatter into a single document string.
+ *
+ * Recursively strips `undefined` values from `data` before YAML serialization.
+ *
+ * @param content - Markdown body content
+ * @param data - Frontmatter metadata object
+ * @returns Serialized Markdown document with YAML frontmatter
+ */
+export function stringifyDocument(content: string, data: Record<string, unknown>): string {
+  const cleaned = stripUndefined(data) as Record<string, unknown>;
+  if (!cleaned || Object.keys(cleaned).length === 0) {
+    return content;
+  }
+  const yamlStr = stringifyYaml(cleaned, { lineWidth: 0 });
+  const normalizedYaml = yamlStr.endsWith("\n") ? yamlStr : `${yamlStr}\n`;
+  return `---\n${normalizedYaml}---\n${content}`;
 }
 
 /**
@@ -44,15 +93,12 @@ export async function parseWorkspaceFile<T extends BaseFrontmatter>(
  * @returns Serialized content string
  */
 export function serializeWorkspaceFile<T extends BaseFrontmatter>(file: WorkspaceFile<T>): string {
-  // js-yaml (used by gray-matter) throws on `undefined` values. Strip them
-  // recursively so callers can pass through optional fields without guarding.
-  const cleaned = stripUndefined(file.frontmatter) as unknown as Record<string, unknown>;
-  return matter.stringify(file.body, cleaned);
+  return stringifyDocument(file.body, file.frontmatter as unknown as Record<string, unknown>);
 }
 
 /**
  * Recursively strip `undefined` values from an object/array, so it can be
- * safely YAML-dumped. js-yaml throws on `undefined`.
+ * safely YAML-dumped.
  */
 export function stripUndefined(value: unknown): unknown {
   if (Array.isArray(value)) {

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { parseDocument, stringifyDocument } from "@agent-workspace/utils";
 import { validatePath, sanitizeSlug, safeReadFile } from "@agent-workspace/utils";
 
 // =============================================================================
@@ -38,7 +38,7 @@ async function setupMinimalWorkspace(root: string): Promise<void> {
   );
 
   // Create identity file
-  const identityContent = matter.stringify("\n# Test Agent\n\nA test agent for unit tests.\n", {
+  const identityContent = stringifyDocument("\n# Test Agent\n\nA test agent for unit tests.\n", {
     awp: "1.0.0",
     type: "identity",
     name: "Test Agent",
@@ -48,7 +48,7 @@ async function setupMinimalWorkspace(root: string): Promise<void> {
   await writeFile(join(root, "IDENTITY.md"), identityContent);
 
   // Create soul file
-  const soulContent = matter.stringify("\n# Soul\n\nCore values and boundaries.\n", {
+  const soulContent = stringifyDocument("\n# Soul\n\nCore values and boundaries.\n", {
     awp: "1.0.0",
     type: "soul",
     values: ["accuracy", "helpfulness"],
@@ -56,7 +56,7 @@ async function setupMinimalWorkspace(root: string): Promise<void> {
   await writeFile(join(root, "SOUL.md"), soulContent);
 
   // Create user file
-  const userContent = matter.stringify("\n# User Profile\n\nThe human user.\n", {
+  const userContent = stringifyDocument("\n# User Profile\n\nThe human user.\n", {
     awp: "1.0.0",
     type: "user",
     name: "Test User",
@@ -224,7 +224,7 @@ describe("workspace file operations", () => {
   describe("identity file", () => {
     it("exists with valid frontmatter", async () => {
       const content = await readFile(join(testRoot, "IDENTITY.md"), "utf-8");
-      const { data } = matter(content);
+      const { data } = parseDocument(content);
 
       expect(data.type).toBe("identity");
       expect(data.name).toBe("Test Agent");
@@ -235,7 +235,7 @@ describe("workspace file operations", () => {
   describe("soul file", () => {
     it("exists with valid frontmatter", async () => {
       const content = await readFile(join(testRoot, "SOUL.md"), "utf-8");
-      const { data } = matter(content);
+      const { data } = parseDocument(content);
 
       expect(data.type).toBe("soul");
       expect(data.values).toContain("accuracy");
@@ -245,7 +245,7 @@ describe("workspace file operations", () => {
   describe("user file", () => {
     it("exists with valid frontmatter", async () => {
       const content = await readFile(join(testRoot, "USER.md"), "utf-8");
-      const { data } = matter(content);
+      const { data } = parseDocument(content);
 
       expect(data.type).toBe("user");
       expect(data.name).toBe("Test User");
@@ -280,7 +280,7 @@ describe("memory operations", () => {
     await mkdir(memoryDir, { recursive: true });
 
     const date = new Date().toISOString().split("T")[0];
-    const memoryContent = matter.stringify(`\n# ${date}\n\n- **10:00** — Test entry\n`, {
+    const memoryContent = stringifyDocument(`\n# ${date}\n\n- **10:00** — Test entry\n`, {
       awp: "1.0.0",
       type: "memory-daily",
       date,
@@ -289,16 +289,16 @@ describe("memory operations", () => {
     await writeFile(join(memoryDir, `${date}.md`), memoryContent);
 
     const content = await readFile(join(memoryDir, `${date}.md`), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("memory-daily");
     expect(data.date).toBe(date);
     expect(data.entries).toHaveLength(1);
-    expect(data.entries[0].content).toBe("Test entry");
+    expect((data.entries as Array<{ content: string }>)[0].content).toBe("Test entry");
   });
 
   it("creates long-term memory file", async () => {
-    const memoryContent = matter.stringify("\n# Long-term Memory\n\nPersistent knowledge.\n", {
+    const memoryContent = stringifyDocument("\n# Long-term Memory\n\nPersistent knowledge.\n", {
       awp: "1.0.0",
       type: "memory-longterm",
       lastUpdated: new Date().toISOString(),
@@ -306,7 +306,7 @@ describe("memory operations", () => {
     await writeFile(join(testRoot, "MEMORY.md"), memoryContent);
 
     const content = await readFile(join(testRoot, "MEMORY.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("memory-longterm");
   });
@@ -327,7 +327,7 @@ describe("artifact operations", () => {
 
   it("creates artifact with valid frontmatter", async () => {
     const now = new Date().toISOString();
-    const artifactContent = matter.stringify("\n# Test Artifact\n\nSome research content.\n", {
+    const artifactContent = stringifyDocument("\n# Test Artifact\n\nSome research content.\n", {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -351,7 +351,7 @@ describe("artifact operations", () => {
     await writeFile(join(testRoot, "artifacts", "test-research.md"), artifactContent);
 
     const content = await readFile(join(testRoot, "artifacts", "test-research.md"), "utf-8");
-    const { data, content: body } = matter(content);
+    const { data, content: body } = parseDocument(content);
 
     expect(data.type).toBe("knowledge-artifact");
     expect(data.title).toBe("Test Research");
@@ -364,7 +364,7 @@ describe("artifact operations", () => {
 
   it("increments version on update", async () => {
     const now = new Date().toISOString();
-    const v1 = matter.stringify("\nV1 content\n", {
+    const v1 = stringifyDocument("\nV1 content\n", {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -381,11 +381,11 @@ describe("artifact operations", () => {
 
     // Read and update
     const raw = await readFile(join(testRoot, "artifacts", "versioned.md"), "utf-8");
-    const parsed = matter(raw);
+    const parsed = parseDocument(raw);
     parsed.data.version = 2;
     parsed.data.lastModified = new Date().toISOString();
     parsed.content = "\nV2 content\n";
-    parsed.data.provenance.push({
+    (parsed.data.provenance as Array<Record<string, unknown>>).push({
       agent: "did:awp:test-agent",
       action: "updated",
       timestamp: new Date().toISOString(),
@@ -393,11 +393,11 @@ describe("artifact operations", () => {
 
     await writeFile(
       join(testRoot, "artifacts", "versioned.md"),
-      matter.stringify(parsed.content, parsed.data)
+      stringifyDocument(parsed.content, parsed.data)
     );
 
     const updated = await readFile(join(testRoot, "artifacts", "versioned.md"), "utf-8");
-    const { data } = matter(updated);
+    const { data } = parseDocument(updated);
 
     expect(data.version).toBe(2);
     expect(data.provenance).toHaveLength(1);
@@ -419,7 +419,7 @@ describe("reputation operations", () => {
 
   it("creates reputation profile with dimensions", async () => {
     const now = new Date().toISOString();
-    const profile = matter.stringify(
+    const profile = stringifyDocument(
       "\n# External Agent — Reputation Profile\n\nTracked since today.\n",
       {
         awp: "1.0.0",
@@ -451,11 +451,11 @@ describe("reputation operations", () => {
     await writeFile(join(testRoot, "reputation", "external-agent.md"), profile);
 
     const content = await readFile(join(testRoot, "reputation", "external-agent.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("reputation-profile");
-    expect(data.dimensions.reliability.score).toBe(0.85);
-    expect(data.domainCompetence.typescript.score).toBe(0.9);
+    expect((data.dimensions as Record<string, { score: number }>).reliability.score).toBe(0.85);
+    expect((data.domainCompetence as Record<string, { score: number }>).typescript.score).toBe(0.9);
   });
 
   it("applies EWMA to reputation signals", () => {
@@ -497,7 +497,7 @@ describe("contract operations", () => {
 
   it("creates delegation contract with evaluation criteria", async () => {
     const now = new Date().toISOString();
-    const contract = matter.stringify(
+    const contract = stringifyDocument(
       "\n# research-task — Delegation Contract\n\nDelegated to external-agent: Research TypeScript patterns.\n",
       {
         awp: "1.0.0",
@@ -529,12 +529,12 @@ describe("contract operations", () => {
     await writeFile(join(testRoot, "contracts", "research-task.md"), contract);
 
     const content = await readFile(join(testRoot, "contracts", "research-task.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("delegation-contract");
     expect(data.status).toBe("active");
-    expect(data.evaluation.criteria.accuracy).toBe(0.4);
-    expect(data.task.description).toBe("Research TypeScript patterns");
+    expect((data.evaluation as { criteria: { accuracy: number } }).criteria.accuracy).toBe(0.4);
+    expect((data.task as { description: string }).description).toBe("Research TypeScript patterns");
   });
 
   it("calculates weighted evaluation score", () => {
@@ -577,7 +577,7 @@ describe("project operations", () => {
 
   it("creates project with members", async () => {
     const now = new Date().toISOString();
-    const project = matter.stringify("\n# Test Project\n\nA test coordination project.\n", {
+    const project = stringifyDocument("\n# Test Project\n\nA test coordination project.\n", {
       awp: "1.0.0",
       cdp: "1.0.0",
       type: "project",
@@ -596,12 +596,12 @@ describe("project operations", () => {
     await writeFile(join(testRoot, "projects", "test-project.md"), project);
 
     const content = await readFile(join(testRoot, "projects", "test-project.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("project");
     expect(data.status).toBe("active");
     expect(data.members).toHaveLength(2);
-    expect(data.members[0].role).toBe("lead");
+    expect((data.members as Array<{ role: string }>)[0].role).toBe("lead");
   });
 
   it("creates task within project", async () => {
@@ -609,7 +609,7 @@ describe("project operations", () => {
     await mkdir(join(testRoot, "projects", "test-project", "tasks"), { recursive: true });
 
     const now = new Date().toISOString();
-    const task = matter.stringify("\n# Implement Feature\n\nImplement the new feature.\n", {
+    const task = stringifyDocument("\n# Implement Feature\n\nImplement the new feature.\n", {
       awp: "1.0.0",
       cdp: "1.0.0",
       type: "task",
@@ -635,7 +635,7 @@ describe("project operations", () => {
       join(testRoot, "projects", "test-project", "tasks", "implement-feature.md"),
       "utf-8"
     );
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     expect(data.type).toBe("task");
     expect(data.status).toBe("pending");
@@ -649,7 +649,7 @@ describe("project operations", () => {
     const now = new Date().toISOString();
 
     // Task A (no dependencies)
-    const taskA = matter.stringify("\n# Task A\n", {
+    const taskA = stringifyDocument("\n# Task A\n", {
       awp: "1.0.0",
       cdp: "1.0.0",
       type: "task",
@@ -667,7 +667,7 @@ describe("project operations", () => {
     await writeFile(join(testRoot, "projects", "test-project", "tasks", "task-a.md"), taskA);
 
     // Task B (blocked by A)
-    const taskB = matter.stringify("\n# Task B\n", {
+    const taskB = stringifyDocument("\n# Task B\n", {
       awp: "1.0.0",
       cdp: "1.0.0",
       type: "task",
@@ -688,7 +688,7 @@ describe("project operations", () => {
       join(testRoot, "projects", "test-project", "tasks", "task-b.md"),
       "utf-8"
     );
-    const { data: dataB } = matter(contentB);
+    const { data: dataB } = parseDocument(contentB);
 
     expect(dataB.blockedBy).toContain("task:test-project/task-a");
   });
@@ -729,7 +729,7 @@ describe("workspace status", () => {
     await mkdir(join(testRoot, "contracts"), { recursive: true });
 
     const pastDeadline = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const contract = matter.stringify("\n# Expired Contract\n", {
+    const contract = stringifyDocument("\n# Expired Contract\n", {
       awp: "1.0.0",
       rdp: "1.0.0",
       type: "delegation-contract",
@@ -747,11 +747,11 @@ describe("workspace status", () => {
 
     // Check for past deadline
     const content = await readFile(join(testRoot, "contracts", "expired.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     const now = new Date();
     const isPastDeadline =
-      data.deadline &&
+      typeof data.deadline === "string" &&
       (data.status === "active" || data.status === "draft") &&
       new Date(data.deadline) < now;
 
@@ -763,7 +763,7 @@ describe("workspace status", () => {
 
     // Create a profile with old lastUpdated
     const oldDate = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(); // 60 days ago
-    const profile = matter.stringify("\n# Stale Agent\n", {
+    const profile = stringifyDocument("\n# Stale Agent\n", {
       awp: "1.0.0",
       rdp: "1.0.0",
       type: "reputation-profile",
@@ -778,12 +778,12 @@ describe("workspace status", () => {
     await writeFile(join(testRoot, "reputation", "stale-agent.md"), profile);
 
     const content = await readFile(join(testRoot, "reputation", "stale-agent.md"), "utf-8");
-    const { data } = matter(content);
+    const { data } = parseDocument(content);
 
     const now = new Date();
     const MS_PER_DAY = 24 * 60 * 60 * 1000;
     const daysSince = Math.floor(
-      (now.getTime() - new Date(data.lastUpdated).getTime()) / MS_PER_DAY
+      (now.getTime() - new Date(data.lastUpdated as string).getTime()) / MS_PER_DAY
     );
 
     expect(daysSince).toBeGreaterThan(30);
@@ -807,7 +807,7 @@ describe("artifact merge operations", () => {
     const now = new Date().toISOString();
 
     // Target artifact
-    const target = matter.stringify("\n# Target Content\n\nOriginal content.\n", {
+    const target = stringifyDocument("\n# Target Content\n\nOriginal content.\n", {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -824,7 +824,7 @@ describe("artifact merge operations", () => {
     await writeFile(join(testRoot, "artifacts", "target.md"), target);
 
     // Source artifact
-    const source = matter.stringify("\n# Source Content\n\nAdditional content.\n", {
+    const source = stringifyDocument("\n# Source Content\n\nAdditional content.\n", {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -845,24 +845,26 @@ describe("artifact merge operations", () => {
     const targetRaw = await readFile(join(testRoot, "artifacts", "target.md"), "utf-8");
     const sourceRaw = await readFile(join(testRoot, "artifacts", "source.md"), "utf-8");
 
-    const targetParsed = matter(targetRaw);
-    const sourceParsed = matter(sourceRaw);
+    const targetParsed = parseDocument(targetRaw);
+    const sourceParsed = parseDocument(sourceRaw);
 
     // Add source content
     const separator = `\n---\n*Merged from ${sourceParsed.data.id}*\n\n`;
     targetParsed.content += separator + sourceParsed.content.trim() + "\n";
 
     // Union authors
-    for (const author of sourceParsed.data.authors || []) {
-      if (!targetParsed.data.authors.includes(author)) {
-        targetParsed.data.authors.push(author);
+    const targetAuthors = targetParsed.data.authors as string[];
+    for (const author of (sourceParsed.data.authors as string[]) || []) {
+      if (!targetAuthors.includes(author)) {
+        targetAuthors.push(author);
       }
     }
 
     // Union tags
-    for (const tag of sourceParsed.data.tags || []) {
-      if (!targetParsed.data.tags.includes(tag)) {
-        targetParsed.data.tags.push(tag);
+    const targetTags = targetParsed.data.tags as string[];
+    for (const tag of (sourceParsed.data.tags as string[]) || []) {
+      if (!targetTags.includes(tag)) {
+        targetTags.push(tag);
       }
     }
 
@@ -871,11 +873,11 @@ describe("artifact merge operations", () => {
 
     await writeFile(
       join(testRoot, "artifacts", "target.md"),
-      matter.stringify(targetParsed.content, targetParsed.data)
+      stringifyDocument(targetParsed.content, targetParsed.data)
     );
 
     const merged = await readFile(join(testRoot, "artifacts", "target.md"), "utf-8");
-    const { data, content } = matter(merged);
+    const { data, content } = parseDocument(merged);
 
     expect(data.version).toBe(2);
     expect(data.authors).toContain("did:awp:agent-a");

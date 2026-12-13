@@ -7,9 +7,14 @@
 
 import { readFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { ARTIFACTS_DIR } from "@agent-workspace/core";
-import { atomicWriteFile, withFileLock, loadJsonFile } from "@agent-workspace/utils";
+import {
+  atomicWriteFile,
+  withFileLock,
+  loadJsonFile,
+  parseDocument,
+  stringifyDocument,
+} from "@agent-workspace/utils";
 import type { SyncTransport, SyncDiffEntry, ArtifactFilter, SyncOptions } from "../types.js";
 import type { LocalArtifactInfo } from "../sync-state.js";
 import { stashConflict } from "../conflict-resolver.js";
@@ -34,7 +39,7 @@ export async function scanLocalArtifacts(workspace: string): Promise<LocalArtifa
 
     try {
       const raw = await readFile(join(artifactsDir, file), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
       artifacts.push({
         slug,
         version: (data.version as number) || 1,
@@ -101,7 +106,7 @@ export async function pullArtifacts(
         syncSource: remoteName,
       });
 
-      const output = matter.stringify(remote.content, frontmatter);
+      const output = stringifyDocument(remote.content, frontmatter);
       const localPath = join(artifactsDir, `${entry.slug}.md`);
 
       await withFileLock(localPath, async () => {
@@ -137,7 +142,7 @@ export async function pullArtifacts(
 
       await withFileLock(localPath, async () => {
         const localRaw = await readFile(localPath, "utf-8");
-        const local = matter(localRaw);
+        const local = parseDocument(localRaw);
 
         // Additive merge: append remote body to local with separator
         const separator = `\n\n---\n_Synced from ${remoteName} (version ${entry.remoteVersion})_\n\n`;
@@ -164,7 +169,7 @@ export async function pullArtifacts(
           syncSource: remoteName,
         });
 
-        const output = matter.stringify(local.content, local.data);
+        const output = stringifyDocument(local.content, local.data);
         await atomicWriteFile(localPath, output);
       });
 

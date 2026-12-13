@@ -95,3 +95,21 @@ export async function safeReadFile(path: string, maxSize: number = MAX_FILE_SIZE
 export function getWorkspaceRoot(): string {
   return process.env.AWP_WORKSPACE || process.cwd();
 }
+
+/**
+ * Resolve the societies root directory consistently across CLI, MCP server,
+ * agent runtime, and dashboard.
+ *
+ * Precedence:
+ * 1. `AWP_SOCIETIES` environment variable
+ * 2. `<workspaceRoot>/societies` (defaults to `getWorkspaceRoot()/societies`)
+ *
+ * @param workspaceRoot - Optional explicit workspace root
+ * @returns Resolved path to the societies root directory
+ */
+export function getSocietiesRoot(workspaceRoot?: string): string {
+  if (process.env.AWP_SOCIETIES) {
+    return resolve(process.env.AWP_SOCIETIES);
+  }
+  return join(workspaceRoot ?? getWorkspaceRoot(), "societies");
+}

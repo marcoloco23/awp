@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 
 import { GET as identityGET } from "@/app/api/identity/route";
 import { GET as soulGET } from "@/app/api/soul/route";
@@ -40,7 +40,7 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Dash Identity\n", {
+    stringifyDocument("\n# Dash Identity\n", {
       awp: "1.0.0",
       type: "identity",
       name: "Dash Bot",
@@ -49,11 +49,11 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "SOUL.md"),
-    matter.stringify("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["v"] }),
+    stringifyDocument("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["v"] }),
   );
   await writeFile(
     join(dir, "artifacts", "a1.md"),
-    matter.stringify("\n# A1\n", {
+    stringifyDocument("\n# A1\n", {
       awp: "1.0.0",
       smp: "1.0.0",
       type: "knowledge-artifact",
@@ -126,7 +126,7 @@ describe("dashboard API routes", () => {
     const date = new Date().toISOString().split("T")[0];
     await writeFile(
       join(WS, "memory", `${date}.md`),
-      matter.stringify("\n# Memory\n", {
+      stringifyDocument("\n# Memory\n", {
         awp: "1.0.0",
         type: "memory-daily",
         date,
@@ -141,7 +141,7 @@ describe("dashboard API routes", () => {
   it("/api/projects returns project list", async () => {
     await writeFile(
       join(WS, "projects", "p1.md"),
-      matter.stringify("\n# Project\n", {
+      stringifyDocument("\n# Project\n", {
         awp: "1.0.0",
         cdp: "1.0.0",
         type: "project",
@@ -163,7 +163,7 @@ describe("dashboard API routes", () => {
   it("/api/reputation returns profile list", async () => {
     await writeFile(
       join(WS, "reputation", "ext.md"),
-      matter.stringify("\n# Profile\n", {
+      stringifyDocument("\n# Profile\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "reputation-profile",
@@ -183,7 +183,7 @@ describe("dashboard API routes", () => {
   it("/api/contracts returns contracts list", async () => {
     await writeFile(
       join(WS, "contracts", "c1.md"),
-      matter.stringify("\n# C1\n", {
+      stringifyDocument("\n# C1\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "delegation-contract",

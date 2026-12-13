@@ -7,9 +7,16 @@
 
 import { readFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { REPUTATION_DIR, MANIFEST_PATH } from "@agent-workspace/core";
-import { atomicWriteFile, withFileLock, loadJsonFile, updateDimension, stripUndefined } from "@agent-workspace/utils";
+import {
+  atomicWriteFile,
+  withFileLock,
+  loadJsonFile,
+  updateDimension,
+  stripUndefined,
+  parseDocument,
+  stringifyDocument,
+} from "@agent-workspace/utils";
 import type { ReputationDimension } from "@agent-workspace/core";
 import type { ExportedSignalBatch, ExportedSignal } from "../types.js";
 
@@ -46,7 +53,7 @@ export async function exportSignals(
 
     try {
       const raw = await readFile(join(repDir, file), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
 
       const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
       const subjectDid = data.agentDid as string;
@@ -147,7 +154,7 @@ async function findProfileByDid(repDir: string, agentDid: string): Promise<strin
     if (!file.endsWith(".md")) continue;
     try {
       const raw = await readFile(join(repDir, file), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
       if (data.agentDid === agentDid) {
         return join(repDir, file);
       }
@@ -168,7 +175,7 @@ async function updateExistingProfile(
 
   await withFileLock(profilePath, async () => {
     const raw = await readFile(profilePath, "utf-8");
-    const { data, content } = matter(raw);
+    const { data, content } = parseDocument(raw);
 
     const existingSignals = (data.signals as Array<Record<string, unknown>>) || [];
     const existingKeys = new Set(
@@ -210,7 +217,7 @@ async function updateExistingProfile(
     data.signals = existingSignals;
     data.lastUpdated = new Date().toISOString();
 
-    const output = matter.stringify(content, stripUndefined(data) as Record<string, unknown>);
+    const output = stringifyDocument(content, stripUndefined(data) as Record<string, unknown>);
     await atomicWriteFile(profilePath, output);
   });
 
@@ -262,7 +269,7 @@ async function createProfileWithSignals(
   }
 
   const content = `\n# Reputation Profile: ${firstSignal.subjectName}\n\nSynced reputation profile.\n`;
-  const output = matter.stringify(content, stripUndefined(data) as Record<string, unknown>);
+  const output = stringifyDocument(content, stripUndefined(data) as Record<string, unknown>);
   await atomicWriteFile(profilePath, output);
 
   return imported;

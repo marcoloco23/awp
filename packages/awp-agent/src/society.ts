@@ -7,14 +7,15 @@
 
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import { AWP_VERSION, MANIFEST_PATH } from "@agent-workspace/core";
-import { safeWriteJson, withFileLock } from "@agent-workspace/utils";
+import {
+  safeWriteJson,
+  withFileLock,
+  parseDocument,
+  stringifyDocument,
+  getSocietiesRoot,
+} from "@agent-workspace/utils";
 import type { SocietyConfig, ManifestoConfig } from "./types.js";
-import { SOCIETIES_DIR } from "./constants.js";
-
-/** Default society root directory */
-const DEFAULT_SOCIETIES_DIR = SOCIETIES_DIR;
 
 /** Format a dimension key for display (e.g. "epistemic-hygiene" → "Epistemic Hygiene") */
 function formatDimension(key: string): string {
@@ -130,7 +131,7 @@ ${guidelines}
  */
 export class SocietyManager {
   constructor(
-    private readonly rootDir: string = DEFAULT_SOCIETIES_DIR,
+    private readonly rootDir: string = getSocietiesRoot(),
     private readonly templateDir?: string
   ) {}
 
@@ -247,7 +248,7 @@ I am an experimental agent participating in AWP society experiments.
 `;
     await writeFile(
       join(workspacePath, "IDENTITY.md"),
-      matter.stringify(identityContent, identityFrontmatter),
+      stringifyDocument(identityContent, identityFrontmatter),
       "utf-8"
     );
 
@@ -259,7 +260,7 @@ I am an experimental agent participating in AWP society experiments.
     const soulContent = generateSoulContent(manifesto);
     await writeFile(
       join(workspacePath, "SOUL.md"),
-      matter.stringify(soulContent, soulFrontmatter),
+      stringifyDocument(soulContent, soulFrontmatter),
       "utf-8"
     );
 
@@ -310,7 +311,7 @@ Initial reputation profile for experiment participant.
 `;
     await writeFile(
       join(workspacePath, "reputation", `${agentId}.md`),
-      matter.stringify(repContent, repFrontmatter),
+      stringifyDocument(repContent, repFrontmatter),
       "utf-8"
     );
   }
@@ -399,7 +400,7 @@ Initial reputation profile for experiment participant.
  */
 export async function parseManifesto(path: string): Promise<ManifestoConfig> {
   const raw = await readFile(path, "utf-8");
-  const { data } = matter(raw);
+  const { data } = parseDocument(raw);
 
   // Validate required fields
   if (typeof data.id !== "string" || !data.id) {

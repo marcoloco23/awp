@@ -8,7 +8,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, writeFile, rm, access } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 
 import { registerIdentityTools } from "./identity.js";
 import { registerMemoryTools } from "./memory.js";
@@ -68,7 +68,7 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Identity\n", {
+    stringifyDocument("\n# Identity\n", {
       awp: "1.0.0",
       type: "identity",
       name: "Test Agent",
@@ -78,11 +78,11 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "SOUL.md"),
-    matter.stringify("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["accuracy"] }),
+    stringifyDocument("\n# Soul\n", { awp: "1.0.0", type: "soul", values: ["accuracy"] }),
   );
   await writeFile(
     join(dir, "USER.md"),
-    matter.stringify("\n# User\n", { awp: "1.0.0", type: "user", name: "Test User" }),
+    stringifyDocument("\n# User\n", { awp: "1.0.0", type: "user", name: "Test User" }),
   );
   return dir;
 }
@@ -158,7 +158,7 @@ describe("memory tools", () => {
     registerMemoryTools(server as never);
     await writeFile(
       join(WS, "MEMORY.md"),
-      matter.stringify("\n# Long-term\n\nPersistent.\n", {
+      stringifyDocument("\n# Long-term\n\nPersistent.\n", {
         awp: "1.0.0",
         type: "memory-longterm",
         lastUpdated: new Date().toISOString(),
@@ -763,7 +763,7 @@ describe("organization tools", () => {
     ]) {
       await writeFile(
         join(orgsDir, `${slug}.md`),
-        matter.stringify("\n# x\n", {
+        stringifyDocument("\n# x\n", {
           awp: "0.4.0",
           ogp: "1.0",
           type: "organization",
@@ -833,7 +833,7 @@ describe("sync tools", () => {
     const now = new Date().toISOString();
     await writeFile(
       join(peer, "artifacts", "shared.md"),
-      matter.stringify("\nremote body\n", {
+      stringifyDocument("\nremote body\n", {
         awp: "1.0.0",
         smp: "1.0.0",
         type: "knowledge-artifact",
@@ -915,7 +915,7 @@ describe("sync tools", () => {
     const now = new Date().toISOString();
     await writeFile(
       join(peer, "reputation", "bob.md"),
-      matter.stringify("\nBob.\n", {
+      stringifyDocument("\nBob.\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "reputation-profile",

@@ -1,10 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, MEMORY_DIR } from "@agent-workspace/core";
-import { getWorkspaceRoot, parseDocument } from "@agent-workspace/utils";
+import { getWorkspaceRoot, parseDocument, stringifyDocument } from "@agent-workspace/utils";
 
 /**
  * Register memory-related tools: read_memory, write_memory
@@ -147,7 +146,7 @@ export function registerMemoryTools(server: McpServer): void {
       const tagStr = tags?.length ? ` [${tags.join(", ")}]` : "";
       fileData.content += `- **${time}** — ${entryContent}${tagStr}\n`;
 
-      const output = matter.stringify(fileData.content, fileData.data);
+      const output = stringifyDocument(fileData.content, fileData.data);
       await writeFile(filePath, output, "utf-8");
 
       return {

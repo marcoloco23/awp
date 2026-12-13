@@ -21,6 +21,9 @@
     "typecheck": "turbo typecheck"
   },
   "packageManager": "npm@11.4.2",
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
     "@vitest/coverage-v8": "^4.0.18",

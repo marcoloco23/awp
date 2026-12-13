@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 
 const createMock = vi.fn();
 
@@ -30,7 +30,7 @@ async function makeWorkspace(): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Bot\n", { awp: "1.0.0", type: "identity", name: "Bot", did: "did:awp:ant" }),
+    stringifyDocument("\n# Bot\n", { awp: "1.0.0", type: "identity", name: "Bot", did: "did:awp:ant" }),
   );
   return dir;
 }

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import {
   validateSlug,
   slugToSwarmPath,
@@ -30,7 +30,7 @@ function buildSwarm(slug: string): string {
     created: new Date().toISOString(),
     roles: [],
   };
-  return matter.stringify("\n# Swarm\n", fm as unknown as Record<string, unknown>);
+  return stringifyDocument("\n# Swarm\n", fm as unknown as Record<string, unknown>);
 }
 
 describe("validateSlug", () => {
@@ -82,7 +82,7 @@ describe("loadSwarm + listSwarms", () => {
     await writeFile(join(root, "swarms", "broken.md"), "not yaml ---\n");
     await writeFile(
       join(root, "swarms", "note.md"),
-      matter.stringify("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
     );
     const list = await listSwarms(root);
     expect(list).toHaveLength(1);

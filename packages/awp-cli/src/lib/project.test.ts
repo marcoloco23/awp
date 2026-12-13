@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import {
   validateSlug,
   slugToProjectPath,
@@ -45,7 +45,7 @@ function buildProject(slug: string, overrides: Partial<ProjectFrontmatter> = {})
     completedCount: 0,
     ...overrides,
   };
-  return matter.stringify("\n# Project\n", fm as unknown as Record<string, unknown>);
+  return stringifyDocument("\n# Project\n", fm as unknown as Record<string, unknown>);
 }
 
 function buildTask(projectSlug: string, taskSlug: string, status: TaskFrontmatter["status"] = "pending"): string {
@@ -62,7 +62,7 @@ function buildTask(projectSlug: string, taskSlug: string, status: TaskFrontmatte
     blockedBy: [],
     blocks: [],
   };
-  return matter.stringify("\n# Task\n", fm as unknown as Record<string, unknown>);
+  return stringifyDocument("\n# Task\n", fm as unknown as Record<string, unknown>);
 }
 
 describe("validateSlug / path helpers", () => {
@@ -98,7 +98,7 @@ describe("loadProject + listProjects", () => {
     await writeFile(join(root, "projects", "a.md"), buildProject("a"));
     await writeFile(
       join(root, "projects", "note.md"),
-      matter.stringify("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
     );
     const list = await listProjects(root);
     expect(list).toHaveLength(1);

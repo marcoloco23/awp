@@ -16,14 +16,15 @@ interface ValidateFunction {
 /** AJV instance interface */
 interface AjvInstance {
   compile: (schema: object) => ValidateFunction;
+  getSchema: (keyRef: string) => ValidateFunction | undefined;
 }
 
 let ajvInstance: AjvInstance | null = null;
-const schemaCache = new Map<string, object>();
+const validatorCache = new Map<string, ValidateFunction>();
 
 async function getAjv(): Promise<AjvInstance> {
   if (!ajvInstance) {
-    const AjvModule = await import("ajv");
+    const AjvModule = await import("ajv/dist/2020.js");
     const AjvFormatsModule = await import("ajv-formats");
 
     // Handle ESM/CJS interop
@@ -45,20 +46,22 @@ async function getAjv(): Promise<AjvInstance> {
 }
 
 /**
- * Load a schema file from @agent-workspace/core's bundled schemas
+ * Load and compile a Draft 2020-12 schema from @agent-workspace/core's bundled schemas,
+ * preserving `$schema` and `$id`.
  */
-async function loadSchema(schemaFileName: string): Promise<object> {
-  const cached = schemaCache.get(schemaFileName);
+async function getValidator(schemaFileName: string): Promise<ValidateFunction> {
+  const cached = validatorCache.get(schemaFileName);
   if (cached) return cached;
 
   const schemaPath = getSchemaPath(schemaFileName);
   const raw = await readFile(schemaPath, "utf-8");
-  const schema = JSON.parse(raw);
-  // Strip $schema and $id fields — Ajv doesn't handle draft-2020-12 by default
-  delete schema.$schema;
-  delete schema.$id;
-  schemaCache.set(schemaFileName, schema);
-  return schema;
+  const schema = JSON.parse(raw) as Record<string, unknown>;
+  const ajv = await getAjv();
+
+  const existing = typeof schema.$id === "string" ? ajv.getSchema(schema.$id) : undefined;
+  const validate = existing ?? ajv.compile(schema);
+  validatorCache.set(schemaFileName, validate);
+  return validate;
 }
 
 export interface ValidationResult {
@@ -67,7 +70,7 @@ export interface ValidationResult {
 }
 
 /**
- * Validate frontmatter against its schema
+ * Validate frontmatter against its Draft 2020-12 JSON schema.
  */
 export async function validateFrontmatter(
   type: string,
@@ -79,9 +82,7 @@ export async function validateFrontmatter(
   }
 
   try {
-    const schema = await loadSchema(schemaFileName);
-    const ajv = await getAjv();
-    const validate = ajv.compile(schema);
+    const validate = await getValidator(schemaFileName);
     const valid = validate(data);
 
     if (valid) {
@@ -101,13 +102,11 @@ export async function validateFrontmatter(
 }
 
 /**
- * Validate workspace manifest against its schema
+ * Validate workspace manifest against its Draft 2020-12 JSON schema.
  */
 export async function validateManifest(data: Record<string, unknown>): Promise<ValidationResult> {
   try {
-    const schema = await loadSchema("workspace.schema.json");
-    const ajv = await getAjv();
-    const validate = ajv.compile(schema);
+    const validate = await getValidator("workspace.schema.json");
     const valid = validate(data);
 
     if (valid) {

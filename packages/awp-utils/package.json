@@ -29,7 +29,7 @@
     "utilities"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -42,7 +42,7 @@
   },
   "dependencies": {
     "@agent-workspace/core": "*",
-    "gray-matter": "^4.0.3"
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

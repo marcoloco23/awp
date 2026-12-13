@@ -3,7 +3,7 @@ import { mkdir, writeFile, rm, access, readFile } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 import { generateSoulContent, parseManifesto, SocietyManager } from "./society.js";
 import type { ManifestoConfig } from "./types.js";
 
@@ -66,7 +66,7 @@ describe("parseManifesto", () => {
     const p = join(root, "manifesto.md");
     await writeFile(
       p,
-      matter.stringify("\n# Manifesto\n", {
+      stringifyDocument("\n# Manifesto\n", {
         id: "manifesto:x",
         name: "X",
         version: "1.0.0",
@@ -84,7 +84,7 @@ describe("parseManifesto", () => {
 
   it("throws when required fields are missing", async () => {
     const p = join(root, "missing.md");
-    await writeFile(p, matter.stringify("\n# X\n", { name: "X" }));
+    await writeFile(p, stringifyDocument("\n# X\n", { name: "X" }));
     await expect(parseManifesto(p)).rejects.toThrow(/required field/);
   });
 

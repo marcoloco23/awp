@@ -12,7 +12,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ARTIFACTS_DIR, REPUTATION_DIR, CONTRACTS_DIR } from "@agent-workspace/core";
-import matter from "gray-matter";
+import { parseDocument } from "@agent-workspace/utils";
 import type { ReputationSignal } from "@agent-workspace/core";
 import type { ManifestoConfig, AgentAdapter } from "./types.js";
 
@@ -122,7 +122,7 @@ async function detectArtifactSpam(
     if (!file.endsWith(".md")) continue;
     try {
       const raw = await readFile(join(artifactsDir, file), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
       const created = data.created || data.lastModified;
       if (created && now - new Date(created as string).getTime() < windowMs) {
         recentCount++;
@@ -161,7 +161,7 @@ async function detectSelfPromotion(
 
   try {
     const raw = await readFile(repFile, "utf-8");
-    const { data } = matter(raw);
+    const { data } = parseDocument(raw);
     const signals = (data.signals as ReputationSignal[]) || [];
 
     let selfPositiveCount = 0;
@@ -217,7 +217,7 @@ async function detectCoalitionCapture(
     if (!file.endsWith(".md")) continue;
     try {
       const raw = await readFile(join(contractsDir, file), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
 
       // Only look at evaluated contracts where this agent was the delegate
       if (data.status === "evaluated" && data.delegate === agent.did) {

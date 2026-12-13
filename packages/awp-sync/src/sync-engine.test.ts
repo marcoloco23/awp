@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import matter from "gray-matter";
+import { parseDocument, stringifyDocument } from "@agent-workspace/utils";
 import { SyncEngine } from "./sync-engine.js";
 import { addRemote } from "./remote-registry.js";
 
@@ -56,7 +56,7 @@ async function createArtifact(
     ],
   };
 
-  const content = matter.stringify(`\n${body}\n`, frontmatter);
+  const content = stringifyDocument(`\n${body}\n`, frontmatter);
   await writeFile(join(workspace, "artifacts", `${slug}.md`), content, "utf-8");
 }
 
@@ -99,7 +99,7 @@ describe("SyncEngine", () => {
       expect(pulledContent).toContain("Knowledge from workspace B");
 
       // Verify synced provenance
-      const { data } = matter(pulledContent);
+      const { data } = parseDocument(pulledContent);
       const provenance = data.provenance as Array<{ action: string; syncSource?: string }>;
       const syncEntry = provenance.find((p) => p.action === "synced");
       expect(syncEntry?.syncSource).toBeDefined();

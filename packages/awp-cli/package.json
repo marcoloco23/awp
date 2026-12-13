@@ -28,7 +28,7 @@
     "a2a"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -48,8 +48,7 @@
     "ajv-formats": "^3.0.1",
     "bs58": "^6.0.0",
     "commander": "^13.0.0",
-    "fuse.js": "^7.1.0",
-    "gray-matter": "^4.0.3"
+    "fuse.js": "^7.1.0"
   },
   "devDependencies": {
     "@types/bs58": "^4.0.4",

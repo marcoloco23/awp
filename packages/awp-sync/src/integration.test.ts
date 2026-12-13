@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
-import matter from "gray-matter";
+import { stringifyDocument } from "@agent-workspace/utils";
 
 import { addRemote, listRemotes } from "./remote-registry.js";
 import { SyncEngine } from "./sync-engine.js";
@@ -36,13 +36,13 @@ async function makeWorkspace(name: string, agentDid: string): Promise<string> {
   );
   await writeFile(
     join(dir, "IDENTITY.md"),
-    matter.stringify("\n# Identity\n", { awp: "1.0.0", type: "identity", name, did: agentDid }),
+    stringifyDocument("\n# Identity\n", { awp: "1.0.0", type: "identity", name, did: agentDid }),
   );
   return dir;
 }
 
 async function writeArtifact(workspace: string, slug: string, content: string, fm: Record<string, unknown>): Promise<void> {
-  await writeFile(join(workspace, "artifacts", `${slug}.md`), matter.stringify(content, fm));
+  await writeFile(join(workspace, "artifacts", `${slug}.md`), stringifyDocument(content, fm));
 }
 
 function artifactFm(slug: string, version = 1, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -113,7 +113,7 @@ describe("LocalFsTransport", () => {
   it("writeArtifact persists a file", async () => {
     const transport = new LocalFsTransport();
     await transport.connect({ url: wsB, transport: "local-fs", added: "", lastSync: null });
-    await transport.writeArtifact("new-art", matter.stringify("New", artifactFm("new-art")));
+    await transport.writeArtifact("new-art", stringifyDocument("New", artifactFm("new-art")));
     await access(join(wsB, "artifacts", "new-art.md"));
     await transport.disconnect();
   });
@@ -228,7 +228,7 @@ describe("signal sync", () => {
     const now = new Date().toISOString();
     await writeFile(
       join(workspace, "reputation", `${slug}.md`),
-      matter.stringify("\n# Profile\n", {
+      stringifyDocument("\n# Profile\n", {
         awp: "1.0.0",
         rdp: "1.0.0",
         type: "reputation-profile",

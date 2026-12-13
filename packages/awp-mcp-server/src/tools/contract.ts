@@ -1,12 +1,16 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import * as z from "zod";
 import { AWP_VERSION, RDP_VERSION, CONTRACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
 import type { ReputationDimension } from "@agent-workspace/core";
-import { getWorkspaceRoot,
-  parseDocument, getAgentDid, updateDimension } from "@agent-workspace/utils";
+import {
+  getWorkspaceRoot,
+  parseDocument,
+  stringifyDocument,
+  getAgentDid,
+  updateDimension,
+} from "@agent-workspace/utils";
 
 /**
  * Register contract-related tools: create, evaluate, list
@@ -80,7 +84,7 @@ export function registerContractTools(server: McpServer): void {
       if (outputSlug) task.outputSlug = outputSlug;
 
       const body = `\n# ${slug} — Delegation Contract\n\nDelegated to ${delegateSlug}: ${description}\n\n## Status\nActive — awaiting completion.\n`;
-      const output = matter.stringify(body, data);
+      const output = stringifyDocument(body, data);
       await writeFile(filePath, output, "utf-8");
 
       return {
@@ -148,7 +152,7 @@ export function registerContractTools(server: McpServer): void {
       // Update contract
       fileData.data.status = "evaluated";
       evaluation.result = scores;
-      const contractOutput = matter.stringify(fileData.content, fileData.data);
+      const contractOutput = stringifyDocument(fileData.content, fileData.data);
       await writeFile(filePath, contractOutput, "utf-8");
 
       // Generate reputation signal for delegate
@@ -181,7 +185,7 @@ export function registerContractTools(server: McpServer): void {
         const dimensions = repData.data.dimensions as Record<string, ReputationDimension>;
         dimensions.reliability = updateDimension(dimensions.reliability, weightedScore, now);
 
-        const repOutput = matter.stringify(repData.content, repData.data);
+        const repOutput = stringifyDocument(repData.content, repData.data);
         await writeFile(repPath, repOutput, "utf-8");
         repUpdated = true;
       } catch {

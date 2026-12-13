@@ -7,7 +7,6 @@
 
 import { readFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import matter from "gray-matter";
 import {
   AWP_VERSION,
   SMP_VERSION,
@@ -15,7 +14,14 @@ import {
   CONTRACTS_DIR,
   REPUTATION_DIR,
 } from "@agent-workspace/core";
-import { getAgentDid, atomicWriteFile, withFileLock, stripUndefined } from "@agent-workspace/utils";
+import {
+  getAgentDid,
+  atomicWriteFile,
+  withFileLock,
+  stripUndefined,
+  parseDocument,
+  stringifyDocument,
+} from "@agent-workspace/utils";
 import type { ToolDefinition } from "./types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -251,7 +257,7 @@ async function executeArtifactRead(
   const path = join(workspace, ARTIFACTS_DIR, `${slug}.md`);
   try {
     const raw = await readFile(path, "utf-8");
-    const { data, content } = matter(raw);
+    const { data, content } = parseDocument(raw);
     return {
       result: JSON.stringify(
         {
@@ -299,7 +305,7 @@ async function executeArtifactWrite(
 
     try {
       const raw = await readFile(filePath, "utf-8");
-      fileData = matter(raw);
+      fileData = parseDocument(raw);
 
       // Update existing
       fileData.data.version = ((fileData.data.version as number) || 1) + 1;
@@ -364,7 +370,7 @@ async function executeArtifactWrite(
       };
     }
 
-    const output = matter.stringify(fileData.content, stripUndefined(fileData.data) as Record<string, unknown>);
+    const output = stringifyDocument(fileData.content, stripUndefined(fileData.data) as Record<string, unknown>);
     await atomicWriteFile(filePath, output);
 
     return {
@@ -389,7 +395,7 @@ async function executeArtifactList(workspace: string, tag?: string): Promise<{ r
   for (const f of mdFiles) {
     try {
       const raw = await readFile(join(artifactsDir, f), "utf-8");
-      const { data } = matter(raw);
+      const { data } = parseDocument(raw);
       if (data.type !== "knowledge-artifact") continue;
 
       const dataTags = data.tags as string[] | undefined;
@@ -420,7 +426,7 @@ async function executeContractAccept(
   try {
     return await withFileLock(contractPath, async () => {
       const raw = await readFile(contractPath, "utf-8");
-      const { data, content } = matter(raw);
+      const { data, content } = parseDocument(raw);
 
       if (data.status !== "active") {
         return {
@@ -432,7 +438,7 @@ async function executeContractAccept(
       data.status = "in-progress";
       data.acceptedAt = new Date().toISOString();
 
-      const output = matter.stringify(content, data);
+      const output = stringifyDocument(content, data);
       await atomicWriteFile(contractPath, output);
 
       return { result: `Accepted contract "${slug}" — now in-progress` };
@@ -452,14 +458,14 @@ async function executeContractComplete(
   try {
     return await withFileLock(contractPath, async () => {
       const raw = await readFile(contractPath, "utf-8");
-      const { data, content } = matter(raw);
+      const { data, content } = parseDocument(raw);
 
       data.status = "completed";
       data.completedAt = new Date().toISOString();
       if (outputSlug) data.outputSlug = outputSlug;
       if (message) data.completionMessage = message;
 
-      const output = matter.stringify(content, data);
+      const output = stringifyDocument(content, data);
       await atomicWriteFile(contractPath, output);
 
       return { result: `Completed contract "${slug}"` };
@@ -477,7 +483,7 @@ async function executeReputationQuery(
 
   try {
     const raw = await readFile(repPath, "utf-8");
-    const { data } = matter(raw);
+    const { data } = parseDocument(raw);
 
     return {
       result: JSON.stringify(
