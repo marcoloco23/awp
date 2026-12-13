@@ -1,24 +1,33 @@
 /**
- * Anthropic-based agent implementation.
+ * Anthropic-based agent implementation (upgraded `@anthropic-ai/sdk` v1).
  *
- * Uses the Anthropic SDK with tool_use to execute AWP tasks.
+ * Uses ephemeral prompt caching breakpoints on the frozen `staticPrefix` and
+ * tool catalog, normalizes `cache_read_input_tokens` and
+ * `cache_creation_input_tokens`, and reports exact model-keyed USD spend.
  */
 
 import Anthropic from "@anthropic-ai/sdk";
 import type { AgentTask, TaskResult, ToolCall, ToolDefinition, ManifestoConfig } from "./types.js";
 import { BaseAgent, MAX_ITERATIONS, DEFAULT_TIMEOUT_MS } from "./base-agent.js";
 import { AWP_TOOLS, executeToolCall } from "./tools.js";
-import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MAX_TOKENS, PRICING } from "./constants.js";
+import {
+  DEFAULT_ANTHROPIC_MODEL,
+  DEFAULT_ANTHROPIC_MAX_TOKENS,
+  PROVIDERS,
+} from "./constants.js";
 import type { PolicyEngine } from "./policy-engine.js";
+import { calculateUsageCost, computeCacheHitRatio } from "./pricing.js";
 
 /**
- * Convert OpenAI-style tool definitions to Anthropic format.
+ * Convert OpenAI-style tool definitions to Anthropic format with an ephemeral
+ * cache breakpoint on the final tool definition.
  */
 function toAnthropicTools(tools: ToolDefinition[]): Anthropic.Tool[] {
-  return tools.map((t) => ({
+  return tools.map((t, idx) => ({
     name: t.function.name,
     description: t.function.description,
     input_schema: t.function.parameters as Anthropic.Tool.InputSchema,
+    ...(idx === tools.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
   }));
 }
 
@@ -27,6 +36,7 @@ function toAnthropicTools(tools: ToolDefinition[]): Anthropic.Tool[] {
  */
 export class AnthropicAgent extends BaseAgent {
   private client: Anthropic;
+  override readonly providerId = PROVIDERS.ANTHROPIC;
 
   constructor(
     id: string,
@@ -50,22 +60,29 @@ export class AnthropicAgent extends BaseAgent {
     const startTime = Date.now();
     const toolCalls: ToolCall[] = [];
     let totalInputTokens = 0;
+    let totalCachedInputTokens = 0;
+    let totalCacheCreationTokens = 0;
     let totalOutputTokens = 0;
+    let totalCostUsd = 0;
     let rawResponse = "";
 
     try {
-      // Build system prompt from agent identity
-      const systemPrompt = await this.buildSystemPrompt(task);
-
-      // Convert tools to Anthropic format
+      const compiled = await this.buildCompiledPrompt(task, task.blackboardView);
       const tools = task.tools.length > 0 ? task.tools : AWP_TOOLS;
       const anthropicTools = toAnthropicTools(tools);
 
-      // Initial messages
+      const systemBlocks: Anthropic.TextBlockParam[] = [
+        {
+          type: "text",
+          text: compiled.staticPrefix,
+          cache_control: { type: "ephemeral" },
+        },
+      ];
+
       const messages: Anthropic.MessageParam[] = [
         {
           role: "user",
-          content: `Please complete the following task:\n\n${task.description}\n\nUse the available tools to complete this task. When finished, call the task_complete tool with a summary of what you accomplished.`,
+          content: compiled.userPrompt,
         },
       ];
 
@@ -74,13 +91,25 @@ export class AnthropicAgent extends BaseAgent {
       let iterations = 0;
       let lastAssistantContent = "";
 
-      // Tool calling loop
       while (!isComplete && iterations < MAX_ITERATIONS) {
         if (Date.now() - startTime > timeout) {
           return {
             success: false,
             toolCalls,
-            tokens: { input: totalInputTokens, output: totalOutputTokens },
+            tokens: {
+              input: totalInputTokens,
+              output: totalOutputTokens,
+              cachedInput: totalCachedInputTokens,
+              cacheCreation: totalCacheCreationTokens,
+            },
+            costUsd: totalCostUsd,
+            cacheHitRatio: computeCacheHitRatio({
+              inputTokens: totalInputTokens,
+              cachedInputTokens: totalCachedInputTokens,
+            }),
+            model: this.model,
+            provider: this.providerId,
+            staticPrefixHash: compiled.staticPrefixHash,
             durationMs: Date.now() - startTime,
             error: "Task timed out",
             rawResponse,
@@ -88,7 +117,6 @@ export class AnthropicAgent extends BaseAgent {
         }
 
         iterations++;
-
         const actorDid = this._did ?? (await this.getAgentDid());
 
         if (this.policyEngine) {
@@ -101,7 +129,20 @@ export class AnthropicAgent extends BaseAgent {
             return {
               success: false,
               toolCalls,
-              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              tokens: {
+                input: totalInputTokens,
+                output: totalOutputTokens,
+                cachedInput: totalCachedInputTokens,
+                cacheCreation: totalCacheCreationTokens,
+              },
+              costUsd: totalCostUsd,
+              cacheHitRatio: computeCacheHitRatio({
+                inputTokens: totalInputTokens,
+                cachedInputTokens: totalCachedInputTokens,
+              }),
+              model: this.model,
+              provider: this.providerId,
+              staticPrefixHash: compiled.staticPrefixHash,
               durationMs: Date.now() - startTime,
               error: preAuth.reason,
               haltedReason: preAuth.reason,
@@ -110,38 +151,61 @@ export class AnthropicAgent extends BaseAgent {
           }
         }
 
-        // Call Anthropic
         const response = await this.client.messages.create({
           model: this.model,
           max_tokens: DEFAULT_ANTHROPIC_MAX_TOKENS,
-          system: systemPrompt,
+          system: systemBlocks,
           tools: anthropicTools,
           messages,
         });
 
-        // Track tokens
-        const turnInput = response.usage.input_tokens;
-        const turnOutput = response.usage.output_tokens;
+        // Normalize Anthropic split usage into total inputTokens = uncached + cacheRead + cacheCreation
+        const uncachedInput = response.usage.input_tokens ?? 0;
+        const cacheRead = response.usage.cache_read_input_tokens ?? 0;
+        const cacheCreation = response.usage.cache_creation_input_tokens ?? 0;
+        const turnInput = uncachedInput + cacheRead + cacheCreation;
+        const turnOutput = response.usage.output_tokens ?? 0;
+
+        const turnCost = calculateUsageCost(this.model, {
+          inputTokens: turnInput,
+          cachedInputTokens: cacheRead,
+          cacheCreationTokens: cacheCreation,
+          outputTokens: turnOutput,
+        }).totalCostUsd;
+
         totalInputTokens += turnInput;
+        totalCachedInputTokens += cacheRead;
+        totalCacheCreationTokens += cacheCreation;
         totalOutputTokens += turnOutput;
+        totalCostUsd += turnCost;
 
         if (this.policyEngine) {
-          const turnSpend =
-            (turnInput * PRICING.anthropic.input + turnOutput * PRICING.anthropic.output) /
-            1_000_000;
           const usageDecision = await this.policyEngine.recordLlmUsage({
             actorDid,
             orgSlug: this.orgSlug,
             inputTokens: turnInput,
             outputTokens: turnOutput,
-            spend: turnSpend,
+            spend: turnCost,
             model: this.model,
           });
           if (!usageDecision.allowed) {
             return {
               success: false,
               toolCalls,
-              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              tokens: {
+                input: totalInputTokens,
+                output: totalOutputTokens,
+                cachedInput: totalCachedInputTokens,
+                cacheCreation: totalCacheCreationTokens,
+              },
+              costUsd: totalCostUsd,
+              cacheHitRatio: computeCacheHitRatio({
+                inputTokens: totalInputTokens,
+                cachedInputTokens: totalCachedInputTokens,
+              }),
+              model: this.model,
+              provider: this.providerId,
+              staticPrefixHash: compiled.staticPrefixHash,
               durationMs: Date.now() - startTime,
               error: usageDecision.reason,
               haltedReason: usageDecision.reason,
@@ -150,7 +214,6 @@ export class AnthropicAgent extends BaseAgent {
           }
         }
 
-        // Process response content blocks
         const toolUseBlocks: Anthropic.ToolUseBlock[] = [];
         for (const block of response.content) {
           if (block.type === "text") {
@@ -161,7 +224,6 @@ export class AnthropicAgent extends BaseAgent {
           }
         }
 
-        // No tool calls — check if model finished
         if (toolUseBlocks.length === 0) {
           if (response.stop_reason === "end_turn") {
             isComplete = true;
@@ -170,13 +232,11 @@ export class AnthropicAgent extends BaseAgent {
           continue;
         }
 
-        // Add assistant message to history
         messages.push({
           role: "assistant",
           content: response.content,
         });
 
-        // Process tool calls and collect results
         const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
         for (const toolUse of toolUseBlocks) {
@@ -184,7 +244,6 @@ export class AnthropicAgent extends BaseAgent {
           const funcName = toolUse.name;
           const funcArgs = toolUse.input as Record<string, unknown>;
 
-          // Execute the tool through PolicyEngine when attached
           const result = await executeToolCall(
             this.workspace,
             funcName,
@@ -215,7 +274,20 @@ export class AnthropicAgent extends BaseAgent {
               pendingApprovalId: result.approvalId,
               haltedReason: result.result,
               toolCalls,
-              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              tokens: {
+                input: totalInputTokens,
+                output: totalOutputTokens,
+                cachedInput: totalCachedInputTokens,
+                cacheCreation: totalCacheCreationTokens,
+              },
+              costUsd: totalCostUsd,
+              cacheHitRatio: computeCacheHitRatio({
+                inputTokens: totalInputTokens,
+                cachedInputTokens: totalCachedInputTokens,
+              }),
+              model: this.model,
+              provider: this.providerId,
+              staticPrefixHash: compiled.staticPrefixHash,
               durationMs: Date.now() - startTime,
               rawResponse,
             };
@@ -227,13 +299,25 @@ export class AnthropicAgent extends BaseAgent {
               error: result.result,
               haltedReason: result.result,
               toolCalls,
-              tokens: { input: totalInputTokens, output: totalOutputTokens },
+              tokens: {
+                input: totalInputTokens,
+                output: totalOutputTokens,
+                cachedInput: totalCachedInputTokens,
+                cacheCreation: totalCacheCreationTokens,
+              },
+              costUsd: totalCostUsd,
+              cacheHitRatio: computeCacheHitRatio({
+                inputTokens: totalInputTokens,
+                cachedInputTokens: totalCachedInputTokens,
+              }),
+              model: this.model,
+              provider: this.providerId,
+              staticPrefixHash: compiled.staticPrefixHash,
               durationMs: Date.now() - startTime,
               rawResponse,
             };
           }
 
-          // Add to tool results
           toolResults.push({
             type: "tool_result",
             tool_use_id: toolUse.id,
@@ -241,31 +325,44 @@ export class AnthropicAgent extends BaseAgent {
             is_error: result.isError,
           });
 
-          // Check if task_complete was called
-          if (funcName === "task_complete" || result.isComplete) {
+          if (funcName === "task_complete" || funcName === "task_submit" || result.isComplete) {
             isComplete = true;
           }
         }
 
-        // Add tool results as user message
         messages.push({
           role: "user",
           content: toolResults,
         });
       }
 
-      // Determine success
-      const hasTaskComplete = toolCalls.some((tc) => tc.name === "task_complete");
-      const hasErrors = toolCalls.some((tc) => tc.error);
+      const hasTaskComplete = toolCalls.some(
+        (tc) => (tc.name === "task_complete" || tc.name === "task_submit") && !tc.error
+      );
+      const hasErrors = toolCalls.some((tc) => Boolean(tc.error));
       const success = hasTaskComplete || (isComplete && !hasErrors);
 
       return {
         success,
         output:
           lastAssistantContent ||
-          (toolCalls.find((tc) => tc.name === "task_complete")?.arguments?.summary as string),
+          (toolCalls.find((tc) => tc.name === "task_complete" || tc.name === "task_submit")
+            ?.arguments?.summary as string),
         toolCalls,
-        tokens: { input: totalInputTokens, output: totalOutputTokens },
+        tokens: {
+          input: totalInputTokens,
+          output: totalOutputTokens,
+          cachedInput: totalCachedInputTokens,
+          cacheCreation: totalCacheCreationTokens,
+        },
+        costUsd: totalCostUsd,
+        cacheHitRatio: computeCacheHitRatio({
+          inputTokens: totalInputTokens,
+          cachedInputTokens: totalCachedInputTokens,
+        }),
+        model: this.model,
+        provider: this.providerId,
+        staticPrefixHash: compiled.staticPrefixHash,
         durationMs: Date.now() - startTime,
         rawResponse,
       };
@@ -273,7 +370,19 @@ export class AnthropicAgent extends BaseAgent {
       return {
         success: false,
         toolCalls,
-        tokens: { input: totalInputTokens, output: totalOutputTokens },
+        tokens: {
+          input: totalInputTokens,
+          output: totalOutputTokens,
+          cachedInput: totalCachedInputTokens,
+          cacheCreation: totalCacheCreationTokens,
+        },
+        costUsd: totalCostUsd,
+        cacheHitRatio: computeCacheHitRatio({
+          inputTokens: totalInputTokens,
+          cachedInputTokens: totalCachedInputTokens,
+        }),
+        model: this.model,
+        provider: this.providerId,
         durationMs: Date.now() - startTime,
         error: error instanceof Error ? error.message : String(error),
         rawResponse,

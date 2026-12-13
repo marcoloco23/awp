@@ -48,8 +48,8 @@
     "@agent-workspace/core": "*",
     "@agent-workspace/store": "*",
     "@agent-workspace/utils": "*",
-    "@anthropic-ai/sdk": "^0.35.0",
-    "openai": "^4.77.0"
+    "@anthropic-ai/sdk": "^1.20.0",
+    "openai": "^7.74.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

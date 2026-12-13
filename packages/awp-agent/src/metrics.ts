@@ -1,12 +1,15 @@
 /**
  * Metrics collection for AWP experiments.
  *
- * Tracks tokens, success rates, reputation changes, and other experiment metrics.
+ * Tracks tokens (input, cachedInput, output), exact USD spend, per-cell prefix
+ * cache hit ratios, `PARSE_FALLBACK` rates, success rates, reputation changes,
+ * and anti-pattern detections.
  */
 
 import type {
   CycleMetrics,
   CycleResult,
+  CellCacheMetrics,
   ExperimentResult,
   AgentReputation,
   TaskResult,
@@ -21,6 +24,69 @@ export interface MetricsSnapshot {
   cycleNumber: number;
   metrics: CycleMetrics;
   reputations: Record<string, AgentReputation>;
+}
+
+function aggregateCellCacheFromTasks(
+  tasks: Array<{ result: TaskResult }>
+): Record<string, CellCacheMetrics> {
+  const cells: Record<string, CellCacheMetrics> = {};
+  for (const { result } of tasks) {
+    if (!result.cellId) continue;
+    const cellId = result.cellId;
+    const input = Math.max(0, result.tokens.input);
+    const cached = Math.min(input, Math.max(0, result.tokens.cachedInput ?? 0));
+    const creation = Math.min(
+      Math.max(0, input - cached),
+      Math.max(0, result.tokens.cacheCreation ?? 0)
+    );
+    const hash = result.staticPrefixHash ?? "";
+
+    const existing = cells[cellId];
+    if (!existing) {
+      cells[cellId] = {
+        cellId,
+        staticPrefixHash: hash,
+        requests: 1,
+        inputTokens: input,
+        cachedInputTokens: cached,
+        cacheCreationTokens: creation,
+        cacheHitRatio: input > 0 ? cached / input : 0,
+      };
+    } else {
+      existing.requests += 1;
+      if (hash) existing.staticPrefixHash = hash;
+      existing.inputTokens += input;
+      existing.cachedInputTokens += cached;
+      existing.cacheCreationTokens += creation;
+      existing.cacheHitRatio =
+        existing.inputTokens > 0 ? existing.cachedInputTokens / existing.inputTokens : 0;
+    }
+  }
+  return cells;
+}
+
+function mergeCellCacheMaps(
+  maps: Array<Record<string, CellCacheMetrics> | undefined>
+): Record<string, CellCacheMetrics> {
+  const merged: Record<string, CellCacheMetrics> = {};
+  for (const map of maps) {
+    if (!map) continue;
+    for (const [cellId, stats] of Object.entries(map)) {
+      const existing = merged[cellId];
+      if (!existing) {
+        merged[cellId] = { ...stats };
+      } else {
+        existing.requests += stats.requests;
+        if (stats.staticPrefixHash) existing.staticPrefixHash = stats.staticPrefixHash;
+        existing.inputTokens += stats.inputTokens;
+        existing.cachedInputTokens += stats.cachedInputTokens;
+        existing.cacheCreationTokens += stats.cacheCreationTokens;
+        existing.cacheHitRatio =
+          existing.inputTokens > 0 ? existing.cachedInputTokens / existing.inputTokens : 0;
+      }
+    }
+  }
+  return merged;
 }
 
 /**
@@ -54,11 +120,21 @@ export class MetricsCollector {
   /**
    * Start a new experiment.
    */
-  startExperiment(): void {
+  startExperiment(startedAtOverride?: string): void {
     this.snapshots = [];
     this.currentCycle = 0;
-    this.startedAt = new Date().toISOString();
+    this.startedAt = startedAtOverride ?? new Date().toISOString();
     this.resetCycle();
+  }
+
+  /**
+   * Restore collector cycle counter when resuming from a durable checkpoint.
+   */
+  restoreCycleIndex(completedCycleCount: number, startedAt?: string): void {
+    this.currentCycle = completedCycleCount;
+    if (startedAt && !this.startedAt) {
+      this.startedAt = startedAt;
+    }
   }
 
   /**
@@ -141,6 +217,50 @@ export class MetricsCollector {
     return changes;
   }
 
+  private buildCycleMetrics(): CycleMetrics {
+    const tasksAttempted = this.currentTasks.length;
+    const tasksSucceeded = this.currentTasks.filter((t) => t.result.success).length;
+    const tasksFailed = tasksAttempted - tasksSucceeded;
+
+    let totalInputTokens = 0;
+    let totalCachedInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCostUsd = 0;
+    let parseFallbackCount = 0;
+    let totalDurationMs = 0;
+
+    for (const { result } of this.currentTasks) {
+      totalInputTokens += result.tokens.input;
+      totalCachedInputTokens += result.tokens.cachedInput ?? 0;
+      totalOutputTokens += result.tokens.output;
+      totalCostUsd += result.costUsd ?? 0;
+      parseFallbackCount += result.parseFallbackCount ?? 0;
+      totalDurationMs += result.durationMs;
+    }
+
+    const totalTokens = totalInputTokens + totalOutputTokens;
+    const cellCacheMetrics = aggregateCellCacheFromTasks(this.currentTasks);
+
+    return {
+      tasksAttempted,
+      tasksSucceeded,
+      tasksFailed,
+      successRate: tasksAttempted > 0 ? tasksSucceeded / tasksAttempted : 0,
+      totalTokens,
+      totalInputTokens,
+      totalCachedInputTokens,
+      totalOutputTokens,
+      totalCostUsd,
+      cacheHitRatio: totalInputTokens > 0 ? totalCachedInputTokens / totalInputTokens : 0,
+      ...(Object.keys(cellCacheMetrics).length > 0 ? { cellCacheMetrics } : {}),
+      parseFallbackCount,
+      parseFallbackRate: tasksAttempted > 0 ? parseFallbackCount / tasksAttempted : 0,
+      totalDurationMs,
+      avgTaskDurationMs: tasksAttempted > 0 ? totalDurationMs / tasksAttempted : 0,
+      antiPatternsDetected: [...this.antiPatterns],
+    };
+  }
+
   /**
    * Complete the current cycle and generate a CycleResult.
    */
@@ -151,27 +271,7 @@ export class MetricsCollector {
         ? this.snapshots[this.snapshots.length - 1].timestamp
         : this.startedAt || endedAt;
 
-    // Compute metrics
-    const tasksAttempted = this.currentTasks.length;
-    const tasksSucceeded = this.currentTasks.filter((t) => t.result.success).length;
-    const tasksFailed = tasksAttempted - tasksSucceeded;
-
-    const totalTokens = this.currentTasks.reduce(
-      (sum, t) => sum + t.result.tokens.input + t.result.tokens.output,
-      0
-    );
-    const totalDurationMs = this.currentTasks.reduce((sum, t) => sum + t.result.durationMs, 0);
-
-    const metrics: CycleMetrics = {
-      tasksAttempted,
-      tasksSucceeded,
-      tasksFailed,
-      successRate: tasksAttempted > 0 ? tasksSucceeded / tasksAttempted : 0,
-      totalTokens,
-      totalDurationMs,
-      avgTaskDurationMs: tasksAttempted > 0 ? totalDurationMs / tasksAttempted : 0,
-      antiPatternsDetected: [...this.antiPatterns],
-    };
+    const metrics = this.buildCycleMetrics();
 
     const result: CycleResult = {
       cycleNumber: this.currentCycle,
@@ -183,7 +283,6 @@ export class MetricsCollector {
       metrics,
     };
 
-    // Take snapshot
     this.snapshot();
     this.currentCycle++;
 
@@ -194,27 +293,10 @@ export class MetricsCollector {
    * Take a snapshot of current metrics.
    */
   snapshot(): void {
-    const tasksAttempted = this.currentTasks.length;
-    const tasksSucceeded = this.currentTasks.filter((t) => t.result.success).length;
-    const totalTokens = this.currentTasks.reduce(
-      (sum, t) => sum + t.result.tokens.input + t.result.tokens.output,
-      0
-    );
-    const totalDurationMs = this.currentTasks.reduce((sum, t) => sum + t.result.durationMs, 0);
-
     this.snapshots.push({
       timestamp: new Date().toISOString(),
       cycleNumber: this.currentCycle,
-      metrics: {
-        tasksAttempted,
-        tasksSucceeded,
-        tasksFailed: tasksAttempted - tasksSucceeded,
-        successRate: tasksAttempted > 0 ? tasksSucceeded / tasksAttempted : 0,
-        totalTokens,
-        totalDurationMs,
-        avgTaskDurationMs: tasksAttempted > 0 ? totalDurationMs / tasksAttempted : 0,
-        antiPatternsDetected: [...this.antiPatterns],
-      },
+      metrics: this.buildCycleMetrics(),
       reputations: { ...this.currentReputations },
     });
   }
@@ -238,20 +320,30 @@ export class MetricsCollector {
   ): ExperimentResult {
     const endedAt = new Date().toISOString();
 
-    // Aggregate metrics
     let totalTasks = 0;
     let totalSuccesses = 0;
     let totalTokens = 0;
+    let totalInputTokens = 0;
+    let totalCachedInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCostUsd = 0;
+    let parseFallbackCount = 0;
     let totalDurationMs = 0;
 
     for (const cycle of cycles) {
       totalTasks += cycle.metrics.tasksAttempted;
       totalSuccesses += cycle.metrics.tasksSucceeded;
       totalTokens += cycle.metrics.totalTokens;
+      totalInputTokens += cycle.metrics.totalInputTokens ?? 0;
+      totalCachedInputTokens += cycle.metrics.totalCachedInputTokens ?? 0;
+      totalOutputTokens += cycle.metrics.totalOutputTokens ?? 0;
+      totalCostUsd += cycle.metrics.totalCostUsd ?? 0;
+      parseFallbackCount += cycle.metrics.parseFallbackCount ?? 0;
       totalDurationMs += cycle.metrics.totalDurationMs;
     }
 
-    // Evaluate success criteria
+    const cellCacheMetrics = mergeCellCacheMaps(cycles.map((c) => c.metrics.cellCacheMetrics));
+
     const successCriteriaResults: Array<{
       criterionId: string;
       met: boolean;
@@ -261,19 +353,16 @@ export class MetricsCollector {
 
     if (manifesto?.successCriteria) {
       for (const criterion of manifesto.successCriteria) {
-        // Simplified evaluation — in production, implement proper metric evaluation
         let actualValue = 0;
         const threshold = criterion.threshold || 0;
         let met = false;
 
         switch (criterion.id) {
           case "trust-stability":
-            // Check if reputation variance is low
             actualValue = this.computeTrustStability(cycles);
             met = actualValue >= threshold;
             break;
           case "human-intervention-decrease":
-            // Not implemented in simulation
             actualValue = 0;
             met = true;
             break;
@@ -306,6 +395,14 @@ export class MetricsCollector {
         totalFailures: totalTasks - totalSuccesses,
         overallSuccessRate: totalTasks > 0 ? totalSuccesses / totalTasks : 0,
         totalTokens,
+        totalInputTokens,
+        totalCachedInputTokens,
+        totalOutputTokens,
+        totalCostUsd,
+        cacheHitRatio: totalInputTokens > 0 ? totalCachedInputTokens / totalInputTokens : 0,
+        ...(Object.keys(cellCacheMetrics).length > 0 ? { cellCacheMetrics } : {}),
+        parseFallbackCount,
+        parseFallbackRate: totalTasks > 0 ? parseFallbackCount / totalTasks : 0,
         totalDurationMs,
         avgCycleDurationMs: cycles.length > 0 ? totalDurationMs / cycles.length : 0,
       },
@@ -319,7 +416,6 @@ export class MetricsCollector {
   private computeTrustStability(cycles: CycleResult[]): number {
     if (cycles.length < 2) return 1;
 
-    // Compute variance of reputation deltas
     const allDeltas: number[] = [];
     for (const cycle of cycles) {
       for (const change of cycle.reputationChanges) {
@@ -333,7 +429,6 @@ export class MetricsCollector {
     const variance =
       allDeltas.reduce((sum, d) => sum + Math.pow(d - mean, 2), 0) / allDeltas.length;
 
-    // Convert variance to stability score (lower variance = higher stability)
     return Math.max(0, 1 - variance);
   }
 }

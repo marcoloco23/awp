@@ -37,6 +37,9 @@ export const DEFAULT_TIMEOUT_MS = 60_000;
  * - Loading agent identity from workspace manifest
  */
 export abstract class BaseAgent implements AgentAdapter {
+  readonly seat?: "accountable" | "contributor" | "tool" | "arbiter";
+  readonly cellId?: string;
+  readonly providerId?: string;
   protected _did: string | null = null;
   protected policyEngine?: PolicyEngine;
   protected orgSlug?: string;

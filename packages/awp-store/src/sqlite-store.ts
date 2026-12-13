@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -263,7 +264,8 @@ function parseJson<T>(raw: unknown): T {
 export class SqliteStore implements SocietyStore {
   private readonly dbPath: string;
   private db: DatabaseSync | null = null;
-  private txDepth = 0;
+  private readonly txContext = new AsyncLocalStorage<{ depth: number }>();
+  private txTail: Promise<void> = Promise.resolve();
 
   constructor(options: SqliteStoreOptions = {}) {
     this.dbPath = options.path ?? ":memory:";
@@ -337,18 +339,47 @@ export class SqliteStore implements SocietyStore {
 
   async withTransaction<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T> {
     const db = this.requireDb();
-    const savepoint = this.txDepth > 0 ? `sp_${this.txDepth}` : null;
-    this.txDepth += 1;
-    db.exec(savepoint ? `SAVEPOINT ${savepoint};` : "BEGIN IMMEDIATE;");
+    const activeCtx = this.txContext.getStore();
+
+    // Nested transaction inside the same async call chain uses a SAVEPOINT.
+    if (activeCtx && activeCtx.depth > 0) {
+      const savepoint = `sp_${activeCtx.depth}`;
+      activeCtx.depth += 1;
+      db.exec(`SAVEPOINT ${savepoint};`);
+      try {
+        const result = await fn(this);
+        db.exec(`RELEASE SAVEPOINT ${savepoint};`);
+        return result;
+      } catch (err) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint};`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint};`);
+        throw err;
+      } finally {
+        activeCtx.depth -= 1;
+      }
+    }
+
+    // Top-level transactions serialize on the single SQLite connection so
+    // concurrent async fleet workers never interleave BEGIN/COMMIT/SAVEPOINT.
+    let releaseLock!: () => void;
+    const prev = this.txTail;
+    this.txTail = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prev;
+
+    const ctx = { depth: 1 };
+    db.exec("BEGIN IMMEDIATE;");
     try {
-      const result = await fn(this);
-      db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint};` : "COMMIT;");
+      const result = await this.txContext.run(ctx, () => fn(this));
+      db.exec("COMMIT;");
       return result;
     } catch (err) {
-      db.exec(savepoint ? `ROLLBACK TO SAVEPOINT ${savepoint};` : "ROLLBACK;");
+      db.exec("ROLLBACK;");
       throw err;
     } finally {
-      this.txDepth -= 1;
+      ctx.depth = 0;
+      releaseLock();
     }
   }
 
@@ -631,9 +662,14 @@ export class SqliteStore implements SocietyStore {
         clauses.push("retracted = 0");
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const sqlLimit =
+        filter?.limit !== undefined && filter.limit >= 0 && !filter.tag ? " LIMIT ?" : "";
+      if (sqlLimit) {
+        params.push(filter!.limit!);
+      }
       const rows = this.requireDb()
         .prepare(
-          `SELECT slug, scope, channel, retracted, ttl_expires_at, frontmatter_json, body, meta_json, updated_at FROM awp_artifacts ${where} ORDER BY slug ASC`
+          `SELECT slug, scope, channel, retracted, ttl_expires_at, frontmatter_json, body, meta_json, updated_at FROM awp_artifacts ${where} ORDER BY slug ASC${sqlLimit}`
         )
         .all(...params) as SqlRow[];
 
@@ -643,6 +679,9 @@ export class SqliteStore implements SocietyStore {
         records = records.filter((a) =>
           a.frontmatter.tags?.some((t) => t.toLowerCase() === tagLower)
         );
+        if (filter.limit !== undefined && filter.limit >= 0) {
+          records = records.slice(0, filter.limit);
+        }
       }
       return records;
     },

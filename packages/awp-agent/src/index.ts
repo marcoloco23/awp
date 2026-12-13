@@ -1,16 +1,126 @@
 /**
  * @agent-workspace/agent
  *
- * Agent runtime for AWP experiments — framework-agnostic adapter pattern
- * with OpenAI and Anthropic implementations and deterministic PolicyEngine
- * governance enforcement.
+ * Agent runtime for AWP experiments — vendor-neutral `LlmProvider` adapters
+ * (OpenAI v7, Anthropic v1, OpenAI-compatible `baseURL`), model-keyed pricing,
+ * tiered model routing, minimal 7-tool worker kernel, prefix-stable prompt
+ * caching, bounded-concurrency checkpointed scheduler, Batch API & replay
+ * cache, deterministic zero-cost simulator, and `PolicyEngine` governance.
  */
 
 // Constants
 export * from "./constants.js";
 
+// Model-keyed pricing & exact USD accounting
+export {
+  MODEL_PRICING,
+  registerModelPricing,
+  getModelPricing,
+  calculateUsageCost,
+  computeCacheHitRatio,
+  type ModelPricing,
+  type TokenUsage,
+  type CostBreakdown,
+  type CalculateCostOptions,
+} from "./pricing.js";
+
 // Core types
 export * from "./types.js";
+
+// Unified LLM providers & OpenAI-compatible baseURL adapters
+export {
+  OpenAIProvider,
+  OpenAICompatibleProvider,
+  AnthropicProvider,
+  ProviderHttpError,
+  OPENAI_COMPATIBLE_BASE_URLS,
+  createOpenAICompatibleProvider,
+  parseRetryAfterMs,
+  tryParseToolArguments,
+  type LlmMessage,
+  type LlmJsonSchemaFormat,
+  type LlmCompletionRequest,
+  type LlmToolCallRaw,
+  type LlmUsage,
+  type LlmCompletionResponse,
+  type LlmProvider,
+  type OpenAIProviderOptions,
+  type OpenAICompatiblePreset,
+  type OpenAICompatibleProviderOptions,
+  type AnthropicProviderOptions,
+} from "./providers.js";
+
+// Tiered model router (OGP seats -> cheap / mid / frontier / verifier)
+export {
+  TieredModelRouter,
+  DEFAULT_TIER_TARGETS,
+  DEFAULT_SEAT_TIERS,
+  type RouteRequest,
+  type RoutingDecision,
+  type TieredModelRouterOptions,
+} from "./model-router.js";
+
+// Minimal 7-tool worker kernel & strict JSON-schema PARSE_FALLBACK logging
+export {
+  WORKER_KERNEL_TOOL_NAMES,
+  WORKER_KERNEL_TOOLS,
+  KERNEL_TURN_RESPONSE_SCHEMA,
+  validateAgainstToolSchema,
+  validateKernelToolArgs,
+  logParseFallback,
+  parseKernelToolArguments,
+  parseKernelStructuredReply,
+  executeKernelToolCall,
+  type WorkerKernelToolName,
+  type SchemaValidationResult,
+  type ParseFallbackLogInput,
+  type ParsedKernelArgsResult,
+  type KernelStructuredTurn,
+  type KernelExecutionContext,
+  type KernelToolExecutionResult,
+} from "./worker-kernel.js";
+
+// Exact (promptHash, seed) -> response replay cache
+export {
+  computePromptHash,
+  computeReplayKey,
+  MemoryReplayCache,
+  StoreReplayCache,
+  ReplayCachingLlmProvider,
+  type ReplayCacheEntry,
+  type PromptReplayCache,
+} from "./replay-cache.js";
+
+// Batch API execution mode (OpenAI & Anthropic, 50% discount)
+export {
+  OpenAIBatchAdapter,
+  AnthropicBatchAdapter,
+  BatchExecutionRunner,
+  type BatchWaveItem,
+  type BatchJobHandle,
+  type BatchResultItem,
+  type BatchProviderAdapter,
+  type OpenAIBatchAdapterOptions,
+  type AnthropicBatchAdapterOptions,
+  type BatchExecutionRunnerOptions,
+  type BatchWaveResult,
+} from "./batch.js";
+
+// Bounded-concurrency sharded scheduler, token-bucket rate limiter & 429/5xx backoff
+export {
+  TokenBucketRateLimiter,
+  DEFAULT_RETRY_POLICY,
+  inspectProviderError,
+  executeWithRetry,
+  FleetScheduler,
+  type TokenBucketConfig,
+  type RetryPolicy,
+  type ActivationEventKind,
+  type ScheduledWorkItem,
+  type ScheduledWorkOutcome,
+  type FleetSchedulerOptions,
+  type FleetSchedulerStats,
+} from "./scheduler.js";
 
 // Deterministic PolicyEngine (Plane 2 Governance-as-Code)
 export {
@@ -32,14 +142,16 @@ export {
   type SupermajorityVerificationResult,
 } from "./policy-engine.js";
 
-// Prefix-stable prompt compiler with structural provenance delimiters
+// Prefix-stable prompt compiler with structural provenance delimiters & cell cache tracker
 export {
   PEER_DATA_TAG,
   EXTERNAL_DATA_TAG,
+  DEFAULT_MAX_DYNAMIC_TOKENS,
   TRUST_BOUNDARY_INSTRUCTIONS,
   sanitizeUntrustedPayload,
   renderDelimitedContent,
   compileAgentPrompt,
+  PrefixCacheTracker,
   type RenderDelimitedBlockOptions,
   type PromptCompileInput,
   type CompiledPrompt,
@@ -64,8 +176,20 @@ export { BaseAgent, MAX_ITERATIONS, DEFAULT_TIMEOUT_MS } from "./base-agent.js";
 // Agent implementations
 export { OpenAIAgent } from "./openai-agent.js";
 export { AnthropicAgent } from "./anthropic-agent.js";
+export { ProviderAgent, type ProviderAgentOptions } from "./provider-agent.js";
+export {
+  SimAgentAdapter,
+  runInstitutionalSweep,
+  type SimAgentProfile,
+  type SimAction,
+  type SimScriptContext,
+  type SimStepScript,
+  type SimAgentAdapterOptions,
+  type InstitutionalSweepConfig,
+  type InstitutionalSweepOutcome,
+} from "./sim-agent.js";
 
-// Tools
+// Legacy tools
 export {
   AWP_TOOLS,
   executeToolCall,
@@ -73,9 +197,17 @@ export {
   type ToolExecutionResult,
 } from "./tools.js";
 
-// Orchestration
-export { ExperimentOrchestrator } from "./orchestrator.js";
-export { MetricsCollector } from "./metrics.js";
+// Orchestration & checkpoints
+export {
+  ExperimentOrchestrator,
+  ExperimentAbortedError,
+  type TaskExecutionCheckpoint,
+  type PlannedContractCheckpoint,
+  type ActiveCycleCheckpoint,
+  type ExperimentCheckpoint,
+  type OrchestratorOptions,
+} from "./orchestrator.js";
+export { MetricsCollector, type MetricsSnapshot } from "./metrics.js";
 export {
   SocietyManager,
   parseManifesto,

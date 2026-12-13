@@ -665,8 +665,13 @@ export class PostgresStore implements SocietyStore {
         clauses.push("retracted = FALSE");
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      let sqlLimit = "";
+      if (filter?.limit !== undefined && filter.limit >= 0 && !filter.tag) {
+        params.push(filter.limit);
+        sqlLimit = ` LIMIT $${params.length}`;
+      }
       const res = await this.execQuery(
-        `SELECT slug, scope, channel, retracted, ttl_expires_at, frontmatter_json, body, meta_json, updated_at FROM awp_artifacts ${where} ORDER BY slug ASC`,
+        `SELECT slug, scope, channel, retracted, ttl_expires_at, frontmatter_json, body, meta_json, updated_at FROM awp_artifacts ${where} ORDER BY slug ASC${sqlLimit}`,
         params
       );
       let records = res.rows.map((row) => this.rowToArtifact(row));
@@ -675,6 +680,9 @@ export class PostgresStore implements SocietyStore {
         records = records.filter((a) =>
           a.frontmatter.tags?.some((t) => t.toLowerCase() === tagLower)
         );
+        if (filter.limit !== undefined && filter.limit >= 0) {
+          records = records.slice(0, filter.limit);
+        }
       }
       return records;
     },

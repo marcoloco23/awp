@@ -215,6 +215,8 @@ export interface ArtifactFilter {
   channel?: string;
   /** When false/omitted, retracted artifacts are excluded by default unless explicitly requested */
   includeRetracted?: boolean;
+  /** Optional maximum number of artifacts to return */
+  limit?: number;
 }
 
 // ============================================================================
