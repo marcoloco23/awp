@@ -1,0 +1,56 @@
+{
+  "name": "@agent-workspace/store",
+  "version": "0.10.0",
+  "description": "Unified SocietyStore persistence layer (SQLite/Postgres, hash-chained EventLog, MarkdownSnapshotIO) for AWP",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/marcoloco23/awp.git",
+    "directory": "packages/awp-store"
+  },
+  "homepage": "https://github.com/marcoloco23/awp#readme",
+  "keywords": [
+    "awp",
+    "agent",
+    "workspace",
+    "protocol",
+    "store",
+    "sqlite",
+    "postgres",
+    "governance"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "lint": "eslint src/",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@agent-workspace/core": "*",
+    "@agent-workspace/utils": "*",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.0"
+  }
+}

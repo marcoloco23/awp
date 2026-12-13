@@ -1,19 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, RDP_VERSION, CONTRACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import type { ReputationDimension } from "@agent-workspace/core";
-import {
-  getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
-  getAgentDid,
-  updateDimension,
-} from "@agent-workspace/utils";
+import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
+import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
+import { getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
 
 /**
- * Register contract-related tools: create, evaluate, list
+ * Register contract-related tools: create, evaluate, list.
+ * All persistence flows through `@agent-workspace/store`.
  */
 export function registerContractTools(server: McpServer): void {
   // --- Tool: awp_contract_create ---
@@ -50,10 +43,6 @@ export function registerContractTools(server: McpServer): void {
       criteria,
     }) => {
       const root = getWorkspaceRoot();
-      const conDir = join(root, CONTRACTS_DIR);
-      await mkdir(conDir, { recursive: true });
-
-      const filePath = join(conDir, `${slug}.md`);
       const delegatorDid = await getAgentDid(root);
       const now = new Date().toISOString();
 
@@ -64,28 +53,41 @@ export function registerContractTools(server: McpServer): void {
         timeliness: 0.1,
       };
 
-      const data: Record<string, unknown> = {
-        awp: AWP_VERSION,
-        rdp: RDP_VERSION,
-        type: "delegation-contract",
-        id: `contract:${slug}`,
-        status: "active",
-        delegator: delegatorDid,
-        delegate,
-        delegateSlug,
-        created: now,
-        task: { description } as Record<string, unknown>,
-        evaluation: { criteria: evalCriteria, result: null },
-      };
-
-      if (deadline) data.deadline = deadline;
-      const task = data.task as Record<string, unknown>;
+      const task: {
+        description: string;
+        outputFormat?: string;
+        outputSlug?: string;
+      } = { description };
       if (outputFormat) task.outputFormat = outputFormat;
       if (outputSlug) task.outputSlug = outputSlug;
 
       const body = `\n# ${slug} — Delegation Contract\n\nDelegated to ${delegateSlug}: ${description}\n\n## Status\nActive — awaiting completion.\n`;
-      const output = stringifyDocument(body, data);
-      await writeFile(filePath, output, "utf-8");
+
+      await withWorkspaceStore(
+        root,
+        async (store) => {
+          await store.contracts.upsert({
+            slug,
+            frontmatter: {
+              awp: AWP_VERSION,
+              rdp: RDP_VERSION,
+              type: "delegation-contract",
+              id: `contract:${slug}`,
+              status: "active",
+              delegator: delegatorDid,
+              delegate,
+              delegateSlug,
+              created: now,
+              ...(deadline ? { deadline } : {}),
+              task,
+              evaluation: { criteria: evalCriteria, result: null },
+            },
+            body,
+            updatedAt: now,
+          });
+        },
+        { mutate: true, sections: ["contracts"] }
+      );
 
       return {
         content: [
@@ -114,93 +116,85 @@ export function registerContractTools(server: McpServer): void {
     },
     async ({ slug, scores }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, CONTRACTS_DIR, `${slug}.md`);
-
-      let fileData: { data: Record<string, unknown>; content: string };
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        fileData = parseDocument(raw);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: `Contract "${slug}" not found.` }],
-          isError: true,
-        };
-      }
-
-      if (fileData.data.status === "evaluated") {
-        return {
-          content: [{ type: "text" as const, text: "Contract has already been evaluated." }],
-          isError: true,
-        };
-      }
-
-      const evaluation = fileData.data.evaluation as Record<string, unknown>;
-      const criteria = evaluation.criteria as Record<string, number>;
-      const scoreMap = scores as Record<string, number>;
-      let weightedScore = 0;
-      for (const [name, weight] of Object.entries(criteria)) {
-        if (scoreMap[name] === undefined) {
-          return {
-            content: [{ type: "text" as const, text: `Missing score for criterion: ${name}` }],
-            isError: true,
-          };
-        }
-        weightedScore += weight * scoreMap[name];
-      }
-      weightedScore = Math.round(weightedScore * 1000) / 1000;
-
-      // Update contract
-      fileData.data.status = "evaluated";
-      evaluation.result = scores;
-      const contractOutput = stringifyDocument(fileData.content, fileData.data);
-      await writeFile(filePath, contractOutput, "utf-8");
-
-      // Generate reputation signal for delegate
       const evaluatorDid = await getAgentDid(root);
-      const delegateSlug = fileData.data.delegateSlug as string;
       const now = new Date();
       const timestamp = now.toISOString();
 
-      const task = fileData.data.task as Record<string, unknown>;
-      const signal = {
-        source: evaluatorDid,
-        dimension: "reliability",
-        score: weightedScore,
-        timestamp,
-        evidence: fileData.data.id,
-        message: `Contract evaluation: ${task.description}`,
-      };
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const contract = await store.contracts.get(slug);
+          if (!contract) {
+            return { error: `Contract "${slug}" not found.` };
+          }
+          if (contract.frontmatter.status === "evaluated") {
+            return { error: "Contract has already been evaluated." };
+          }
 
-      // Try to update delegate's reputation profile
-      const repPath = join(root, REPUTATION_DIR, `${delegateSlug}.md`);
-      let repUpdated = false;
-      try {
-        const repRaw = await readFile(repPath, "utf-8");
-        const repData = parseDocument(repRaw);
-        repData.data.lastUpdated = timestamp;
-        const signals = repData.data.signals as unknown[];
-        signals.push(signal);
+          const criteria = contract.frontmatter.evaluation.criteria;
+          let weightedScore = 0;
+          for (const [name, weight] of Object.entries(criteria)) {
+            if (scores[name] === undefined) {
+              return { error: `Missing score for criterion: ${name}` };
+            }
+            weightedScore += weight * scores[name];
+          }
+          weightedScore = Math.round(weightedScore * 1000) / 1000;
 
-        if (!repData.data.dimensions) repData.data.dimensions = {};
-        const dimensions = repData.data.dimensions as Record<string, ReputationDimension>;
-        dimensions.reliability = updateDimension(dimensions.reliability, weightedScore, now);
+          const updatedContract = {
+            ...contract,
+            frontmatter: {
+              ...contract.frontmatter,
+              status: "evaluated" as ContractStatus,
+              evaluation: {
+                ...contract.frontmatter.evaluation,
+                result: scores,
+              },
+            },
+            updatedAt: timestamp,
+          };
+          await store.contracts.upsert(updatedContract);
 
-        const repOutput = stringifyDocument(repData.content, repData.data);
-        await writeFile(repPath, repOutput, "utf-8");
-        repUpdated = true;
-      } catch {
-        // No profile — that's OK
+          const delegateSlug = contract.frontmatter.delegateSlug;
+          let repUpdated = false;
+          const existingProfile = await store.reputation.get(delegateSlug);
+          if (existingProfile) {
+            await store.reputation.addSignal(
+              delegateSlug,
+              {
+                source: evaluatorDid,
+                dimension: "reliability",
+                score: weightedScore,
+                timestamp,
+                evidence: contract.frontmatter.id,
+                message: `Contract evaluation: ${contract.frontmatter.task.description}`,
+              },
+              { now }
+            );
+            repUpdated = true;
+          }
+
+          return {
+            text: [
+              `Evaluated contracts/${slug}.md — weighted score: ${weightedScore}`,
+              repUpdated
+                ? `Updated reputation/${delegateSlug}.md with reliability signal`
+                : `Note: No reputation profile for ${delegateSlug} — signal not recorded`,
+            ].join("\n"),
+          };
+        },
+        { mutate: true, sections: ["contracts", "reputation"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
+        return {
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
+        };
       }
 
-      const resultText = [
-        `Evaluated contracts/${slug}.md — weighted score: ${weightedScore}`,
-        repUpdated
-          ? `Updated reputation/${delegateSlug}.md with reliability signal`
-          : `Note: No reputation profile for ${delegateSlug} — signal not recorded`,
-      ].join("\n");
-
       return {
-        content: [{ type: "text" as const, text: resultText }],
+        content: [{ type: "text" as const, text: outcome.text! }],
       };
     }
   );
@@ -220,49 +214,16 @@ export function registerContractTools(server: McpServer): void {
     },
     async ({ status: statusFilter }) => {
       const root = getWorkspaceRoot();
-      const contractsDir = join(root, CONTRACTS_DIR);
+      const records = await withWorkspaceStore(
+        root,
+        (store) =>
+          store.contracts.list(
+            statusFilter ? { status: statusFilter as ContractStatus } : undefined
+          ),
+        { sections: ["contracts"] }
+      );
 
-      let files: string[];
-      try {
-        files = await readdir(contractsDir);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: "No contracts directory found." }],
-        };
-      }
-
-      const mdFiles = files.filter((f) => f.endsWith(".md")).sort();
-      const contracts: Array<{
-        slug: string;
-        status: string;
-        delegate: string;
-        delegateSlug: string;
-        created: string;
-        deadline?: string;
-      }> = [];
-
-      for (const f of mdFiles) {
-        try {
-          const raw = await readFile(join(contractsDir, f), "utf-8");
-          const { data } = parseDocument(raw);
-          if (data.type === "delegation-contract") {
-            if (!statusFilter || data.status === statusFilter) {
-              contracts.push({
-                slug: f.replace(".md", ""),
-                status: (data.status as string) || "unknown",
-                delegate: (data.delegate as string) || "unknown",
-                delegateSlug: (data.delegateSlug as string) || "unknown",
-                created: (data.created as string) || "unknown",
-                deadline: data.deadline as string | undefined,
-              });
-            }
-          }
-        } catch {
-          // Skip unparseable files
-        }
-      }
-
-      if (contracts.length === 0) {
+      if (records.length === 0) {
         return {
           content: [
             {
@@ -274,6 +235,15 @@ export function registerContractTools(server: McpServer): void {
           ],
         };
       }
+
+      const contracts = records.map((rec) => ({
+        slug: rec.slug,
+        status: rec.frontmatter.status || "unknown",
+        delegate: rec.frontmatter.delegate || "unknown",
+        delegateSlug: rec.frontmatter.delegateSlug || "unknown",
+        created: rec.frontmatter.created || "unknown",
+        deadline: rec.frontmatter.deadline,
+      }));
 
       return {
         content: [

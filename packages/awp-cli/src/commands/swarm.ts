@@ -1,4 +1,3 @@
-import { writeFile } from "node:fs/promises";
 import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
 import type { SwarmFrontmatter, SwarmRole } from "@agent-workspace/core";
 import {
@@ -7,14 +6,13 @@ import {
   getSwarmStaffingSummary,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import { listProfiles } from "../lib/reputation.js";
 import {
   validateSlug,
   slugToSwarmPath,
   loadSwarm,
   listSwarms,
-  ensureSwarmsDir,
+  saveSwarm,
 } from "../lib/swarm.js";
 import { access } from "node:fs/promises";
 
@@ -46,8 +44,6 @@ export async function swarmCreateCommand(
     console.error(`Invalid swarm slug: ${slug} (must be lowercase alphanumeric + hyphens)`);
     process.exit(1);
   }
-
-  await ensureSwarmsDir(root);
 
   const filePath = slugToSwarmPath(root, slug);
   if (await fileExists(filePath)) {
@@ -87,8 +83,7 @@ export async function swarmCreateCommand(
 
   const body = `# ${name}\n\n${fm.goal}\n\n## Roles\n\nNo roles defined yet. Use \`awp swarm role add ${slug} <role-name>\` to add roles.\n`;
 
-  const content = serializeWorkspaceFile({ frontmatter: fm, body, filePath });
-  await writeFile(filePath, content, "utf-8");
+  await saveSwarm(root, slug, { frontmatter: fm, body });
 
   console.log(`Created swarms/${slug}.md (status: recruiting)`);
 }
@@ -169,8 +164,7 @@ export async function swarmRoleAddCommand(
 
   swarm.frontmatter.roles.push(role);
 
-  const content = serializeWorkspaceFile(swarm);
-  await writeFile(swarm.filePath, content, "utf-8");
+  await saveSwarm(root, swarmSlug, swarm);
 
   console.log(`Added role "${roleName}" (count: ${count}) to swarm "${swarmSlug}"`);
   if (Object.keys(minReputation).length > 0) {
@@ -244,8 +238,7 @@ export async function swarmRecruitCommand(
         console.log(`\nSwarm "${swarmSlug}" is now fully staffed. Status: active`);
       }
 
-      const content = serializeWorkspaceFile(swarm);
-      await writeFile(swarm.filePath, content, "utf-8");
+      await saveSwarm(root, swarmSlug, swarm);
     } else {
       console.log("No qualified candidates found for any unfilled roles.");
     }
@@ -430,8 +423,7 @@ export async function swarmUpdateCommand(
     return;
   }
 
-  const content = serializeWorkspaceFile(swarm);
-  await writeFile(swarm.filePath, content, "utf-8");
+  await saveSwarm(root, swarmSlug, swarm);
 
   console.log(`Updated swarm "${swarmSlug}": ${changes.join(", ")}`);
 }

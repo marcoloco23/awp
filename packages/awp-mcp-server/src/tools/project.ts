@@ -1,29 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, CDP_VERSION, PROJECTS_DIR } from "@agent-workspace/core";
-import {
-  getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
-  getAgentDid,
-} from "@agent-workspace/utils";
+import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
+import type { ProjectFrontmatter } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
+import { getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
 
 /**
- * Check if a file exists at the given path.
- */
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Register project-related tools: create, list, status
+ * Register project-related tools: create, list, status.
+ * All persistence flows through `@agent-workspace/store`.
  */
 export function registerProjectTools(server: McpServer): void {
   // --- Tool: awp_project_create ---
@@ -42,17 +26,6 @@ export function registerProjectTools(server: McpServer): void {
     },
     async ({ slug, title, deadline, tags }) => {
       const root = getWorkspaceRoot();
-      const projDir = join(root, PROJECTS_DIR);
-      await mkdir(projDir, { recursive: true });
-
-      const filePath = join(projDir, `${slug}.md`);
-      if (await fileExists(filePath)) {
-        return {
-          content: [{ type: "text" as const, text: `Project "${slug}" already exists.` }],
-          isError: true,
-        };
-      }
-
       const did = await getAgentDid(root);
       const now = new Date().toISOString();
       const projectTitle =
@@ -62,25 +35,46 @@ export function registerProjectTools(server: McpServer): void {
           .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
           .join(" ");
 
-      const data: Record<string, unknown> = {
-        awp: AWP_VERSION,
-        cdp: CDP_VERSION,
-        type: "project",
-        id: `project:${slug}`,
-        title: projectTitle,
-        status: "active",
-        owner: did,
-        created: now,
-        members: [{ did, role: "lead", slug: "self" }],
-        taskCount: 0,
-        completedCount: 0,
-      };
-      if (deadline) data.deadline = deadline;
-      if (tags?.length) data.tags = tags;
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          if (await store.projects.get(slug)) {
+            return { error: `Project "${slug}" already exists.` };
+          }
 
-      const body = `\n# ${projectTitle}\n\n`;
-      const output = stringifyDocument(body, data);
-      await writeFile(filePath, output, "utf-8");
+          const frontmatter: ProjectFrontmatter = {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "project",
+            id: `project:${slug}`,
+            title: projectTitle,
+            status: "active",
+            owner: did,
+            created: now,
+            members: [{ did, role: "lead", slug: "self" }],
+            taskCount: 0,
+            completedCount: 0,
+            ...(deadline ? { deadline } : {}),
+            ...(tags?.length ? { tags } : {}),
+          };
+
+          await store.projects.upsert({
+            slug,
+            frontmatter,
+            body: `\n# ${projectTitle}\n\n`,
+            updatedAt: now,
+          });
+          return { created: true };
+        },
+        { mutate: true, sections: ["projects"] }
+      );
+
+      if ("error" in outcome && outcome.error) {
+        return {
+          content: [{ type: "text" as const, text: outcome.error }],
+          isError: true,
+        };
+      }
 
       return {
         content: [{ type: "text" as const, text: `Created projects/${slug}.md (status: active)` }],
@@ -103,39 +97,25 @@ export function registerProjectTools(server: McpServer): void {
     },
     async ({ status: statusFilter }) => {
       const root = getWorkspaceRoot();
-      const projDir = join(root, PROJECTS_DIR);
+      const records = await withWorkspaceStore(
+        root,
+        (store) =>
+          store.projects.list(
+            statusFilter ? { status: statusFilter as ProjectFrontmatter["status"] } : undefined
+          ),
+        { sections: ["projects"] }
+      );
 
-      let files: string[];
-      try {
-        files = await readdir(projDir);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify({ projects: [] }, null, 2) }],
-        };
-      }
-
-      const projects: Record<string, unknown>[] = [];
-      for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-        try {
-          const raw = await readFile(join(projDir, f), "utf-8");
-          const { data } = parseDocument(raw);
-          if (data.type !== "project") continue;
-          if (statusFilter && data.status !== statusFilter) continue;
-          const members = data.members as unknown[] | undefined;
-          projects.push({
-            slug: f.replace(/\.md$/, ""),
-            title: data.title,
-            status: data.status,
-            taskCount: data.taskCount || 0,
-            completedCount: data.completedCount || 0,
-            deadline: data.deadline,
-            owner: data.owner,
-            memberCount: members?.length || 0,
-          });
-        } catch {
-          /* skip */
-        }
-      }
+      const projects = records.map((rec) => ({
+        slug: rec.slug,
+        title: rec.frontmatter.title,
+        status: rec.frontmatter.status,
+        taskCount: rec.frontmatter.taskCount || 0,
+        completedCount: rec.frontmatter.completedCount || 0,
+        deadline: rec.frontmatter.deadline,
+        owner: rec.frontmatter.owner,
+        memberCount: rec.frontmatter.members?.length || 0,
+      }));
 
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ projects }, null, 2) }],
@@ -155,53 +135,39 @@ export function registerProjectTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, PROJECTS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const project = await store.projects.get(slug);
+          if (!project) return null;
+          const taskRecords = await store.tasks.list(slug);
+          return {
+            frontmatter: project.frontmatter,
+            body: project.body.trim(),
+            tasks: taskRecords.map((t) => ({
+              slug: t.taskSlug,
+              title: t.frontmatter.title,
+              status: t.frontmatter.status,
+              assigneeSlug: t.frontmatter.assigneeSlug,
+              priority: t.frontmatter.priority,
+              deadline: t.frontmatter.deadline,
+              blockedBy: t.frontmatter.blockedBy || [],
+            })),
+          };
+        },
+        { sections: ["projects", "tasks"] }
+      );
 
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        const { data, content } = parseDocument(raw);
-
-        // Load tasks
-        const tasks: Record<string, unknown>[] = [];
-        try {
-          const taskDir = join(root, PROJECTS_DIR, slug, "tasks");
-          const taskFiles = await readdir(taskDir);
-          for (const tf of taskFiles.filter((t: string) => t.endsWith(".md")).sort()) {
-            try {
-              const tRaw = await readFile(join(taskDir, tf), "utf-8");
-              const { data: tData } = parseDocument(tRaw);
-              const blockedBy = tData.blockedBy as string[] | undefined;
-              tasks.push({
-                slug: tf.replace(/\.md$/, ""),
-                title: tData.title,
-                status: tData.status,
-                assigneeSlug: tData.assigneeSlug,
-                priority: tData.priority,
-                deadline: tData.deadline,
-                blockedBy: blockedBy || [],
-              });
-            } catch {
-              /* skip */
-            }
-          }
-        } catch {
-          /* no tasks */
-        }
-
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ frontmatter: data, body: content.trim(), tasks }, null, 2),
-            },
-          ],
-        };
-      } catch {
+      if (!outcome) {
         return {
           content: [{ type: "text" as const, text: `Project "${slug}" not found.` }],
           isError: true,
         };
       }
+
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(outcome, null, 2) }],
+      };
     }
   );
 }

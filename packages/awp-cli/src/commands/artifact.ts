@@ -1,16 +1,13 @@
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import { AWP_VERSION, SMP_VERSION, ARTIFACTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, ProvenanceEntry } from "@agent-workspace/core";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { writeWorkspaceFile } from "../lib/frontmatter.js";
 import {
   validateSlug,
   idFromSlug,
   slugFromId,
-  slugToPath,
   loadArtifact,
   listArtifacts,
+  saveArtifact,
   getAgentDid,
 } from "../lib/artifact.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
@@ -27,9 +24,6 @@ export async function artifactCreateCommand(
     console.error(`Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*`);
     process.exit(1);
   }
-
-  // Ensure artifacts directory exists
-  await mkdir(join(root, ARTIFACTS_DIR), { recursive: true });
 
   // Check if artifact already exists
   try {
@@ -72,11 +66,9 @@ export async function artifactCreateCommand(
     ],
   };
 
-  const filePath = slugToPath(root, slug);
-  await writeWorkspaceFile({
+  await saveArtifact(root, slug, {
     frontmatter,
     body: `\n# ${title}\n\n`,
-    filePath,
   });
 
   console.log(`Created artifacts/${slug}.md (version 1)`);
@@ -124,7 +116,7 @@ export async function artifactCommitCommand(
   };
   fm.provenance.push(entry);
 
-  await writeWorkspaceFile(artifact);
+  await saveArtifact(root, slug, artifact);
   console.log(`Committed artifacts/${slug}.md (version ${fm.version})`);
 }
 
@@ -390,7 +382,7 @@ export async function artifactMergeCommand(
     confidence: tfm.confidence,
   });
 
-  await writeWorkspaceFile(target);
+  await saveArtifact(root, targetSlug, target);
   console.log(
     `Merged ${sfm.id} into ${tfm.id} (now version ${tfm.version}, strategy: ${strategy})`
   );

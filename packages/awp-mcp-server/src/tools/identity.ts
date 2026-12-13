@@ -1,104 +1,66 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { getWorkspaceRoot, parseDocument } from "@agent-workspace/utils";
+import { withWorkspaceStore } from "@agent-workspace/store";
+import { getWorkspaceRoot } from "@agent-workspace/utils";
 
 /**
- * Register identity-related tools: read_identity, read_soul, read_user
+ * Register identity-related tools: read_identity, read_soul, read_user.
+ * Backed by `@agent-workspace/store`.
  */
 export function registerIdentityTools(server: McpServer): void {
-  // --- Tool: awp_read_identity ---
-  server.registerTool(
+  const registerDocTool = (
+    name: string,
+    title: string,
+    description: string,
+    docKey: string
+  ): void => {
+    server.registerTool(
+      name,
+      { title, description, inputSchema: {} },
+      async () => {
+        const root = getWorkspaceRoot();
+        const doc = await withWorkspaceStore(
+          root,
+          (store) => store.documents.get(docKey),
+          { sections: ["documents"] }
+        );
+        if (!doc) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${docKey} not found` }],
+            isError: true,
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(
+                { frontmatter: doc.frontmatter, body: doc.body.trim() },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+  };
+
+  registerDocTool(
     "awp_read_identity",
-    {
-      title: "Read Agent Identity",
-      description:
-        "Read this agent's identity (name, creature, capabilities, DID) from the AWP workspace",
-      inputSchema: {},
-    },
-    async () => {
-      const root = getWorkspaceRoot();
-      const path = join(root, "IDENTITY.md");
-      try {
-        const raw = await readFile(path, "utf-8");
-        const { data, content } = parseDocument(raw);
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ frontmatter: data, body: content.trim() }, null, 2),
-            },
-          ],
-        };
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: "Error: IDENTITY.md not found" }],
-          isError: true,
-        };
-      }
-    }
+    "Read Agent Identity",
+    "Read this agent's identity (name, creature, capabilities, DID) from the AWP workspace",
+    "IDENTITY.md"
   );
-
-  // --- Tool: awp_read_soul ---
-  server.registerTool(
+  registerDocTool(
     "awp_read_soul",
-    {
-      title: "Read Agent Soul",
-      description:
-        "Read this agent's values, boundaries, and governance rules from the AWP workspace",
-      inputSchema: {},
-    },
-    async () => {
-      const root = getWorkspaceRoot();
-      const path = join(root, "SOUL.md");
-      try {
-        const raw = await readFile(path, "utf-8");
-        const { data, content } = parseDocument(raw);
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ frontmatter: data, body: content.trim() }, null, 2),
-            },
-          ],
-        };
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: "Error: SOUL.md not found" }],
-          isError: true,
-        };
-      }
-    }
+    "Read Agent Soul",
+    "Read this agent's values, boundaries, and governance rules from the AWP workspace",
+    "SOUL.md"
   );
-
-  // --- Tool: awp_read_user ---
-  server.registerTool(
+  registerDocTool(
     "awp_read_user",
-    {
-      title: "Read Human Profile",
-      description: "Read the human user's profile from the AWP workspace",
-      inputSchema: {},
-    },
-    async () => {
-      const root = getWorkspaceRoot();
-      const path = join(root, "USER.md");
-      try {
-        const raw = await readFile(path, "utf-8");
-        const { data, content } = parseDocument(raw);
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ frontmatter: data, body: content.trim() }, null, 2),
-            },
-          ],
-        };
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: "Error: USER.md not found" }],
-          isError: true,
-        };
-      }
-    }
+    "Read Human Profile",
+    "Read the human user's profile from the AWP workspace",
+    "USER.md"
   );
 }

@@ -1,19 +1,15 @@
-import { mkdir } from "node:fs/promises";
-import { atomicWriteFile, withFileLock } from "@agent-workspace/utils";
-import { join } from "node:path";
-import { AWP_VERSION, RDP_VERSION, CONTRACTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
 import type { DelegationContractFrontmatter } from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import {
   validateSlug,
-  slugToContractPath,
   loadContract,
   listContracts,
+  saveContract,
   evaluateContract,
 } from "../lib/contract.js";
 import { getAgentDid } from "../lib/artifact.js";
-import { loadProfile, updateDimension, slugToProfilePath } from "../lib/reputation.js";
 
 /**
  * awp contract create <slug>
@@ -73,14 +69,10 @@ export async function contractCreateCommand(
     `Delegated to ${options.delegateSlug}: ${options.description}\n\n` +
     `## Status\nActive — awaiting completion.`;
 
-  await mkdir(join(root, CONTRACTS_DIR), { recursive: true });
-  const filePath = slugToContractPath(root, slug);
-  const content = serializeWorkspaceFile({
+  await saveContract(root, slug, {
     frontmatter: fm,
     body,
-    filePath,
   });
-  await atomicWriteFile(filePath, content);
   console.log(`Created contracts/${slug}.md (status: active)`);
 }
 
@@ -241,38 +233,29 @@ export async function contractEvaluateCommand(
   fm.status = "evaluated";
   fm.evaluation.result = scores;
 
-  const content = serializeWorkspaceFile(contract);
-  await withFileLock(contract.filePath, async () => {
-    await atomicWriteFile(contract.filePath, content);
-  });
+  await saveContract(root, slug, contract);
 
   console.log(`Evaluated contracts/${slug}.md — weighted score: ${weightedScore}`);
   console.log("");
 
-  // Apply signals to delegate's reputation profile
+  // Apply signals to delegate's reputation profile through SocietyStore
   const delegateSlug = fm.delegateSlug;
-  try {
-    await withFileLock(slugToProfilePath(root, delegateSlug), async () => {
-      const profile = await loadProfile(root, delegateSlug);
-      const pfm = profile.frontmatter;
-      pfm.lastUpdated = now.toISOString();
-      if (!pfm.dimensions) pfm.dimensions = {};
-
+  const repUpdated = await withWorkspaceStore(
+    root,
+    async (store) => {
+      const existing = await store.reputation.get(delegateSlug);
+      if (!existing) return false;
       for (const signal of signals) {
-        pfm.signals.push(signal);
-        pfm.dimensions[signal.dimension] = updateDimension(
-          pfm.dimensions[signal.dimension],
-          signal.score,
-          now
-        );
+        await store.reputation.addSignal(delegateSlug, signal, { now });
       }
+      return true;
+    },
+    { mutate: true, sections: ["reputation"] }
+  );
 
-      const profileContent = serializeWorkspaceFile(profile);
-      await atomicWriteFile(profile.filePath, profileContent);
-    });
+  if (repUpdated) {
     console.log(`Updated reputation/${delegateSlug}.md — reliability: ${weightedScore}`);
-  } catch {
-    // No existing profile — warn but still complete
+  } else {
     console.log(
       `Note: No reputation profile for ${delegateSlug}. Create one with 'awp reputation signal ${delegateSlug} --agent-did ${fm.delegate} --agent-name <name> ...' to track signals.`
     );

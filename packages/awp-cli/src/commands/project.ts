@@ -1,19 +1,15 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { AWP_VERSION, CDP_VERSION, PROJECTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
 import type { ProjectFrontmatter } from "@agent-workspace/core";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import {
   validateSlug,
-  slugToProjectPath,
   loadProject,
   listProjects,
+  saveProject,
   listTasks,
   computeProjectCounts,
 } from "../lib/project.js";
 import { getAgentDid } from "../lib/artifact.js";
-import { mkdir } from "node:fs/promises";
 
 /**
  * awp project create <slug>
@@ -65,10 +61,7 @@ export async function projectCreateCommand(
     `Project created ${now.split("T")[0]}.\n\n` +
     `## Goals\n\n- \n\n## Notes\n\n- `;
 
-  await mkdir(join(root, PROJECTS_DIR), { recursive: true });
-  const filePath = slugToProjectPath(root, slug);
-  const content = serializeWorkspaceFile({ frontmatter: fm, body, filePath });
-  await writeFile(filePath, content, "utf-8");
+  await saveProject(root, slug, { frontmatter: fm, body });
   console.log(`Created projects/${slug}.md (status: active)`);
 }
 
@@ -193,8 +186,7 @@ export async function projectCloseCommand(slug: string): Promise<void> {
   project.frontmatter.completedCount = counts.completedCount;
   project.frontmatter.status = "completed";
 
-  const content = serializeWorkspaceFile(project);
-  await writeFile(project.filePath, content, "utf-8");
+  await saveProject(root, slug, project);
 
   const incomplete = counts.taskCount - counts.completedCount;
   console.log(`Closed projects/${slug}.md`);

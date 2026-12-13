@@ -1,4 +1,4 @@
-import { writeFile, access } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { AWP_VERSION, OGP_VERSION } from "@agent-workspace/core";
 import type {
   OrganizationFrontmatter,
@@ -22,7 +22,6 @@ import {
   checkMemberGates,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import { getAgentDid } from "../lib/artifact.js";
 import { loadProfile } from "../lib/reputation.js";
 import {
@@ -31,6 +30,7 @@ import {
   orgIdToSlug,
   loadOrganization,
   listOrganizations,
+  saveOrganization,
   ensureOrganizationsDir,
 } from "../lib/organization.js";
 
@@ -188,15 +188,16 @@ export async function orgCreateCommand(
     `- **Accountable agent:** ${accountableAgent}\n` +
     `- **Human owner:** ${humanOwner}\n`;
 
-  await writeFile(filePath, serializeWorkspaceFile({ frontmatter: fm, body, filePath }), "utf-8");
+  await saveOrganization(root, slug, { frontmatter: fm, body });
 
   // Keep the parent's denormalized children[] in sync.
   if (parentId) {
     try {
-      const parent = await loadOrganization(root, orgIdToSlug(parentId));
+      const parentSlug = orgIdToSlug(parentId);
+      const parent = await loadOrganization(root, parentSlug);
       if (!parent.frontmatter.children.includes(fm.id)) {
         parent.frontmatter.children.push(fm.id);
-        await writeFile(parent.filePath, serializeWorkspaceFile(parent), "utf-8");
+        await saveOrganization(root, parentSlug, parent);
       }
     } catch {
       console.log(`Note: could not update parent "${parentId}" children[].`);
@@ -413,7 +414,7 @@ export async function orgUpdateCommand(
     return;
   }
 
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`Updated organization "${slug}": ${changes.join(", ")}`);
 }
 
@@ -463,7 +464,7 @@ export async function orgMemberAddCommand(
   if (Object.keys(minReputation).length > 0) member.minReputation = minReputation;
 
   org.frontmatter.members.push(member);
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
 
   console.log(`Added member ${repSlug} (${member.role}) to organization "${slug}"`);
 
@@ -503,7 +504,7 @@ export async function orgMemberRemoveCommand(slug: string, did: string): Promise
     process.exit(1);
   }
 
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`Removed member ${did} from organization "${slug}"`);
 }
 
@@ -548,7 +549,7 @@ export async function orgCapabilityGrantCommand(
   if (options.approver) capability.approver = options.approver;
 
   org.frontmatter.capabilities.push(capability);
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
 
   console.log(
     `Granted capability "${name}" to "${slug}"` +
@@ -577,7 +578,7 @@ export async function orgCapabilityRevokeCommand(slug: string, name: string): Pr
     process.exit(1);
   }
 
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`Revoked capability "${name}" from organization "${slug}"`);
 }
 
@@ -687,7 +688,7 @@ export async function orgBudgetSetCommand(
       : {}),
   };
 
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(
     `Set budget for "${slug}": allocation ${JSON.stringify(org.frontmatter.budget.allocation)}, ` +
       `consumption ${JSON.stringify(org.frontmatter.budget.consumption)}`,
@@ -742,7 +743,7 @@ export async function orgAuthoritySetCommand(
   if (recruit !== undefined) authority.canRecruit = recruit;
 
   org.frontmatter.spawnAuthority = authority;
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`Set spawn authority for "${slug}": ${JSON.stringify(authority)}`);
 }
 
@@ -785,7 +786,7 @@ export async function orgEscalationSetCommand(
   if (auto !== undefined) escalation.autoEscalateIrreversible = auto;
 
   org.frontmatter.escalation = escalation;
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`Set escalation config for "${slug}": ${JSON.stringify(escalation)}`);
 }
 
@@ -836,7 +837,7 @@ export async function orgKpiSetCommand(
   next.push(kpi);
   org.frontmatter.kpis = next;
 
-  await writeFile(org.filePath, serializeWorkspaceFile(org), "utf-8");
+  await saveOrganization(root, slug, org);
   console.log(`${existing ? "Updated" : "Added"} KPI "${name}" on organization "${slug}"`);
 }
 

@@ -5,23 +5,10 @@
  * for OpenAI's function calling API.
  */
 
-import { readFile, readdir, mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import {
-  AWP_VERSION,
-  SMP_VERSION,
-  ARTIFACTS_DIR,
-  CONTRACTS_DIR,
-  REPUTATION_DIR,
-} from "@agent-workspace/core";
-import {
-  getAgentDid,
-  atomicWriteFile,
-  withFileLock,
-  stripUndefined,
-  parseDocument,
-  stringifyDocument,
-} from "@agent-workspace/utils";
+import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
+import type { ArtifactFrontmatter } from "@agent-workspace/core";
+import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
+import { getAgentDid, stripUndefined } from "@agent-workspace/utils";
 import type { ToolDefinition } from "./types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -247,37 +234,39 @@ export async function executeToolCall(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tool Implementations
+// Tool Implementations (backed by @agent-workspace/store)
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function executeArtifactRead(
   workspace: string,
   slug: string
 ): Promise<{ result: string; isError?: boolean }> {
-  const path = join(workspace, ARTIFACTS_DIR, `${slug}.md`);
-  try {
-    const raw = await readFile(path, "utf-8");
-    const { data, content } = parseDocument(raw);
-    return {
-      result: JSON.stringify(
-        {
-          frontmatter: {
-            title: data.title,
-            version: data.version,
-            confidence: data.confidence,
-            tags: data.tags,
-            authors: data.authors,
-            lastModified: data.lastModified,
-          },
-          body: content.trim(),
-        },
-        null,
-        2
-      ),
-    };
-  } catch {
+  const rec = await withWorkspaceStore(
+    workspace,
+    (store) => store.artifacts.get(slug),
+    { sections: ["artifacts"] }
+  );
+  if (!rec) {
     return { result: `Artifact "${slug}" not found.`, isError: true };
   }
+  const data = rec.frontmatter;
+  return {
+    result: JSON.stringify(
+      {
+        frontmatter: {
+          title: data.title,
+          version: data.version,
+          confidence: data.confidence,
+          tags: data.tags,
+          authors: data.authors,
+          lastModified: data.lastModified,
+        },
+        body: rec.body.trim(),
+      },
+      null,
+      2
+    ),
+  };
 }
 
 async function executeArtifactWrite(
@@ -291,61 +280,52 @@ async function executeArtifactWrite(
   }
 ): Promise<{ result: string }> {
   const { slug, title, content: bodyContent, confidence, message } = params;
-  const artifactsDir = join(workspace, ARTIFACTS_DIR);
-  await mkdir(artifactsDir, { recursive: true });
-
-  const filePath = join(artifactsDir, `${slug}.md`);
   const did = await getAgentDid(workspace);
   const now = new Date().toISOString();
 
-  return withFileLock(filePath, async () => {
-    let fileData: { data: Record<string, unknown>; content: string };
-    let version: number;
-    let isNew = false;
+  const { isNew, version } = await withWorkspaceStore(
+    workspace,
+    async (store) => {
+      const existing = await store.artifacts.get(slug);
+      let nextVersion = 1;
+      let created = false;
+      let frontmatter: ArtifactFrontmatter;
 
-    try {
-      const raw = await readFile(filePath, "utf-8");
-      fileData = parseDocument(raw);
+      if (existing) {
+        const fm = { ...existing.frontmatter };
+        nextVersion = (fm.version || 1) + 1;
+        fm.version = nextVersion;
+        fm.lastModified = now;
+        fm.modifiedBy = did;
+        if (confidence !== undefined) fm.confidence = confidence;
+        if (title) fm.title = title;
 
-      // Update existing
-      fileData.data.version = ((fileData.data.version as number) || 1) + 1;
-      version = fileData.data.version as number;
-      fileData.data.lastModified = now;
-      fileData.data.modifiedBy = did;
-      fileData.content = `\n${bodyContent}\n`;
+        const authors = [...(fm.authors ?? [])];
+        if (!authors.includes(did)) authors.push(did);
+        fm.authors = authors;
 
-      if (confidence !== undefined) fileData.data.confidence = confidence;
-      if (title) fileData.data.title = title;
+        const provenance = [...(fm.provenance ?? [])];
+        provenance.push(
+          stripUndefined({
+            agent: did,
+            action: "updated",
+            timestamp: now,
+            message,
+            confidence,
+          }) as NonNullable<ArtifactFrontmatter["provenance"]>[number]
+        );
+        fm.provenance = provenance;
+        frontmatter = stripUndefined(fm) as ArtifactFrontmatter;
+      } else {
+        created = true;
+        const artifactTitle =
+          title ||
+          slug
+            .split("-")
+            .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+            .join(" ");
 
-      // Add author if new
-      const authors = fileData.data.authors as string[] | undefined;
-      if (!authors?.includes(did)) {
-        if (!fileData.data.authors) fileData.data.authors = [];
-        (fileData.data.authors as string[]).push(did);
-      }
-
-      // Append provenance
-      if (!fileData.data.provenance) fileData.data.provenance = [];
-      (fileData.data.provenance as unknown[]).push({
-        agent: did,
-        action: "updated",
-        timestamp: now,
-        message,
-        confidence,
-      });
-    } catch {
-      // Create new
-      isNew = true;
-      version = 1;
-      const artifactTitle =
-        title ||
-        slug
-          .split("-")
-          .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(" ");
-
-      fileData = {
-        data: {
+        frontmatter = stripUndefined({
           awp: AWP_VERSION,
           smp: SMP_VERSION,
           type: "knowledge-artifact",
@@ -358,61 +338,52 @@ async function executeArtifactWrite(
           lastModified: now,
           modifiedBy: did,
           provenance: [
-            {
+            stripUndefined({
               agent: did,
               action: "created",
               timestamp: now,
               message,
-            },
+            }),
           ],
-        },
-        content: `\n${bodyContent}\n`,
-      };
-    }
+        }) as ArtifactFrontmatter;
+      }
 
-    const output = stringifyDocument(fileData.content, stripUndefined(fileData.data) as Record<string, unknown>);
-    await atomicWriteFile(filePath, output);
+      await store.artifacts.upsert({
+        slug,
+        frontmatter,
+        body: `\n${bodyContent}\n`,
+        scope: existing?.scope,
+        channel: existing?.channel,
+        ttlExpiresAt: existing?.ttlExpiresAt,
+        retracted: existing?.retracted,
+        retractedReason: existing?.retractedReason,
+        envelope: existing?.envelope,
+        updatedAt: now,
+      });
 
-    return {
-      result: `${isNew ? "Created" : "Updated"} artifacts/${slug}.md (version ${version})`,
-    };
-  });
+      return { isNew: created, version: nextVersion };
+    },
+    { mutate: true, sections: ["artifacts"] }
+  );
+
+  return {
+    result: `${isNew ? "Created" : "Updated"} artifacts/${slug}.md (version ${version})`,
+  };
 }
 
 async function executeArtifactList(workspace: string, tag?: string): Promise<{ result: string }> {
-  const artifactsDir = join(workspace, ARTIFACTS_DIR);
+  const records = await withWorkspaceStore(
+    workspace,
+    (store) => store.artifacts.list(tag ? { tag } : undefined),
+    { sections: ["artifacts"] }
+  );
 
-  let files: string[];
-  try {
-    files = await readdir(artifactsDir);
-  } catch {
-    return { result: JSON.stringify({ artifacts: [] }, null, 2) };
-  }
-
-  const mdFiles = files.filter((f) => f.endsWith(".md")).sort();
-  const artifacts: Record<string, unknown>[] = [];
-
-  for (const f of mdFiles) {
-    try {
-      const raw = await readFile(join(artifactsDir, f), "utf-8");
-      const { data } = parseDocument(raw);
-      if (data.type !== "knowledge-artifact") continue;
-
-      const dataTags = data.tags as string[] | undefined;
-      if (tag && !dataTags?.some((t: string) => t.toLowerCase() === tag.toLowerCase())) {
-        continue;
-      }
-
-      artifacts.push({
-        slug: f.replace(/\.md$/, ""),
-        title: data.title,
-        version: data.version,
-        confidence: data.confidence,
-      });
-    } catch {
-      // Skip
-    }
-  }
+  const artifacts = records.map((rec) => ({
+    slug: rec.slug,
+    title: rec.frontmatter.title,
+    version: rec.frontmatter.version,
+    confidence: rec.frontmatter.confidence,
+  }));
 
   return { result: JSON.stringify({ artifacts }, null, 2) };
 }
@@ -421,31 +392,34 @@ async function executeContractAccept(
   workspace: string,
   slug: string
 ): Promise<{ result: string; isError?: boolean }> {
-  const contractPath = join(workspace, CONTRACTS_DIR, `${slug}.md`);
-
-  try {
-    return await withFileLock(contractPath, async () => {
-      const raw = await readFile(contractPath, "utf-8");
-      const { data, content } = parseDocument(raw);
-
-      if (data.status !== "active") {
+  return withWorkspaceStore(
+    workspace,
+    async (store) => {
+      const rec = await store.contracts.get(slug);
+      if (!rec) {
+        return { result: `Contract "${slug}" not found`, isError: true };
+      }
+      if (rec.frontmatter.status !== "active") {
         return {
-          result: `Contract "${slug}" is not active (status: ${data.status})`,
+          result: `Contract "${slug}" is not active (status: ${rec.frontmatter.status})`,
           isError: true,
         };
       }
 
-      data.status = "in-progress";
-      data.acceptedAt = new Date().toISOString();
-
-      const output = stringifyDocument(content, data);
-      await atomicWriteFile(contractPath, output);
-
+      const now = new Date().toISOString();
+      await store.contracts.upsert({
+        ...rec,
+        frontmatter: {
+          ...rec.frontmatter,
+          status: "in-progress" as ContractStatus,
+          acceptedAt: now,
+        },
+        updatedAt: now,
+      });
       return { result: `Accepted contract "${slug}" — now in-progress` };
-    });
-  } catch {
-    return { result: `Contract "${slug}" not found`, isError: true };
-  }
+    },
+    { mutate: true, sections: ["contracts"] }
+  );
 }
 
 async function executeContractComplete(
@@ -453,51 +427,55 @@ async function executeContractComplete(
   params: { slug: string; outputSlug?: string; message?: string }
 ): Promise<{ result: string; isError?: boolean }> {
   const { slug, outputSlug, message } = params;
-  const contractPath = join(workspace, CONTRACTS_DIR, `${slug}.md`);
+  return withWorkspaceStore(
+    workspace,
+    async (store) => {
+      const rec = await store.contracts.get(slug);
+      if (!rec) {
+        return { result: `Contract "${slug}" not found`, isError: true };
+      }
 
-  try {
-    return await withFileLock(contractPath, async () => {
-      const raw = await readFile(contractPath, "utf-8");
-      const { data, content } = parseDocument(raw);
-
-      data.status = "completed";
-      data.completedAt = new Date().toISOString();
-      if (outputSlug) data.outputSlug = outputSlug;
-      if (message) data.completionMessage = message;
-
-      const output = stringifyDocument(content, data);
-      await atomicWriteFile(contractPath, output);
-
+      const now = new Date().toISOString();
+      await store.contracts.upsert({
+        ...rec,
+        frontmatter: {
+          ...rec.frontmatter,
+          status: "completed" as ContractStatus,
+          completedAt: now,
+          ...(outputSlug ? { outputSlug } : {}),
+          ...(message ? { completionMessage: message } : {}),
+        },
+        updatedAt: now,
+      });
       return { result: `Completed contract "${slug}"` };
-    });
-  } catch {
-    return { result: `Contract "${slug}" not found`, isError: true };
-  }
+    },
+    { mutate: true, sections: ["contracts"] }
+  );
 }
 
 async function executeReputationQuery(
   workspace: string,
   slug: string
 ): Promise<{ result: string; isError?: boolean }> {
-  const repPath = join(workspace, REPUTATION_DIR, `${slug}.md`);
-
-  try {
-    const raw = await readFile(repPath, "utf-8");
-    const { data } = parseDocument(raw);
-
-    return {
-      result: JSON.stringify(
-        {
-          agentDid: data.agentDid,
-          agentName: data.agentName,
-          dimensions: data.dimensions,
-          lastUpdated: data.lastUpdated,
-        },
-        null,
-        2
-      ),
-    };
-  } catch {
+  const rec = await withWorkspaceStore(
+    workspace,
+    (store) => store.reputation.get(slug),
+    { sections: ["reputation"] }
+  );
+  if (!rec) {
     return { result: `Reputation profile "${slug}" not found`, isError: true };
   }
+
+  return {
+    result: JSON.stringify(
+      {
+        agentDid: rec.frontmatter.agentDid,
+        agentName: rec.frontmatter.agentName,
+        dimensions: rec.frontmatter.dimensions,
+        lastUpdated: rec.frontmatter.lastUpdated,
+      },
+      null,
+      2
+    ),
+  };
 }

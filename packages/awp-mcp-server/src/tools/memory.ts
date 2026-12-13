@@ -1,12 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
 import { AWP_VERSION, MEMORY_DIR } from "@agent-workspace/core";
-import { getWorkspaceRoot, parseDocument, stringifyDocument } from "@agent-workspace/utils";
+import { withWorkspaceStore } from "@agent-workspace/store";
+import { getWorkspaceRoot } from "@agent-workspace/utils";
 
 /**
- * Register memory-related tools: read_memory, write_memory
+ * Register memory-related tools: read_memory, write_memory.
+ * Backed by `@agent-workspace/store`.
  */
 export function registerMemoryTools(server: McpServer): void {
   // --- Tool: awp_read_memory ---
@@ -26,75 +26,74 @@ export function registerMemoryTools(server: McpServer): void {
       const root = getWorkspaceRoot();
 
       if (target === "longterm") {
-        const path = join(root, "MEMORY.md");
-        try {
-          const raw = await readFile(path, "utf-8");
-          const { data, content } = parseDocument(raw);
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({ frontmatter: data, body: content.trim() }, null, 2),
-              },
-            ],
-          };
-        } catch {
+        const doc = await withWorkspaceStore(
+          root,
+          (store) => store.documents.get("MEMORY.md"),
+          { sections: ["documents"] }
+        );
+        if (!doc) {
           return {
             content: [{ type: "text" as const, text: "No long-term memory file exists yet." }],
           };
         }
-      }
-
-      if (target === "recent") {
-        const memDir = join(root, MEMORY_DIR);
-        try {
-          const files = await readdir(memDir);
-          const mdFiles = files
-            .filter((f) => f.endsWith(".md"))
-            .sort()
-            .reverse()
-            .slice(0, 3);
-
-          const results: string[] = [];
-          for (const f of mdFiles) {
-            const raw = await readFile(join(memDir, f), "utf-8");
-            const { data, content } = parseDocument(raw);
-            results.push(`--- ${f} ---\n${JSON.stringify(data, null, 2)}\n${content.trim()}`);
-          }
-
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: results.length ? results.join("\n\n") : "No recent memory entries.",
-              },
-            ],
-          };
-        } catch {
-          return {
-            content: [{ type: "text" as const, text: "No memory directory found." }],
-          };
-        }
-      }
-
-      // Specific date
-      const path = join(root, MEMORY_DIR, `${target}.md`);
-      try {
-        const raw = await readFile(path, "utf-8");
-        const { data, content } = parseDocument(raw);
         return {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify({ frontmatter: data, body: content.trim() }, null, 2),
+              text: JSON.stringify(
+                { frontmatter: doc.frontmatter, body: doc.body.trim() },
+                null,
+                2
+              ),
             },
           ],
         };
-      } catch {
+      }
+
+      if (target === "recent") {
+        const docs = await withWorkspaceStore(
+          root,
+          (store) => store.documents.list(`${MEMORY_DIR}/`),
+          { sections: ["memory"] }
+        );
+        const recent = [...docs]
+          .sort((a, b) => b.key.localeCompare(a.key))
+          .slice(0, 3);
+
+        const results = recent.map((doc) => {
+          const filename = doc.key.slice(`${MEMORY_DIR}/`.length);
+          return `--- ${filename} ---\n${JSON.stringify(doc.frontmatter, null, 2)}\n${doc.body.trim()}`;
+        });
+
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: results.length ? results.join("\n\n") : "No recent memory entries.",
+            },
+          ],
+        };
+      }
+
+      // Specific date
+      const doc = await withWorkspaceStore(
+        root,
+        (store) => store.documents.get(`${MEMORY_DIR}/${target}.md`),
+        { sections: ["memory"] }
+      );
+      if (!doc) {
         return {
           content: [{ type: "text" as const, text: `No memory entry for ${target}.` }],
         };
       }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ frontmatter: doc.frontmatter, body: doc.body.trim() }, null, 2),
+          },
+        ],
+      };
     }
   );
 
@@ -111,12 +110,10 @@ export function registerMemoryTools(server: McpServer): void {
     },
     async ({ content: entryContent, tags }) => {
       const root = getWorkspaceRoot();
-      const memDir = join(root, MEMORY_DIR);
-      await mkdir(memDir, { recursive: true });
-
-      const date = new Date().toISOString().split("T")[0];
-      const time = new Date().toTimeString().slice(0, 5);
-      const filePath = join(memDir, `${date}.md`);
+      const now = new Date();
+      const date = now.toISOString().split("T")[0];
+      const time = now.toTimeString().slice(0, 5);
+      const key = `${MEMORY_DIR}/${date}.md`;
 
       const entry: { time: string; content: string; tags?: string[] } = {
         time,
@@ -124,30 +121,41 @@ export function registerMemoryTools(server: McpServer): void {
       };
       if (tags?.length) entry.tags = tags;
 
-      let fileData: { data: Record<string, unknown>; content: string };
+      await withWorkspaceStore(
+        root,
+        async (store) => {
+          const existing = await store.documents.get(key);
+          const tagStr = tags?.length ? ` [${tags.join(", ")}]` : "";
+          const line = `- **${time}** — ${entryContent}${tagStr}\n`;
 
-      try {
-        const raw = await readFile(filePath, "utf-8");
-        fileData = parseDocument(raw);
-        if (!fileData.data.entries) fileData.data.entries = [];
-        (fileData.data.entries as unknown[]).push(entry);
-      } catch {
-        fileData = {
-          data: {
-            awp: AWP_VERSION,
-            type: "memory-daily",
-            date,
-            entries: [entry],
-          },
-          content: `\n# ${date}\n\n`,
-        };
-      }
-
-      const tagStr = tags?.length ? ` [${tags.join(", ")}]` : "";
-      fileData.content += `- **${time}** — ${entryContent}${tagStr}\n`;
-
-      const output = stringifyDocument(fileData.content, fileData.data);
-      await writeFile(filePath, output, "utf-8");
+          if (existing) {
+            const entries = Array.isArray(existing.frontmatter.entries)
+              ? [...existing.frontmatter.entries, entry]
+              : [entry];
+            await store.documents.upsert({
+              key,
+              docType: "memory-daily",
+              frontmatter: { ...existing.frontmatter, entries },
+              body: existing.body + line,
+              updatedAt: now.toISOString(),
+            });
+          } else {
+            await store.documents.upsert({
+              key,
+              docType: "memory-daily",
+              frontmatter: {
+                awp: AWP_VERSION,
+                type: "memory-daily",
+                date,
+                entries: [entry],
+              },
+              body: `\n# ${date}\n\n${line}`,
+              updatedAt: now.toISOString(),
+            });
+          }
+        },
+        { mutate: true, sections: ["memory"] }
+      );
 
       return {
         content: [

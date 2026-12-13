@@ -1,4 +1,3 @@
-import { writeFile } from "node:fs/promises";
 import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
 import type { TaskFrontmatter } from "@agent-workspace/core";
 import {
@@ -10,14 +9,13 @@ import {
   suggestValidValue,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import { serializeWorkspaceFile } from "../lib/frontmatter.js";
 import {
   validateSlug,
-  slugToTaskPath,
   loadProject,
+  saveProject,
   loadTask,
   listTasks,
-  ensureTaskDir,
+  saveTask,
   computeProjectCounts,
   checkReputationGates,
 } from "../lib/project.js";
@@ -89,17 +87,13 @@ export async function taskCreateCommand(
 
   const body = `# ${title}\n\n` + `## Acceptance Criteria\n\n- \n\n## Notes\n\n- `;
 
-  await ensureTaskDir(root, projectSlug);
-  const filePath = slugToTaskPath(root, projectSlug, taskSlug);
-  const content = serializeWorkspaceFile({ frontmatter: fm, body, filePath });
-  await writeFile(filePath, content, "utf-8");
+  await saveTask(root, projectSlug, taskSlug, { frontmatter: fm, body });
 
   // Update project task count
   const counts = await computeProjectCounts(root, projectSlug);
   project.frontmatter.taskCount = counts.taskCount;
   project.frontmatter.completedCount = counts.completedCount;
-  const projContent = serializeWorkspaceFile(project);
-  await writeFile(project.filePath, projContent, "utf-8");
+  await saveProject(root, projectSlug, project);
 
   console.log(`Created projects/${projectSlug}/tasks/${taskSlug}.md (${priority}, ${fm.status})`);
 
@@ -254,8 +248,7 @@ export async function taskUpdateCommand(
     return;
   }
 
-  const content = serializeWorkspaceFile(task);
-  await writeFile(task.filePath, content, "utf-8");
+  await saveTask(root, projectSlug, taskSlug, task);
 
   // Update project counts if status changed
   if (options.status) {
@@ -264,8 +257,7 @@ export async function taskUpdateCommand(
       const counts = await computeProjectCounts(root, projectSlug);
       project.frontmatter.taskCount = counts.taskCount;
       project.frontmatter.completedCount = counts.completedCount;
-      const projContent = serializeWorkspaceFile(project);
-      await writeFile(project.filePath, projContent, "utf-8");
+      await saveProject(root, projectSlug, project);
     } catch {
       // Project update failed — non-fatal
     }

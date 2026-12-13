@@ -1,80 +1,95 @@
-import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { CONTRACTS_DIR } from "@agent-workspace/core";
 import type {
   DelegationContractFrontmatter,
   ReputationSignal,
+  WorkspaceFile,
 } from "@agent-workspace/core";
-import { parseWorkspaceFile } from "./frontmatter.js";
-import type { WorkspaceFile } from "@agent-workspace/core";
+import { withWorkspaceStore, type ContractFrontmatterRecord } from "@agent-workspace/store";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 /**
- * Validate a contract slug
+ * Validate a contract slug.
  */
 export function validateSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
 }
 
 /**
- * Get the file path for a contract slug
+ * Get the file path for a contract slug.
  */
-export function slugToContractPath(
-  workspaceRoot: string,
-  slug: string
-): string {
+export function slugToContractPath(workspaceRoot: string, slug: string): string {
   return join(workspaceRoot, CONTRACTS_DIR, `${slug}.md`);
 }
 
 /**
- * Load a contract by slug
+ * Load a contract by slug through `SocietyStore`.
  */
 export async function loadContract(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<DelegationContractFrontmatter>> {
-  const filePath = slugToContractPath(workspaceRoot, slug);
-  return parseWorkspaceFile<DelegationContractFrontmatter>(filePath);
+  const rec = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.contracts.get(slug),
+    { sections: ["contracts"] }
+  );
+  if (!rec) {
+    throw new Error(`Contract "${slug}" not found`);
+  }
+  return {
+    frontmatter: rec.frontmatter as unknown as DelegationContractFrontmatter,
+    body: rec.body,
+    filePath: slugToContractPath(workspaceRoot, slug),
+  };
 }
 
 /**
- * List all contracts in the workspace
+ * List all contracts in the workspace through `SocietyStore`.
  */
 export async function listContracts(
   workspaceRoot: string
 ): Promise<WorkspaceFile<DelegationContractFrontmatter>[]> {
-  const contractsDir = join(workspaceRoot, CONTRACTS_DIR);
-  let files: string[];
-  try {
-    files = await readdir(contractsDir);
-  } catch {
-    return [];
-  }
+  const records = await withWorkspaceStore(
+    workspaceRoot,
+    (store) => store.contracts.list(),
+    { sections: ["contracts"] }
+  );
+  return records.map((rec) => ({
+    frontmatter: rec.frontmatter as unknown as DelegationContractFrontmatter,
+    body: rec.body,
+    filePath: slugToContractPath(workspaceRoot, rec.slug),
+  }));
+}
 
-  const mdFiles = files.filter((f) => f.endsWith(".md")).sort();
-  const contracts: WorkspaceFile<DelegationContractFrontmatter>[] = [];
-
-  for (const f of mdFiles) {
-    try {
-      const parsed =
-        await parseWorkspaceFile<DelegationContractFrontmatter>(
-          join(contractsDir, f)
-        );
-      if (parsed.frontmatter.type === "delegation-contract") {
-        contracts.push(parsed);
-      }
-    } catch {
-      // Skip unparseable files
-    }
-  }
-
-  return contracts;
+/**
+ * Persist a contract through `SocietyStore`.
+ */
+export async function saveContract(
+  workspaceRoot: string,
+  slug: string,
+  file: Pick<WorkspaceFile<DelegationContractFrontmatter>, "frontmatter" | "body">
+): Promise<void> {
+  const now = new Date().toISOString();
+  await withWorkspaceStore(
+    workspaceRoot,
+    async (store) => {
+      const existing = await store.contracts.get(slug);
+      await store.contracts.upsert({
+        slug,
+        frontmatter: file.frontmatter as unknown as ContractFrontmatterRecord,
+        body: file.body,
+        societyId: existing?.societyId,
+        updatedAt: now,
+      });
+    },
+    { mutate: true, sections: ["contracts"] }
+  );
 }
 
 /**
  * Evaluate a contract: compute weighted score and generate reputation signals.
- * Returns the weighted score and the generated signals.
  */
 export function evaluateContract(
   contract: DelegationContractFrontmatter,
@@ -84,7 +99,6 @@ export function evaluateContract(
 ): { weightedScore: number; signals: ReputationSignal[] } {
   const { criteria } = contract.evaluation;
 
-  // Compute weighted score
   let weightedScore = 0;
   for (const [criterion, weight] of Object.entries(criteria)) {
     const score = scores[criterion];
@@ -98,7 +112,6 @@ export function evaluateContract(
   const timestamp = now.toISOString();
   const evidence = contract.id;
 
-  // Generate reputation signals
   const signals: ReputationSignal[] = [
     {
       source: evaluatorDid,

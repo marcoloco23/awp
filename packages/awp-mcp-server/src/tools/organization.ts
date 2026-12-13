@@ -1,13 +1,19 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFile, writeFile, readdir, mkdir, access } from "node:fs/promises";
-import { join } from "node:path";
 import * as z from "zod";
-import { AWP_VERSION, OGP_VERSION, ORGANIZATIONS_DIR, MANIFEST_PATH } from "@agent-workspace/core";
-import type { OrganizationFrontmatter, OrgKind } from "@agent-workspace/core";
+import { AWP_VERSION, OGP_VERSION } from "@agent-workspace/core";
+import type {
+  OrgBudget,
+  OrgCapability,
+  OrgEscalation,
+  OrgKind,
+  OrgKPI,
+  OrgMember,
+  OrgSpawnAuthority,
+  OrganizationFrontmatter,
+} from "@agent-workspace/core";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   getWorkspaceRoot,
-  parseDocument,
-  stringifyDocument,
   buildOrgTree,
   resolveCapabilities,
   rollupBudget,
@@ -19,8 +25,6 @@ import {
   validateOrgStructure,
 } from "@agent-workspace/utils";
 
-type Json = Record<string, unknown>;
-
 function ok(text: string): { content: Array<{ type: "text"; text: string }> } {
   return { content: [{ type: "text" as const, text }] };
 }
@@ -30,53 +34,6 @@ function err(text: string): {
   isError: true;
 } {
   return { content: [{ type: "text" as const, text }], isError: true };
-}
-
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Load every organization unit in the workspace. */
-async function loadAllOrganizations(root: string): Promise<OrganizationFrontmatter[]> {
-  const orgsDir = join(root, ORGANIZATIONS_DIR);
-  const orgs: OrganizationFrontmatter[] = [];
-
-  let files: string[];
-  try {
-    files = await readdir(orgsDir);
-  } catch {
-    return orgs;
-  }
-
-  for (const f of files.filter((f) => f.endsWith(".md")).sort()) {
-    try {
-      const raw = await readFile(join(orgsDir, f), "utf-8");
-      const { data } = parseDocument(raw);
-      if (data.type === "organization") {
-        orgs.push(data as unknown as OrganizationFrontmatter);
-      }
-    } catch {
-      /* skip unparseable */
-    }
-  }
-
-  return orgs;
-}
-
-/** Read the workspace agent DID from the manifest, if available. */
-async function getManifestAgentDid(root: string): Promise<string> {
-  try {
-    const raw = await readFile(join(root, MANIFEST_PATH), "utf-8");
-    const manifest = JSON.parse(raw) as { agent?: { did?: string } };
-    return manifest.agent?.did ?? "did:awp:unknown";
-  } catch {
-    return "did:awp:unknown";
-  }
 }
 
 interface OrgTreeJson {
@@ -90,7 +47,7 @@ interface OrgTreeJson {
 function toTreeJson(
   tree: ReturnType<typeof buildOrgTree>,
   orgId: string,
-  visited: Set<string> = new Set(),
+  visited: Set<string> = new Set()
 ): OrgTreeJson | null {
   const org = tree.byId.get(orgId);
   if (!org || visited.has(orgId)) return null;
@@ -107,7 +64,7 @@ function toTreeJson(
 }
 
 /**
- * Register organization (OGP) tools.
+ * Register organization (OGP) tools backed by `@agent-workspace/store`.
  */
 export function registerOrganizationTools(server: McpServer): void {
   // --- awp_org_create ---
@@ -134,86 +91,93 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, name, kind, mission, parent, accountableAgent, humanOwner }) => {
       const root = getWorkspaceRoot();
-      const orgsDir = join(root, ORGANIZATIONS_DIR);
-      await mkdir(orgsDir, { recursive: true });
-
-      const filePath = join(orgsDir, `${slug}.md`);
-      if (await fileExists(filePath)) {
-        return err(`Organization "${slug}" already exists.`);
-      }
-
       const parentId = parent ? `org:${parent}` : null;
-      const warnings: string[] = [];
 
-      if (parentId) {
-        const orgs = await loadAllOrganizations(root);
-        const tree = buildOrgTree(orgs);
-        if (!tree.byId.has(parentId)) {
-          return err(`Parent organization "${parentId}" not found.`);
-        }
-        const check = canSpawnChild(tree, parentId, kind as OrgKind);
-        if (!check.allowed) warnings.push(...check.reasons);
-      }
-
-      const now = new Date().toISOString();
-      const orgName =
-        name ||
-        slug
-          .split("-")
-          .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(" ");
-
-      const data: Json = {
-        awp: AWP_VERSION,
-        ogp: OGP_VERSION,
-        type: "organization",
-        id: `org:${slug}`,
-        name: orgName,
-        kind,
-        mission,
-        status: "forming",
-        created: now,
-        parent: parentId,
-        children: [],
-        accountableAgent: accountableAgent || (await getManifestAgentDid(root)),
-        humanOwner: humanOwner || "user:owner",
-        members: [],
-        capabilities: [],
-      };
-
-      const body = `\n# ${orgName}\n\n${mission}\n`;
-      await writeFile(filePath, stringifyDocument(body, data), "utf-8");
-
-      // Keep the parent's denormalized children[] in sync.
-      if (parentId) {
-        const parentPath = join(orgsDir, `${parent}.md`);
-        try {
-          const raw = await readFile(parentPath, "utf-8");
-          const parsed = parseDocument(raw);
-          const children = (parsed.data.children as string[]) ?? [];
-          if (!children.includes(`org:${slug}`)) {
-            children.push(`org:${slug}`);
-            parsed.data.children = children;
-            await writeFile(parentPath, stringifyDocument(parsed.content, parsed.data), "utf-8");
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          if (await store.orgs.get(slug)) {
+            return { error: `Organization "${slug}" already exists.` };
           }
-        } catch {
-          warnings.push(`Could not update parent "${parentId}" children[].`);
-        }
-      }
 
-      return ok(
-        JSON.stringify(
-          {
-            created: `organizations/${slug}.md`,
+          const warnings: string[] = [];
+          const existingOrgs = await store.orgs.list();
+          if (parentId) {
+            const tree = buildOrgTree(existingOrgs.map((o) => o.frontmatter));
+            if (!tree.byId.has(parentId)) {
+              return { error: `Parent organization "${parentId}" not found.` };
+            }
+            const check = canSpawnChild(tree, parentId, kind as OrgKind);
+            if (!check.allowed) warnings.push(...check.reasons);
+          }
+
+          const manifest = await store.getManifest();
+          const defaultDid = manifest?.agent?.did ?? "did:awp:unknown";
+          const now = new Date().toISOString();
+          const orgName =
+            name ||
+            slug
+              .split("-")
+              .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+              .join(" ");
+
+          const frontmatter: OrganizationFrontmatter = {
+            awp: AWP_VERSION,
+            ogp: OGP_VERSION,
+            type: "organization",
+            id: `org:${slug}`,
+            name: orgName,
             kind,
+            mission,
             status: "forming",
-            spawnWarnings: warnings,
-          },
-          null,
-          2,
-        ),
+            created: now,
+            parent: parentId,
+            children: [],
+            accountableAgent: accountableAgent || defaultDid,
+            humanOwner: humanOwner || "user:owner",
+            members: [],
+            capabilities: [],
+          };
+
+          await store.orgs.upsert({
+            slug,
+            frontmatter,
+            body: `\n# ${orgName}\n\n${mission}\n`,
+            updatedAt: now,
+          });
+
+          if (parentId && parent) {
+            const parentRecord = await store.orgs.get(parent);
+            if (parentRecord) {
+              const children = [...(parentRecord.frontmatter.children ?? [])];
+              if (!children.includes(`org:${slug}`)) {
+                children.push(`org:${slug}`);
+                await store.orgs.upsert({
+                  ...parentRecord,
+                  frontmatter: { ...parentRecord.frontmatter, children },
+                  updatedAt: now,
+                });
+              }
+            } else {
+              warnings.push(`Could not update parent "${parentId}" children[].`);
+            }
+          }
+
+          return {
+            payload: {
+              created: `organizations/${slug}.md`,
+              kind,
+              status: "forming",
+              spawnWarnings: warnings,
+            },
+          };
+        },
+        { mutate: true, sections: ["manifest", "orgs"] }
       );
-    },
+
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(JSON.stringify(outcome.payload, null, 2));
+    }
   );
 
   // --- awp_org_list ---
@@ -229,28 +193,37 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ status, kind }) => {
       const root = getWorkspaceRoot();
-      let orgs = await loadAllOrganizations(root);
-      if (status) orgs = orgs.filter((o) => o.status === status);
-      if (kind) orgs = orgs.filter((o) => o.kind === kind);
+      const orgs = await withWorkspaceStore(
+        root,
+        (store) =>
+          store.orgs.list({
+            ...(status ? { status: status as OrganizationFrontmatter["status"] } : {}),
+            ...(kind ? { kind: kind as OrgKind } : {}),
+          }),
+        { sections: ["orgs"] }
+      );
 
       return ok(
         JSON.stringify(
           {
-            organizations: orgs.map((o) => ({
-              id: o.id,
-              name: o.name,
-              kind: o.kind,
-              status: o.status,
-              parent: o.parent,
-              children: o.children,
-              memberCount: o.members?.length ?? 0,
-            })),
+            organizations: orgs.map((rec) => {
+              const o = rec.frontmatter;
+              return {
+                id: o.id,
+                name: o.name,
+                kind: o.kind,
+                status: o.status,
+                parent: o.parent,
+                children: o.children,
+                memberCount: o.members?.length ?? 0,
+              };
+            }),
           },
           null,
-          2,
-        ),
+          2
+        )
       );
-    },
+    }
   );
 
   // --- awp_org_show ---
@@ -263,34 +236,27 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
-
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
-
-      const orgs = await loadAllOrganizations(root);
-      const tree = buildOrgTree(orgs);
-      const orgId = `org:${slug}`;
-      const resolved = resolveCapabilities(tree, orgId);
-      const summary = getOrgSummary(tree, orgId);
-
-      return ok(
-        JSON.stringify(
-          {
-            frontmatter: parsed.data,
-            body: parsed.content.trim(),
-            effectiveCapabilities: resolved.effective,
-            summary,
-          },
-          null,
-          2,
-        ),
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return null;
+          const allOrgs = await store.orgs.list();
+          const tree = buildOrgTree(allOrgs.map((o) => o.frontmatter));
+          const orgId = `org:${slug}`;
+          return {
+            frontmatter: rec.frontmatter,
+            body: rec.body.trim(),
+            effectiveCapabilities: resolveCapabilities(tree, orgId).effective,
+            summary: getOrgSummary(tree, orgId),
+          };
+        },
+        { sections: ["orgs"] }
       );
-    },
+
+      if (!outcome) return err(`Organization "${slug}" not found.`);
+      return ok(JSON.stringify(outcome, null, 2));
+    }
   );
 
   // --- awp_org_tree ---
@@ -305,17 +271,21 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const orgs = await loadAllOrganizations(root);
-      if (orgs.length === 0) return ok(JSON.stringify({ tree: null }, null, 2));
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.orgs.list(),
+        { sections: ["orgs"] }
+      );
+      if (records.length === 0) return ok(JSON.stringify({ tree: null }, null, 2));
 
-      const tree = buildOrgTree(orgs);
+      const tree = buildOrgTree(records.map((o) => o.frontmatter));
       const startId = slug ? `org:${slug}` : tree.root;
       if (!startId || !tree.byId.has(startId)) {
         return err(slug ? `Organization "${slug}" not found.` : "No root organization found.");
       }
 
       return ok(JSON.stringify({ tree: toTreeJson(tree, startId) }, null, 2));
-    },
+    }
   );
 
   // --- awp_org_update ---
@@ -334,38 +304,46 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, status, mission, accountableAgent, humanOwner }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const fm = { ...rec.frontmatter };
+          const changes: string[] = [];
+          if (status) {
+            fm.status = status;
+            changes.push(`status -> ${status}`);
+          }
+          if (mission) {
+            fm.mission = mission;
+            changes.push("mission updated");
+          }
+          if (accountableAgent) {
+            fm.accountableAgent = accountableAgent;
+            changes.push("accountableAgent updated");
+          }
+          if (humanOwner) {
+            fm.humanOwner = humanOwner;
+            changes.push("humanOwner updated");
+          }
 
-      const changes: string[] = [];
-      if (status) {
-        parsed.data.status = status;
-        changes.push(`status -> ${status}`);
-      }
-      if (mission) {
-        parsed.data.mission = mission;
-        changes.push("mission updated");
-      }
-      if (accountableAgent) {
-        parsed.data.accountableAgent = accountableAgent;
-        changes.push("accountableAgent updated");
-      }
-      if (humanOwner) {
-        parsed.data.humanOwner = humanOwner;
-        changes.push("humanOwner updated");
-      }
+          if (changes.length === 0) return { message: "No changes specified." };
 
-      if (changes.length === 0) return ok("No changes specified.");
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: fm,
+            updatedAt: new Date().toISOString(),
+          });
+          return { message: `Updated organization "${slug}": ${changes.join(", ")}` };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`Updated organization "${slug}": ${changes.join(", ")}`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_member_add ---
@@ -388,31 +366,37 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, did, role, repSlug, seat, minReputation }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const members: OrgMember[] = [...(rec.frontmatter.members ?? [])];
+          if (members.some((m) => m.did === did)) {
+            return { error: `Agent "${did}" is already a member of "${slug}".` };
+          }
 
-      const members = (parsed.data.members as Json[]) ?? [];
-      if (members.some((m) => m.did === did)) {
-        return err(`Agent "${did}" is already a member of "${slug}".`);
-      }
+          const member: OrgMember = { did, role, slug: repSlug };
+          if (seat) member.seat = seat;
+          if (minReputation && Object.keys(minReputation).length > 0) {
+            member.minReputation = minReputation;
+          }
+          members.push(member);
 
-      const member: Json = { did, role, slug: repSlug };
-      if (seat) member.seat = seat;
-      if (minReputation && Object.keys(minReputation).length > 0) {
-        member.minReputation = minReputation;
-      }
-      members.push(member);
-      parsed.data.members = members;
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, members },
+            updatedAt: new Date().toISOString(),
+          });
+          return { message: `Added member ${repSlug} (${role}) to organization "${slug}"` };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`Added member ${repSlug} (${role}) to organization "${slug}"`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_member_remove ---
@@ -428,25 +412,31 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, did }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const members = rec.frontmatter.members ?? [];
+          const filtered = members.filter((m) => m.did !== did);
+          if (filtered.length === members.length) {
+            return { error: `Agent "${did}" is not a member of "${slug}".` };
+          }
 
-      const members = (parsed.data.members as Json[]) ?? [];
-      const filtered = members.filter((m) => m.did !== did);
-      if (filtered.length === members.length) {
-        return err(`Agent "${did}" is not a member of "${slug}".`);
-      }
-      parsed.data.members = filtered;
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, members: filtered },
+            updatedAt: new Date().toISOString(),
+          });
+          return { message: `Removed member ${did} from organization "${slug}"` };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`Removed member ${did} from organization "${slug}"`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_capability_grant ---
@@ -469,34 +459,40 @@ export function registerOrganizationTools(server: McpServer): void {
       if (irreversible && !requiresApproval) {
         return err(
           `Capability "${name}" is irreversible — requiresApproval must be true. ` +
-            `Irreversible actions cannot be granted without human approval.`,
+            `Irreversible actions cannot be granted without human approval.`
         );
       }
 
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const capabilities: OrgCapability[] = [...(rec.frontmatter.capabilities ?? [])];
+          if (capabilities.some((c) => c.name === name)) {
+            return { error: `Capability "${name}" is already granted to "${slug}".` };
+          }
 
-      const capabilities = (parsed.data.capabilities as Json[]) ?? [];
-      if (capabilities.some((c) => c.name === name)) {
-        return err(`Capability "${name}" is already granted to "${slug}".`);
-      }
+          const capability: OrgCapability = { name, irreversible, requiresApproval };
+          if (description) capability.description = description;
+          if (approver) capability.approver = approver;
+          capabilities.push(capability);
 
-      const capability: Json = { name, irreversible, requiresApproval };
-      if (description) capability.description = description;
-      if (approver) capability.approver = approver;
-      capabilities.push(capability);
-      parsed.data.capabilities = capabilities;
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, capabilities },
+            updatedAt: new Date().toISOString(),
+          });
+          return { message: `Granted capability "${name}" to organization "${slug}"` };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`Granted capability "${name}" to organization "${slug}"`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_capability_revoke ---
@@ -512,25 +508,31 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, name }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const capabilities = rec.frontmatter.capabilities ?? [];
+          const remaining = capabilities.filter((c) => c.name !== name);
+          if (remaining.length === capabilities.length) {
+            return { error: `Capability "${name}" is not granted to "${slug}".` };
+          }
 
-      const capabilities = (parsed.data.capabilities as Json[]) ?? [];
-      const remaining = capabilities.filter((c) => c.name !== name);
-      if (remaining.length === capabilities.length) {
-        return err(`Capability "${name}" is not granted to "${slug}".`);
-      }
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, capabilities: remaining },
+            updatedAt: new Date().toISOString(),
+          });
+          return { message: `Revoked capability "${name}" from organization "${slug}"` };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      parsed.data.capabilities = remaining;
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`Revoked capability "${name}" from organization "${slug}"`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_capability_resolve ---
@@ -543,8 +545,12 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const orgs = await loadAllOrganizations(root);
-      const tree = buildOrgTree(orgs);
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.orgs.list(),
+        { sections: ["orgs"] }
+      );
+      const tree = buildOrgTree(records.map((o) => o.frontmatter));
       const orgId = `org:${slug}`;
       if (!tree.byId.has(orgId)) {
         return err(`Organization "${slug}" not found.`);
@@ -561,10 +567,10 @@ export function registerOrganizationTools(server: McpServer): void {
             })),
           },
           null,
-          2,
-        ),
+          2
+        )
       );
-    },
+    }
   );
 
   // --- awp_org_budget_set ---
@@ -597,45 +603,46 @@ export function registerOrganizationTools(server: McpServer): void {
       period,
     }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const existing = rec.frontmatter.budget;
+          const allocation: OrgBudget["allocation"] = {};
+          if (tokens !== undefined) allocation.tokens = tokens;
+          if (toolCalls !== undefined) allocation.toolCalls = toolCalls;
+          if (spend !== undefined) allocation.spend = spend;
 
-      const existing = (parsed.data.budget as Json | undefined) ?? {};
-      const allocation: Json = {};
-      if (tokens !== undefined) allocation.tokens = tokens;
-      if (toolCalls !== undefined) allocation.toolCalls = toolCalls;
-      if (spend !== undefined) allocation.spend = spend;
+          const consumption: OrgBudget["consumption"] = {};
+          if (consumedTokens !== undefined) consumption.tokens = consumedTokens;
+          if (consumedToolCalls !== undefined) consumption.toolCalls = consumedToolCalls;
+          if (consumedSpend !== undefined) consumption.spend = consumedSpend;
 
-      const consumption: Json = {};
-      if (consumedTokens !== undefined) consumption.tokens = consumedTokens;
-      if (consumedToolCalls !== undefined) consumption.toolCalls = consumedToolCalls;
-      if (consumedSpend !== undefined) consumption.spend = consumedSpend;
+          const budget: OrgBudget = {
+            currency: currency ?? existing?.currency ?? "tokens",
+            allocation:
+              Object.keys(allocation).length > 0 ? allocation : (existing?.allocation ?? {}),
+            consumption:
+              Object.keys(consumption).length > 0 ? consumption : (existing?.consumption ?? {}),
+          };
+          const resolvedPeriod = period ?? existing?.period;
+          if (resolvedPeriod) budget.period = resolvedPeriod;
 
-      const budget: Json = {
-        currency: currency ?? existing.currency ?? "tokens",
-        allocation:
-          Object.keys(allocation).length > 0
-            ? allocation
-            : ((existing.allocation as Json) ?? {}),
-        consumption:
-          Object.keys(consumption).length > 0
-            ? consumption
-            : ((existing.consumption as Json) ?? {}),
-      };
-      if (period ?? existing.period) budget.period = period ?? existing.period;
-      parsed.data.budget = budget;
-
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(
-        JSON.stringify({ updated: `organizations/${slug}.md`, budget }, null, 2),
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, budget },
+            updatedAt: new Date().toISOString(),
+          });
+          return { payload: { updated: `organizations/${slug}.md`, budget } };
+        },
+        { mutate: true, sections: ["orgs"] }
       );
-    },
+
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(JSON.stringify(outcome.payload, null, 2));
+    }
   );
 
   // --- awp_org_authority_set ---
@@ -657,30 +664,38 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, canSpawnKinds, maxChildren, maxDepth, canRecruit }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const existing = rec.frontmatter.spawnAuthority;
+          const authority: OrgSpawnAuthority = {
+            canSpawnKinds: canSpawnKinds ?? existing?.canSpawnKinds ?? [],
+          };
+          const mc = maxChildren ?? existing?.maxChildren;
+          if (mc !== undefined) authority.maxChildren = mc;
+          const md = maxDepth ?? existing?.maxDepth;
+          if (md !== undefined) authority.maxDepth = md;
+          const cr = canRecruit ?? existing?.canRecruit;
+          if (cr !== undefined) authority.canRecruit = cr;
 
-      const existing = (parsed.data.spawnAuthority as Json | undefined) ?? {};
-      const authority: Json = {
-        canSpawnKinds: canSpawnKinds ?? existing.canSpawnKinds ?? [],
-      };
-      const mc = maxChildren ?? existing.maxChildren;
-      if (mc !== undefined) authority.maxChildren = mc;
-      const md = maxDepth ?? existing.maxDepth;
-      if (md !== undefined) authority.maxDepth = md;
-      const cr = canRecruit ?? existing.canRecruit;
-      if (cr !== undefined) authority.canRecruit = cr;
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, spawnAuthority: authority },
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            payload: { updated: `organizations/${slug}.md`, spawnAuthority: authority },
+          };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      parsed.data.spawnAuthority = authority;
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(JSON.stringify({ updated: `organizations/${slug}.md`, spawnAuthority: authority }, null, 2));
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(JSON.stringify(outcome.payload, null, 2));
+    }
   );
 
   // --- awp_org_escalation_set ---
@@ -707,27 +722,35 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, escalateTo, confidenceThreshold, vetoPower, autoEscalateIrreversible }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const escalation: OrgEscalation = { ...(rec.frontmatter.escalation ?? {}) };
+          if (escalateTo !== undefined) escalation.escalateTo = escalateTo;
+          if (confidenceThreshold !== undefined) {
+            escalation.confidenceThreshold = confidenceThreshold;
+          }
+          if (vetoPower !== undefined) escalation.vetoPower = vetoPower;
+          if (autoEscalateIrreversible !== undefined) {
+            escalation.autoEscalateIrreversible = autoEscalateIrreversible;
+          }
 
-      const escalation: Json = { ...((parsed.data.escalation as Json | undefined) ?? {}) };
-      if (escalateTo !== undefined) escalation.escalateTo = escalateTo;
-      if (confidenceThreshold !== undefined) escalation.confidenceThreshold = confidenceThreshold;
-      if (vetoPower !== undefined) escalation.vetoPower = vetoPower;
-      if (autoEscalateIrreversible !== undefined) {
-        escalation.autoEscalateIrreversible = autoEscalateIrreversible;
-      }
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: { ...rec.frontmatter, escalation },
+            updatedAt: new Date().toISOString(),
+          });
+          return { payload: { updated: `organizations/${slug}.md`, escalation } };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      parsed.data.escalation = escalation;
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(JSON.stringify({ updated: `organizations/${slug}.md`, escalation }, null, 2));
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(JSON.stringify(outcome.payload, null, 2));
+    }
   );
 
   // --- awp_org_kpi_set ---
@@ -747,27 +770,37 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug, name, target, current, unit, direction }) => {
       const root = getWorkspaceRoot();
-      const filePath = join(root, ORGANIZATIONS_DIR, `${slug}.md`);
+      const outcome = await withWorkspaceStore(
+        root,
+        async (store) => {
+          const rec = await store.orgs.get(slug);
+          if (!rec) return { error: `Organization "${slug}" not found.` };
 
-      let parsed: { data: Json; content: string };
-      try {
-        parsed = parseDocument(await readFile(filePath, "utf-8"));
-      } catch {
-        return err(`Organization "${slug}" not found.`);
-      }
+          const kpis = rec.frontmatter.kpis ?? [];
+          const kpi: OrgKPI = { name, target };
+          if (current !== undefined) kpi.current = current;
+          if (unit !== undefined) kpi.unit = unit;
+          if (direction !== undefined) kpi.direction = direction;
 
-      const kpis = (parsed.data.kpis as Json[]) ?? [];
-      const kpi: Json = { name, target };
-      if (current !== undefined) kpi.current = current;
-      if (unit !== undefined) kpi.unit = unit;
-      if (direction !== undefined) kpi.direction = direction;
+          const existed = kpis.some((k) => k.name === name);
+          await store.orgs.upsert({
+            ...rec,
+            frontmatter: {
+              ...rec.frontmatter,
+              kpis: [...kpis.filter((k) => k.name !== name), kpi],
+            },
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            message: `${existed ? "Updated" : "Added"} KPI "${name}" on organization "${slug}"`,
+          };
+        },
+        { mutate: true, sections: ["orgs"] }
+      );
 
-      const existed = kpis.some((k) => k.name === name);
-      parsed.data.kpis = [...kpis.filter((k) => k.name !== name), kpi];
-
-      await writeFile(filePath, stringifyDocument(parsed.content, parsed.data), "utf-8");
-      return ok(`${existed ? "Updated" : "Added"} KPI "${name}" on organization "${slug}"`);
-    },
+      if ("error" in outcome && outcome.error) return err(outcome.error);
+      return ok(outcome.message!);
+    }
   );
 
   // --- awp_org_budget_report ---
@@ -782,10 +815,14 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const orgs = await loadAllOrganizations(root);
-      if (orgs.length === 0) return ok(JSON.stringify({ rollups: [] }, null, 2));
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.orgs.list(),
+        { sections: ["orgs"] }
+      );
+      if (records.length === 0) return ok(JSON.stringify({ rollups: [] }, null, 2));
 
-      const tree = buildOrgTree(orgs);
+      const tree = buildOrgTree(records.map((o) => o.frontmatter));
       const startId = slug ? `org:${slug}` : tree.root;
       if (!startId || !tree.byId.has(startId)) {
         return err(slug ? `Organization "${slug}" not found.` : "No root organization found.");
@@ -794,7 +831,7 @@ export function registerOrganizationTools(server: McpServer): void {
       const ids = [startId, ...getDescendants(tree, startId).map((o) => o.id)];
       const rollups = ids.map((id) => rollupBudget(tree, id));
       return ok(JSON.stringify({ rollups }, null, 2));
-    },
+    }
   );
 
   // --- awp_org_escalate ---
@@ -807,8 +844,12 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async ({ slug }) => {
       const root = getWorkspaceRoot();
-      const orgs = await loadAllOrganizations(root);
-      const tree = buildOrgTree(orgs);
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.orgs.list(),
+        { sections: ["orgs"] }
+      );
+      const tree = buildOrgTree(records.map((o) => o.frontmatter));
       const orgId = `org:${slug}`;
       if (!tree.byId.has(orgId)) {
         return err(`Organization "${slug}" not found.`);
@@ -822,10 +863,10 @@ export function registerOrganizationTools(server: McpServer): void {
             approver: resolveApprover(tree, orgId),
           },
           null,
-          2,
-        ),
+          2
+        )
       );
-    },
+    }
   );
 
   // --- awp_org_validate ---
@@ -839,7 +880,12 @@ export function registerOrganizationTools(server: McpServer): void {
     },
     async () => {
       const root = getWorkspaceRoot();
-      const orgs = await loadAllOrganizations(root);
+      const records = await withWorkspaceStore(
+        root,
+        (store) => store.orgs.list(),
+        { sections: ["orgs"] }
+      );
+      const orgs = records.map((o) => o.frontmatter);
       const issues = validateOrgStructure(orgs);
       return ok(
         JSON.stringify(
@@ -849,9 +895,9 @@ export function registerOrganizationTools(server: McpServer): void {
             warnings: issues.filter((i) => i.severity === "warning"),
           },
           null,
-          2,
-        ),
+          2
+        )
       );
-    },
+    }
   );
 }

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Dashboard API route handler tests.
  *
