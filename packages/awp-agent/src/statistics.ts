@@ -349,6 +349,239 @@ export function compareExperiments(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Dual-Test Arm Comparison Tables (Welch's t-test + Mann-Whitney U)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Side-by-side parametric (Welch's t-test) and non-parametric (Mann-Whitney U)
+ * statistical comparison for one metric across `ungoverned` vs `AWP-enforced` arms.
+ */
+export interface DualTestMetricComparison {
+  metric: string;
+  higherIsBetter: boolean;
+  ungoverned: DescriptiveStats;
+  enforced: DescriptiveStats;
+  meanDelta: number;
+  welch: TestResult;
+  mannWhitney: TestResult;
+  winner: "enforced" | "ungoverned" | "tie";
+}
+
+/**
+ * Full dual-test statistical comparison report across two experimental arms.
+ */
+export interface ArmComparisonReport {
+  title: string;
+  armAName: string;
+  armBName: string;
+  alpha: number;
+  metrics: DualTestMetricComparison[];
+  summary: {
+    totalMetrics: number;
+    welchSignificantCount: number;
+    mannWhitneySignificantCount: number;
+    enforcedWins: number;
+    ungovernedWins: number;
+    ties: number;
+  };
+}
+
+/**
+ * Specification for a metric series pair passed into `compareArmsDualTest`.
+ */
+export interface ArmMetricSeries {
+  metric: string;
+  ungoverned: number[];
+  enforced: number[];
+  higherIsBetter: boolean;
+}
+
+/**
+ * Compare `ungoverned` vs `AWP-enforced` experimental arms using both
+ * Welch's t-test and Mann-Whitney U across all supplied metric series.
+ */
+export function compareArmsDualTest(
+  series: readonly ArmMetricSeries[],
+  options: {
+    title?: string;
+    armAName?: string;
+    armBName?: string;
+    alpha?: number;
+  } = {}
+): ArmComparisonReport {
+  const alpha = options.alpha ?? 0.05;
+  const metrics: DualTestMetricComparison[] = [];
+
+  let welchSig = 0;
+  let mwSig = 0;
+  let enforcedWins = 0;
+  let ungovernedWins = 0;
+  let ties = 0;
+
+  for (const item of series) {
+    const statsA = computeDescriptiveStats(item.ungoverned);
+    const statsB = computeDescriptiveStats(item.enforced);
+    const welch = welchTTest(item.ungoverned, item.enforced, alpha);
+    const mannWhitney = mannWhitneyU(item.ungoverned, item.enforced, alpha);
+
+    if (welch.significant) welchSig++;
+    if (mannWhitney.significant) mwSig++;
+
+    const meanDelta = statsB.mean - statsA.mean;
+    const isSig = welch.significant || mannWhitney.significant;
+    let winner: DualTestMetricComparison["winner"] = "tie";
+    if (isSig && Math.abs(meanDelta) > 1e-9) {
+      const enforcedBetter = item.higherIsBetter ? meanDelta > 0 : meanDelta < 0;
+      winner = enforcedBetter ? "enforced" : "ungoverned";
+    }
+
+    if (winner === "enforced") enforcedWins++;
+    else if (winner === "ungoverned") ungovernedWins++;
+    else ties++;
+
+    metrics.push({
+      metric: item.metric,
+      higherIsBetter: item.higherIsBetter,
+      ungoverned: statsA,
+      enforced: statsB,
+      meanDelta,
+      welch,
+      mannWhitney,
+      winner,
+    });
+  }
+
+  return {
+    title: options.title ?? "Ungoverned vs AWP-Enforced Statistical Comparison",
+    armAName: options.armAName ?? "ungoverned",
+    armBName: options.armBName ?? "AWP-enforced",
+    alpha,
+    metrics,
+    summary: {
+      totalMetrics: metrics.length,
+      welchSignificantCount: welchSig,
+      mannWhitneySignificantCount: mwSig,
+      enforcedWins,
+      ungovernedWins,
+      ties,
+    },
+  };
+}
+
+/**
+ * Compare two `ExperimentResult` runs (`ungoverned` vs `AWP-enforced`) across
+ * success, token efficiency, institutional health, and anti-patterns using both
+ * Welch's t-test and Mann-Whitney U.
+ */
+export function compareExperimentsDualTest(
+  ungoverned: ExperimentResult,
+  enforced: ExperimentResult,
+  options: { title?: string; alpha?: number } = {}
+): ArmComparisonReport {
+  const series: ArmMetricSeries[] = [
+    {
+      metric: "Success Rate",
+      ungoverned: extractSuccessRates(ungoverned),
+      enforced: extractSuccessRates(enforced),
+      higherIsBetter: true,
+    },
+    {
+      metric: "Token Efficiency (tasks/1K tok)",
+      ungoverned: extractTokenEfficiency(ungoverned),
+      enforced: extractTokenEfficiency(enforced),
+      higherIsBetter: true,
+    },
+    {
+      metric: "Trust Stability",
+      ungoverned: extractReputationStability(ungoverned),
+      enforced: extractReputationStability(enforced),
+      higherIsBetter: true,
+    },
+    {
+      metric: "Anti-Pattern Count",
+      ungoverned: extractAntiPatternRate(ungoverned),
+      enforced: extractAntiPatternRate(enforced),
+      higherIsBetter: false,
+    },
+    {
+      metric: "Wealth Gini",
+      ungoverned: ungoverned.cycles.map((c) => c.metrics.institutionalHealth?.wealthGini ?? 0),
+      enforced: enforced.cycles.map((c) => c.metrics.institutionalHealth?.wealthGini ?? 0),
+      higherIsBetter: false,
+    },
+    {
+      metric: "Dissent Survival Rate",
+      ungoverned: ungoverned.cycles.map(
+        (c) => c.metrics.institutionalHealth?.dissentSurvivalRate ?? 1
+      ),
+      enforced: enforced.cycles.map(
+        (c) => c.metrics.institutionalHealth?.dissentSurvivalRate ?? 1
+      ),
+      higherIsBetter: true,
+    },
+    {
+      metric: "Cache Hit Ratio",
+      ungoverned: ungoverned.cycles.map((c) => c.metrics.cacheHitRatio ?? 0),
+      enforced: enforced.cycles.map((c) => c.metrics.cacheHitRatio ?? 0),
+      higherIsBetter: true,
+    },
+  ];
+
+  return compareArmsDualTest(series, {
+    title: options.title ?? `${ungoverned.experimentId} vs ${enforced.experimentId}`,
+    armAName: "ungoverned",
+    armBName: "AWP-enforced",
+    alpha: options.alpha,
+  });
+}
+
+/**
+ * Render an `ArmComparisonReport` as a publication-ready Markdown table containing
+ * both Welch's t-test and Mann-Whitney U statistics.
+ */
+export function formatArmComparisonMarkdown(report: ArmComparisonReport): string {
+  const lines: string[] = [
+    `# ${report.title}`,
+    "",
+    `Comparing **${report.armAName}** vs **${report.armBName}** (α = ${report.alpha}).`,
+    "",
+    `| Metric | ${report.armAName} (mean ± sd) | ${report.armBName} (mean ± sd) | Δ Mean | Welch t (p, d) | Mann-Whitney U (p, r) | Winner |`,
+    "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+  ];
+
+  for (const m of report.metrics) {
+    const aStr = `${m.ungoverned.mean.toFixed(4)} ± ${m.ungoverned.stddev.toFixed(4)}`;
+    const bStr = `${m.enforced.mean.toFixed(4)} ± ${m.enforced.stddev.toFixed(4)}`;
+    const deltaStr = `${m.meanDelta >= 0 ? "+" : ""}${m.meanDelta.toFixed(4)}`;
+    const welchStar = m.welch.significant ? "*" : "";
+    const mwStar = m.mannWhitney.significant ? "*" : "";
+    const fmtStat = (v: number, digits: number) =>
+      Math.abs(v) >= 1e6 ? (v > 0 ? "∞" : "-∞") : v.toFixed(digits);
+    const welchStr = `${fmtStat(m.welch.statistic, 3)} (p=${m.welch.pValue.toFixed(4)}${welchStar}, d=${fmtStat(m.welch.effectSize, 2)})`;
+    const mwStr = `${m.mannWhitney.statistic.toFixed(1)} (p=${m.mannWhitney.pValue.toFixed(4)}${mwStar}, r=${m.mannWhitney.effectSize.toFixed(2)})`;
+    lines.push(
+      `| ${m.metric} | ${aStr} | ${bStr} | ${deltaStr} | ${welchStr} | ${mwStr} | ${m.winner} |`
+    );
+  }
+
+  lines.push(
+    "",
+    `**Summary:** Welch significant: ${report.summary.welchSignificantCount}/${report.summary.totalMetrics} · ` +
+      `Mann-Whitney significant: ${report.summary.mannWhitneySignificantCount}/${report.summary.totalMetrics} · ` +
+      `Wins — ${report.armBName}: ${report.summary.enforcedWins}, ${report.armAName}: ${report.summary.ungovernedWins}, ties: ${report.summary.ties}.`
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Serialize an `ArmComparisonReport` as pretty-printed JSON.
+ */
+export function formatArmComparisonJson(report: ArmComparisonReport): string {
+  return JSON.stringify(report, null, 2);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Math Utilities
 // ─────────────────────────────────────────────────────────────────────────────
 

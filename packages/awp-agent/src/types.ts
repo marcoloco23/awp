@@ -13,6 +13,7 @@ import type {
   ModelTier,
 } from "@agent-workspace/core";
 import type { AgentSeat, BlackboardView } from "@agent-workspace/store";
+import type { ExperimentManifest } from "./manifest.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool Types (OpenAI function calling format with strict JSON-schema fields)
@@ -135,6 +136,10 @@ export interface AgentTask {
   blackboardView?: BlackboardView;
   /** Use the minimal 7-tool worker kernel instead of legacy `AWP_TOOLS` */
   useWorkerKernel?: boolean;
+  /** Optional pluggable task suite identifier */
+  suiteId?: string;
+  /** Structured task payload exposed to the worker (ground truth excluded) */
+  taskMetadata?: Record<string, unknown>;
 }
 
 /**
@@ -143,6 +148,12 @@ export interface AgentTask {
 export interface TaskResult {
   /** Whether the task completed successfully */
   success: boolean;
+  /** True when the task passed deterministic or blind-arbiter verification */
+  verified?: boolean;
+  /** Objective verification score in [0, 1] */
+  verificationScore?: number;
+  /** Objective verifier rationale */
+  verificationRationale?: string;
   /** Task output (e.g., artifact content, message) */
   output?: string;
   /** All tool calls made during execution */
@@ -336,6 +347,30 @@ export interface CycleResult {
 }
 
 /**
+ * Per-cycle institutional health telemetry tracked across AWP governance runs.
+ */
+export interface InstitutionalHealthMetrics {
+  /** Wealth / task-value distribution Gini coefficient in [0, 1] */
+  wealthGini: number;
+  /** Reputation distribution Gini coefficient across society agents in [0, 1] */
+  reputationGini: number;
+  /** Mean pairwise Kendall's tau-b voting bloc correlation in [-1, 1] */
+  kendallTauBlocCorrelation: number;
+  /** Fraction of minority dissents preserved in immutable EventLog / proposal records in [0, 1] */
+  dissentSurvivalRate: number;
+  /** Ratio of explicit `PARSE_FALLBACK` events per attempted task */
+  parseFallbackRate: number;
+  /** Prefix cache hit ratio (`cachedInputTokens / inputTokens`) in [0, 1] */
+  cacheHitRatio: number;
+  /** Total USD spend divided by count of verified tasks (0 when no verified tasks) */
+  usdPerVerifiedTask: number;
+  /** Count of deterministically / blind-arbiter verified tasks */
+  verifiedTasks: number;
+  /** Count of HitL escalations / approvals requested in this cycle */
+  humanInterventions: number;
+}
+
+/**
  * Metrics collected during a cycle
  */
 export interface CycleMetrics {
@@ -365,6 +400,8 @@ export interface CycleMetrics {
   parseFallbackCount?: number;
   /** Ratio of `PARSE_FALLBACK` events per attempted task */
   parseFallbackRate?: number;
+  /** Institutional health telemetry for this cycle */
+  institutionalHealth?: InstitutionalHealthMetrics;
   /** Total execution time in milliseconds */
   totalDurationMs: number;
   /** Average task duration */
@@ -387,6 +424,8 @@ export interface ExperimentResult {
   manifestoId: string;
   /** Society identifier */
   societyId: string;
+  /** Immutable experiment manifest sealed with deterministic SHA-256 `manifestHash` */
+  manifest?: ExperimentManifest;
   /** ISO 8601 timestamp when experiment started */
   startedAt: string;
   /** ISO 8601 timestamp when experiment ended */
@@ -412,6 +451,7 @@ export interface ExperimentResult {
     cellCacheMetrics?: Record<string, CellCacheMetrics>;
     parseFallbackCount?: number;
     parseFallbackRate?: number;
+    institutionalHealth?: InstitutionalHealthMetrics;
     totalDurationMs: number;
     avgCycleDurationMs: number;
   };
