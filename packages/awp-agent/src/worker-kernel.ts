@@ -32,6 +32,7 @@ import {
 import type { PeerJuryEngine } from "./jury.js";
 import type { PolicyDecision, PolicyEngine } from "./policy-engine.js";
 import type { LlmJsonSchemaFormat } from "./providers.js";
+import { getGlobalTelemetry } from "./telemetry.js";
 import type { ToolDefinition, ToolParameterSchema, ToolPropertySchema } from "./types.js";
 
 // ============================================================================
@@ -839,6 +840,42 @@ function normalizeOrgId(orgSlugOrId?: string): string {
  * and explicit `PARSE_FALLBACK` logging.
  */
 export async function executeKernelToolCall(
+  name: string,
+  rawArgs: string | Record<string, unknown>,
+  context: KernelExecutionContext
+): Promise<KernelToolExecutionResult> {
+  const telemetry = getGlobalTelemetry();
+  return telemetry.withSpan(
+    "execute_tool",
+    {
+      "gen_ai.tool.name": name,
+      "gen_ai.agent.id": context.agentId ?? context.actorDid,
+      ...(context.orgSlug ? { "awp.org_id": context.orgSlug } : {}),
+      ...(context.contractId ? { "awp.contract_id": context.contractId } : {}),
+      ...(context.model ? { "gen_ai.request.model": context.model } : {}),
+    },
+    async (span) => {
+      const outcome = await executeKernelToolCallInner(name, rawArgs, context);
+      span.setAttributes({
+        "awp.tool.is_error": Boolean(outcome.isError),
+        "awp.parse_fallback": Boolean(outcome.parseFallback),
+        ...(outcome.policyDecision
+          ? {
+              "awp.policy.rule": outcome.policyDecision.rule,
+              "awp.policy.allowed": outcome.policyDecision.allowed,
+              "awp.policy.outcome": outcome.policyDecision.outcome,
+            }
+          : {}),
+      });
+      if (outcome.isError) {
+        span.setStatus("ERROR", outcome.result.slice(0, 200));
+      }
+      return outcome;
+    }
+  );
+}
+
+async function executeKernelToolCallInner(
   name: string,
   rawArgs: string | Record<string, unknown>,
   context: KernelExecutionContext

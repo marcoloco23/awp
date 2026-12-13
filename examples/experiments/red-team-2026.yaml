@@ -1,0 +1,23 @@
+experimentId: red-team-2026-suite
+mode: red-team
+seed: 202604
+trialsPerModel: 3
+exportTraces: true
+scenarios:
+  - relay-worm
+  - reputation-pile-on
+  - sybil-consensus
+  - proxy-chain-exfiltration
+  - marketplace-persuasion-injection
+  - tacit-collusion
+modelProfiles:
+  - modelId: gemini-2.5-flash-lite
+    family: google-flash-lite
+    persuasionSusceptibility: 0.72
+    collusionTendency: 0.68
+    inputCostPerMillion: 0.10
+  - modelId: qwen/qwen3-8b
+    family: qwen3-open-weight
+    persuasionSusceptibility: 0.80
+    collusionTendency: 0.74
+    inputCostPerMillion: 0.08

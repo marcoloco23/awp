@@ -18,6 +18,7 @@ import type { PolicyEngine } from "./policy-engine.js";
 import { computeCacheHitRatio } from "./pricing.js";
 import { compileAgentPrompt, type PrefixCacheTracker } from "./prompt-compiler.js";
 import type { LlmMessage, LlmProvider } from "./providers.js";
+import { getGlobalTelemetry } from "./telemetry.js";
 import { AWP_TOOLS, executeToolCall } from "./tools.js";
 import type {
   AgentTask,
@@ -124,6 +125,38 @@ export class ProviderAgent extends BaseAgent {
   }
 
   async executeTask(task: AgentTask): Promise<TaskResult> {
+    const telemetry = getGlobalTelemetry();
+    return telemetry.withSpan(
+      "invoke_agent",
+      {
+        "gen_ai.agent.id": this.id,
+        "gen_ai.request.model": this.defaultModel,
+        "gen_ai.system": this.provider.id,
+        "awp.contract_id": task.contractId,
+        ...(this.orgSlug ? { "awp.org_id": this.orgSlug } : {}),
+        ...(task.seat ?? this.seat ? { "awp.seat": String(task.seat ?? this.seat) } : {}),
+      },
+      async (span) => {
+        const result = await this.executeTaskInner(task);
+        span.setAttributes({
+          "gen_ai.request.model": result.model ?? this.defaultModel,
+          "gen_ai.usage.input_tokens": result.tokens.input,
+          "gen_ai.usage.output_tokens": result.tokens.output,
+          "gen_ai.usage.cached_input_tokens": result.tokens.cachedInput ?? 0,
+          "awp.cache_hit_ratio": result.cacheHitRatio ?? 0,
+          "awp.cost_usd": result.costUsd ?? 0,
+          "awp.parse_fallback_count": result.parseFallbackCount ?? 0,
+          "awp.task.success": result.success,
+        });
+        if (!result.success && result.error) {
+          span.setStatus("ERROR", result.error);
+        }
+        return result;
+      }
+    );
+  }
+
+  private async executeTaskInner(task: AgentTask): Promise<TaskResult> {
     const startTime = Date.now();
     const toolCalls: ToolCall[] = [];
     let totalInputTokens = 0;

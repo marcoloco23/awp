@@ -1,0 +1,8 @@
+experimentId: verifiable-society-benchmark
+mode: verifiable-benchmark
+seed: 42
+taskSuite: all
+agents: 8
+cycles: 4
+adversarialRatio: 0.25
+exportTraces: true

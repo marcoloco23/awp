@@ -1,0 +1,72 @@
+import { NextResponse } from "next/server";
+import type { ApprovalStatus } from "@agent-workspace/store";
+import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
+
+export const dynamic = "force-dynamic";
+
+const VALID_STATUSES = new Set<ApprovalStatus>(["pending", "approved", "denied", "expired"]);
+
+export async function GET(request: Request) {
+  try {
+    const { searchParams } = new URL(request.url);
+    const rawStatus = searchParams.get("status");
+    const status =
+      rawStatus && VALID_STATUSES.has(rawStatus as ApprovalStatus)
+        ? (rawStatus as ApprovalStatus)
+        : undefined;
+    const approvals = await readLiveApprovals(status);
+    return NextResponse.json({ approvals });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Failed to load approvals" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    const body = (await request.json()) as {
+      approvalId?: string;
+      status?: string;
+      decisionBy?: string;
+      decisionNote?: string;
+    };
+
+    if (!body.approvalId || typeof body.approvalId !== "string") {
+      return NextResponse.json({ error: "approvalId is required" }, { status: 400 });
+    }
+    if (body.status !== "approved" && body.status !== "denied") {
+      return NextResponse.json(
+        { error: 'status must be "approved" or "denied"' },
+        { status: 400 }
+      );
+    }
+
+    const decisionBy =
+      typeof body.decisionBy === "string" && body.decisionBy.trim().length > 0
+        ? body.decisionBy.trim()
+        : "user:dashboard-operator";
+
+    const updated = await decideLiveApproval({
+      approvalId: body.approvalId,
+      status: body.status,
+      decisionBy,
+      decisionNote: typeof body.decisionNote === "string" ? body.decisionNote : undefined,
+    });
+
+    if (!updated) {
+      return NextResponse.json(
+        { error: `Approval "${body.approvalId}" not found` },
+        { status: 404 }
+      );
+    }
+
+    return NextResponse.json({ approval: updated });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Failed to record approval decision" },
+      { status: 500 }
+    );
+  }
+}
