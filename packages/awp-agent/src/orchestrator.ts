@@ -202,6 +202,18 @@ function checkpointDocKey(experimentId: string): string {
   return `checkpoints/${experimentId}.json`;
 }
 
+function checkpointCycleDocKey(experimentId: string, cycleNumber: number): string {
+  return `checkpoints/${experimentId}/cycle-${cycleNumber}.json`;
+}
+
+function checkpointTaskDocKey(
+  experimentId: string,
+  cycleNumber: number,
+  contractId: string
+): string {
+  return `checkpoints/${experimentId}/cycle-${cycleNumber}/task-${contractId}.json`;
+}
+
 /**
  * Orchestrates experiment execution over a sharded, bounded-concurrency
  * `FleetScheduler` with deterministic `PolicyEngine` physics and durable
@@ -255,13 +267,101 @@ export class ExperimentOrchestrator {
   }
 
   /**
-   * Load a persisted durable `ExperimentCheckpoint` from the backing `SocietyStore`.
+   * Load a persisted durable `ExperimentCheckpoint` from the backing `SocietyStore`,
+   * rehydrating split per-cycle and per-task checkpoint documents transparently while
+   * remaining backward-compatible with legacy inline checkpoints.
    */
   async loadCheckpoint(experimentId: string): Promise<ExperimentCheckpoint | null> {
     const engine = await this.ensurePolicyEngine();
-    const doc = await engine.getStore().documents.get(checkpointDocKey(experimentId));
+    const store = engine.getStore();
+    const doc = await store.documents.get(checkpointDocKey(experimentId));
     if (!doc) return null;
-    return JSON.parse(doc.body) as ExperimentCheckpoint;
+
+    const raw = JSON.parse(doc.body) as ExperimentCheckpoint & {
+      completedCycleNumbers?: number[];
+    };
+
+    if (Array.isArray(raw.completedCycleNumbers)) {
+      const hydratedCycles: CycleResult[] = [];
+      for (const cycleNum of raw.completedCycleNumbers) {
+        const cycleDoc = await store.documents.get(
+          checkpointCycleDocKey(experimentId, cycleNum)
+        );
+        if (cycleDoc) {
+          hydratedCycles.push(JSON.parse(cycleDoc.body) as CycleResult);
+        }
+      }
+      raw.completedCycles = hydratedCycles;
+      delete raw.completedCycleNumbers;
+    }
+
+    if (raw.activeCycle) {
+      const completedTasks: Record<string, TaskExecutionCheckpoint> = {
+        ...(raw.activeCycle.completedTasks ?? {}),
+      };
+      for (const contract of raw.activeCycle.contracts) {
+        if (completedTasks[contract.id]) continue;
+        const taskDoc = await store.documents.get(
+          checkpointTaskDocKey(experimentId, raw.activeCycle.cycleNumber, contract.id)
+        );
+        if (taskDoc) {
+          completedTasks[contract.id] = JSON.parse(
+            taskDoc.body
+          ) as TaskExecutionCheckpoint;
+        }
+      }
+      raw.activeCycle.completedTasks = completedTasks;
+    }
+
+    return raw;
+  }
+
+  /**
+   * Persist an immutable completed cycle document once at cycle completion.
+   */
+  private async saveCompletedCycle(
+    experimentId: string,
+    cycleResult: CycleResult
+  ): Promise<void> {
+    const engine = await this.ensurePolicyEngine();
+    const store = engine.getStore();
+    const nowIso = new Date().toISOString();
+    await store.documents.upsert({
+      key: checkpointCycleDocKey(experimentId, cycleResult.cycleNumber),
+      docType: "experiment-checkpoint-cycle",
+      frontmatter: {
+        experimentId,
+        cycleNumber: cycleResult.cycleNumber,
+      },
+      body: JSON.stringify(cycleResult),
+      updatedAt: nowIso,
+    });
+  }
+
+  /**
+   * Persist a single completed task checkpoint entry in O(1) without re-serializing
+   * prior cycles or sibling tasks.
+   */
+  private async saveTaskCheckpoint(
+    experimentId: string,
+    cycleNumber: number,
+    entry: TaskExecutionCheckpoint
+  ): Promise<void> {
+    const engine = await this.ensurePolicyEngine();
+    const store = engine.getStore();
+    const nowIso = new Date().toISOString();
+    await store.documents.upsert({
+      key: checkpointTaskDocKey(experimentId, cycleNumber, entry.contractId),
+      docType: "experiment-checkpoint-task",
+      frontmatter: {
+        experimentId,
+        cycleNumber,
+        contractId: entry.contractId,
+        agentId: entry.agentId,
+      },
+      body: JSON.stringify(entry),
+      updatedAt: nowIso,
+    });
   }
 
   private async saveCheckpoint(
@@ -273,6 +373,25 @@ export class ExperimentOrchestrator {
     const nowIso = new Date().toISOString();
     checkpoint.updatedAt = nowIso;
 
+    const compactPayload = {
+      experimentId: checkpoint.experimentId,
+      societyId: checkpoint.societyId,
+      manifestoId: checkpoint.manifestoId,
+      startedAt: checkpoint.startedAt,
+      completedCycles: [] as CycleResult[],
+      completedCycleNumbers: checkpoint.completedCycles.map((c) => c.cycleNumber),
+      ...(checkpoint.activeCycle
+        ? {
+            activeCycle: {
+              ...checkpoint.activeCycle,
+              completedTasks: {},
+            },
+          }
+        : {}),
+      consecutiveLowReliability: checkpoint.consecutiveLowReliability,
+      updatedAt: checkpoint.updatedAt,
+    };
+
     await store.documents.upsert({
       key: checkpointDocKey(checkpoint.experimentId),
       docType: "experiment-checkpoint",
@@ -283,7 +402,7 @@ export class ExperimentOrchestrator {
         activeCycleNumber: checkpoint.activeCycle?.cycleNumber ?? null,
         activePhase: checkpoint.activeCycle?.phase ?? "idle",
       },
-      body: JSON.stringify(checkpoint),
+      body: JSON.stringify(compactPayload),
       updatedAt: nowIso,
     });
 
@@ -614,16 +733,17 @@ export class ExperimentOrchestrator {
 
         await this.evaluateAndUpdateReputation(agent, contract.id, result);
 
-        activeCycleState.completedTasks[contract.id] = {
+        const taskEntry: TaskExecutionCheckpoint = {
           contractId: contract.id,
           agentId: agent.id,
           result,
           reputationUpdated: true,
         };
+        activeCycleState.completedTasks[contract.id] = taskEntry;
 
         if (checkpoint) {
           checkpoint.activeCycle = activeCycleState;
-          await this.saveCheckpoint(checkpoint, false);
+          await this.saveTaskCheckpoint(experimentId, cycleNumber, taskEntry);
         }
 
         if (this.options.onTaskCheckpointed) {
@@ -696,6 +816,7 @@ export class ExperimentOrchestrator {
     this.societyConfig.currentCycle = cycleNumber + 1;
 
     if (checkpoint) {
+      await this.saveCompletedCycle(checkpoint.experimentId, cycleResult);
       checkpoint.completedCycles = [...this.cycles];
       checkpoint.activeCycle = undefined;
       checkpoint.consecutiveLowReliability = Object.fromEntries(

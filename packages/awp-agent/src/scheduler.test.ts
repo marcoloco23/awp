@@ -316,4 +316,111 @@ describe("Durable mid-cycle kill-and-resume with zero duplicate side effects", (
       await store.close();
     }
   });
+
+  it("persists split per-cycle and per-task checkpoints and preserves legacy inline load compatibility", async () => {
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    const now = new Date().toISOString();
+
+    try {
+      const agents: AgentAdapter[] = Array.from({ length: 2 }, (_, idx) => {
+        const id = `split-agent-${idx}`;
+        const did = `did:awp:split:${idx}`;
+        return {
+          id,
+          did,
+          workspace: `/mem/${id}`,
+          getIdentity: async () => ({ name: id, did }),
+          executeTask: async (task: AgentTask): Promise<TaskResult> => ({
+            success: true,
+            output: `Done ${task.contractId}`,
+            tokens: { input: 50, output: 20 },
+            durationMs: 1,
+            toolCalls: [],
+          }),
+          getReputation: async () => ({
+            agentDid: did,
+            agentName: id,
+            dimensions: {
+              reliability: { score: 0.8, confidence: 0.7, sampleSize: 1, lastSignal: now },
+            },
+            overallScore: 0.8,
+          }),
+        };
+      });
+
+      const society: SocietyConfig = {
+        id: "soc-split",
+        manifestoId: testManifesto.id,
+        path: "/mem/soc-split",
+        createdAt: now,
+        status: "active",
+        agents: agents.map((a) => a.workspace),
+        currentCycle: 0,
+        seed: 11,
+      };
+
+      const manifesto: ManifestoConfig = {
+        ...testManifesto,
+        constraints: { ...testManifesto.constraints, taskBudgetPerCycle: 2 },
+      };
+      const engine = new PolicyEngine({ store, manifesto });
+      const orch = new ExperimentOrchestrator(
+        manifesto,
+        agents,
+        new MetricsCollector(),
+        society,
+        11,
+        engine,
+        { store, storeOnly: true, quiet: true, experimentId: "exp-split-ckpt" }
+      );
+
+      await orch.runExperiment(2);
+
+      // Header document stays compact while per-cycle docs hold immutable cycle payloads
+      const headerDoc = await store.documents.get("checkpoints/exp-split-ckpt.json");
+      expect(headerDoc).not.toBeNull();
+      if (!headerDoc) throw new Error("Expected checkpoint header document");
+      const rawHeader = JSON.parse(headerDoc.body) as {
+        completedCycles: unknown[];
+        completedCycleNumbers: number[];
+      };
+      expect(rawHeader.completedCycles).toEqual([]);
+      expect(rawHeader.completedCycleNumbers).toEqual([0, 1]);
+      expect(await store.documents.get("checkpoints/exp-split-ckpt/cycle-0.json")).not.toBeNull();
+      expect(await store.documents.get("checkpoints/exp-split-ckpt/cycle-1.json")).not.toBeNull();
+
+      // loadCheckpoint transparently rehydrates full completedCycles
+      const loaded = await orch.loadCheckpoint("exp-split-ckpt");
+      expect(loaded).not.toBeNull();
+      if (!loaded) throw new Error("Expected hydrated checkpoint");
+      expect(loaded.completedCycles).toHaveLength(2);
+      expect(loaded.completedCycles.map((c) => c.cycleNumber)).toEqual([0, 1]);
+
+      // Legacy inline checkpoint (without completedCycleNumbers) still loads verbatim
+      await store.documents.upsert({
+        key: "checkpoints/exp-legacy-inline.json",
+        docType: "experiment-checkpoint",
+        frontmatter: { experimentId: "exp-legacy-inline" },
+        body: JSON.stringify({
+          experimentId: "exp-legacy-inline",
+          societyId: "soc-split",
+          manifestoId: manifesto.id,
+          startedAt: now,
+          completedCycles: [loaded.completedCycles[0]],
+          consecutiveLowReliability: {},
+          updatedAt: now,
+        }),
+        updatedAt: now,
+      });
+
+      const legacyLoaded = await orch.loadCheckpoint("exp-legacy-inline");
+      expect(legacyLoaded).not.toBeNull();
+      if (!legacyLoaded) throw new Error("Expected legacy inline checkpoint");
+      expect(legacyLoaded.completedCycles).toHaveLength(1);
+      expect(legacyLoaded.completedCycles[0].cycleNumber).toBe(0);
+    } finally {
+      await store.close();
+    }
+  });
 });
