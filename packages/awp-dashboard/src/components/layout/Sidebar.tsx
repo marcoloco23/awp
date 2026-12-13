@@ -14,10 +14,12 @@ import {
   RefreshCw,
   Activity,
   Network,
+  ShieldCheck,
 } from "lucide-react";
 
 const navItems = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
+  { href: "/approvals", label: "HitL Approvals", icon: ShieldCheck },
   { href: "/org", label: "Organizations", icon: Network },
   { href: "/projects", label: "Projects", icon: FolderKanban },
   { href: "/reputation", label: "Reputation", icon: Shield },

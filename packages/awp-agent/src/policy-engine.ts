@@ -51,6 +51,7 @@ import {
   type EscalationStep,
 } from "@agent-workspace/utils";
 import type { AntiPatternDetection } from "./anti-patterns.js";
+import { getGlobalTelemetry, type AwpTelemetry } from "./telemetry.js";
 import type { AgentReputation, ManifestoConfig } from "./types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -131,6 +132,8 @@ export interface PolicyEngineOptions {
   onDeprecationWarning?: (message: string) => void;
   /** Optional observer invoked after every `PolicyDecision` (Phase 3 / OTel hook) */
   onDecision?: (decision: PolicyDecision) => void | Promise<void>;
+  /** Optional OpenTelemetry GenAI tracer (defaults to global tracer, no-op unless OTEL_* is set) */
+  telemetry?: AwpTelemetry;
 }
 
 /**
@@ -402,12 +405,14 @@ export class PolicyEngine {
   private mode: PolicyEnforcementMode;
   private readonly now: () => Date;
   private readonly onDecision?: (decision: PolicyDecision) => void | Promise<void>;
+  private readonly telemetry?: AwpTelemetry;
   private readonly deprecationWarnings: string[];
 
   constructor(options: PolicyEngineOptions) {
     this.store = options.store;
     this.now = options.now ?? (() => new Date());
     this.onDecision = options.onDecision;
+    this.telemetry = options.telemetry;
 
     if (options.manifesto) {
       const normalized = normalizeLegacyGovernance(
@@ -497,6 +502,25 @@ export class PolicyEngine {
     });
 
     decision.eventSeq = event.seq;
+
+    const tracer = this.telemetry ?? getGlobalTelemetry();
+    if (tracer.isEnabled()) {
+      tracer.recordInstantSpan(
+        "policy_decision",
+        {
+          "awp.policy.rule": decision.rule,
+          "awp.policy.outcome": decision.outcome,
+          "awp.policy.allowed": decision.allowed,
+          "awp.policy.mode": decision.mode,
+          "awp.policy.advisory_override": decision.advisoryOverride,
+          "gen_ai.agent.id": decision.actorDid,
+          ...(decision.orgId ? { "awp.org_id": decision.orgId } : {}),
+          ...(decision.eventSeq !== undefined ? { "awp.event_seq": decision.eventSeq } : {}),
+        },
+        decision.allowed ? { code: "OK" } : { code: "ERROR", message: decision.reason }
+      );
+    }
+
     if (this.onDecision) {
       await this.onDecision(decision);
     }

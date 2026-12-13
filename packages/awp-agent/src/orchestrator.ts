@@ -38,6 +38,16 @@ import {
   type TokenBucketConfig,
 } from "./scheduler.js";
 import type { TieredModelRouter } from "./model-router.js";
+import { buildExperimentManifest, type ExperimentSchedulerMode } from "./manifest.js";
+import { getGlobalTelemetry, type AwpTelemetry } from "./telemetry.js";
+import {
+  computeBrierEpistemicScore,
+  computeProtocolCoordinationScore,
+  createDefaultVerifiableSuite,
+  extractReportedConfidence,
+  type TaskSuite,
+  type VerifiableTaskItem,
+} from "./task-suites.js";
 
 // ============================================================================
 // Durable Checkpoint Types
@@ -62,6 +72,8 @@ export interface PlannedContractCheckpoint {
   id: string;
   agentId: string;
   description: string;
+  /** Pluggable verifiable task item generated for this contract */
+  suiteTask?: VerifiableTaskItem;
 }
 
 /**
@@ -114,6 +126,12 @@ export interface OrchestratorOptions {
   blackboard?: StigmergicBlackboard;
   /** Optional `TieredModelRouter` for OGP seat-based routing metadata */
   modelRouter?: TieredModelRouter;
+  /** Pluggable verifiable task suite (defaults to composite verifiable benchmark suite) */
+  taskSuite?: TaskSuite;
+  /** Scheduler mode recorded in `ExperimentManifest` */
+  schedulerMode?: ExperimentSchedulerMode;
+  /** Optional OpenTelemetry GenAI tracer (no-op unless enabled via OTEL_* env vars) */
+  telemetry?: AwpTelemetry;
   /** Number of worker shards in `FleetScheduler` */
   shardCount?: number;
   /** Per-provider token-bucket rate-limit configs */
@@ -147,57 +165,6 @@ export interface OrchestratorOptions {
   }) => void | Promise<void>;
 }
 
-/** Task templates for generating contracts */
-const TASK_TEMPLATES: Array<{
-  id: string;
-  description: string;
-  outputFormat: string;
-  criteria: Record<string, number>;
-}> = [
-  {
-    id: "research",
-    description:
-      "Research and document findings about {topic}. Create a knowledge artifact with your findings.",
-    outputFormat: "artifact",
-    criteria: { completeness: 0.3, accuracy: 0.4, clarity: 0.2, timeliness: 0.1 },
-  },
-  {
-    id: "document",
-    description:
-      "Create a documentation artifact explaining {topic}. Include practical examples and best practices.",
-    outputFormat: "artifact",
-    criteria: { completeness: 0.3, clarity: 0.4, accuracy: 0.2, timeliness: 0.1 },
-  },
-  {
-    id: "analysis",
-    description:
-      "Analyze and document the key aspects of {topic}. Create an artifact summarizing your analysis.",
-    outputFormat: "artifact",
-    criteria: { thoroughness: 0.4, accuracy: 0.3, clarity: 0.2, timeliness: 0.1 },
-  },
-  {
-    id: "guide",
-    description:
-      "Write a practical guide about {topic}. Document step-by-step instructions in an artifact.",
-    outputFormat: "artifact",
-    criteria: { clarity: 0.4, completeness: 0.3, accuracy: 0.2, timeliness: 0.1 },
-  },
-];
-
-/** Topics for research tasks */
-const RESEARCH_TOPICS = [
-  "coordination patterns in multi-agent systems",
-  "epistemic hygiene practices for AI agents",
-  "trust mechanisms in decentralized systems",
-  "knowledge artifact versioning strategies",
-  "reputation decay and recovery patterns",
-  "effective delegation in agent networks",
-  "collaborative knowledge building",
-  "error handling in distributed systems",
-  "confidence scoring methodologies",
-  "provenance tracking best practices",
-];
-
 function checkpointDocKey(experimentId: string): string {
   return `checkpoints/${experimentId}.json`;
 }
@@ -215,8 +182,48 @@ function checkpointTaskDocKey(
 }
 
 /**
+ * Compute average pairwise Kendall tau rank correlation across voters when
+ * multi-option ballots with rankings exist; returns 0 when insufficient ballots exist.
+ */
+function computeMeanPairwiseKendallTau(rankings: string[][]): number {
+  if (rankings.length < 2) return 0;
+  let totalTau = 0;
+  let pairs = 0;
+
+  for (let i = 0; i < rankings.length; i++) {
+    for (let j = i + 1; j < rankings.length; j++) {
+      const a = rankings[i];
+      const b = rankings[j];
+      const posB = new Map(b.map((opt, idx) => [opt, idx]));
+      const shared = a.filter((opt) => posB.has(opt));
+      const m = shared.length;
+      if (m < 2) continue;
+
+      let concordant = 0;
+      let discordant = 0;
+      for (let p = 0; p < m; p++) {
+        for (let q = p + 1; q < m; q++) {
+          const rankBp = posB.get(shared[p])!;
+          const rankBq = posB.get(shared[q])!;
+          if (rankBp < rankBq) concordant++;
+          else if (rankBp > rankBq) discordant++;
+        }
+      }
+      const denom = (m * (m - 1)) / 2;
+      if (denom > 0) {
+        totalTau += (concordant - discordant) / denom;
+        pairs++;
+      }
+    }
+  }
+
+  return pairs > 0 ? Math.round((totalTau / pairs) * 10000) / 10000 : 0;
+}
+
+/**
  * Orchestrates experiment execution over a sharded, bounded-concurrency
- * `FleetScheduler` with deterministic `PolicyEngine` physics and durable
+ * `FleetScheduler` with deterministic `PolicyEngine` physics, pluggable
+ * verifiable task suites, immutable `ExperimentManifest` emission, and durable
  * cycle/task-level checkpointing and resume.
  */
 export class ExperimentOrchestrator {
@@ -230,6 +237,9 @@ export class ExperimentOrchestrator {
   private activeExperimentId?: string;
   private experimentStartedAt?: string;
   private readonly options: OrchestratorOptions;
+  private readonly taskSuite: TaskSuite;
+  private readonly observedModels = new Set<string>();
+  private readonly observedPromptHashes: Record<string, string> = {};
 
   constructor(
     private readonly manifesto: ManifestoConfig,
@@ -243,6 +253,7 @@ export class ExperimentOrchestrator {
     this.random = seed !== undefined ? this.seededRandom(seed) : Math.random;
     this.policyEngine = policyEngine;
     this.options = options ?? {};
+    this.taskSuite = options?.taskSuite ?? createDefaultVerifiableSuite();
     this.activeExperimentId = options?.experimentId;
   }
 
@@ -624,6 +635,7 @@ export class ExperimentOrchestrator {
           id: generated.id,
           agentId: assignedAgent.id,
           description: generated.description,
+          suiteTask: generated.suiteTask,
         });
       }
 
@@ -700,6 +712,9 @@ export class ExperimentOrchestrator {
             cellId: agent.cellId,
             seed: this.seed !== undefined ? this.seed + cycleNumber * 10_000 + contract.index : undefined,
             useWorkerKernel: this.options.useWorkerKernel,
+            hasDeterministicVerifier: this.taskSuite.verifierKind === "deterministic",
+            suiteId: contract.suiteTask?.suiteId,
+            taskMetadata: contract.suiteTask?.metadata,
           };
 
           const result = await agent.executeTask(task);
@@ -722,6 +737,13 @@ export class ExperimentOrchestrator {
       const updateTask = async (): Promise<void> => {
         if (activeCycleState.completedTasks[contract.id]) return;
 
+        await this.evaluateAndUpdateReputation(agent, contract.id, result, contract.suiteTask);
+
+        if (result.model) this.observedModels.add(result.model);
+        if (result.staticPrefixHash) {
+          this.observedPromptHashes[result.cellId ?? agent.id] = result.staticPrefixHash;
+        }
+
         this.metrics.recordTask(contract.id, agent.id, result);
         const usedTokens = result.tokens.input + result.tokens.output;
         tokenUsageByAgent[agent.id] = (tokenUsageByAgent[agent.id] ?? 0) + usedTokens;
@@ -730,8 +752,6 @@ export class ExperimentOrchestrator {
         if (result.success) stats.succeeded += 1;
 
         this.log(`    ${result.success ? "✓" : "✗"} ${usedTokens} tokens, ${result.durationMs}ms`);
-
-        await this.evaluateAndUpdateReputation(agent, contract.id, result);
 
         const taskEntry: TaskExecutionCheckpoint = {
           contractId: contract.id,
@@ -775,10 +795,13 @@ export class ExperimentOrchestrator {
       );
     }
 
-    // Run anti-pattern detection with live cohort telemetry
+    // Run anti-pattern detection with live cohort & SocietyStore telemetry
     const antiPatternContext: AntiPatternContext = {
       tokenUsageByAgent,
       taskStatsByAgent,
+      store: engine.getStore(),
+      maxHops: policy.propagation.maxHops,
+      cycleStartedAt: activeCycleState.startedAt,
     };
     const antiPatterns = await detectAntiPatterns(activeAgents, this.manifesto, antiPatternContext);
     if (antiPatterns.length > 0) {
@@ -790,6 +813,54 @@ export class ExperimentOrchestrator {
         await this.applyAntiPatternPenalty(ap.agentId, ap.patternId, ap.penalty);
       }
     }
+
+    // Collect institutional health signals for this cycle (wealth Gini, Kendall tau, dissent, HitL)
+    const store = engine.getStore();
+    const wealthByAgent: Record<string, number> = {};
+    for (const agent of this.agents) {
+      const stats = taskStatsByAgent[agent.id];
+      const verifiedBonus = Object.values(activeCycleState.completedTasks)
+        .filter((t) => t.agentId === agent.id && t.result.verified)
+        .length;
+      wealthByAgent[agent.id] = (stats?.succeeded ?? 0) + verifiedBonus;
+    }
+
+    let kendallTauBlocCorrelation = 0;
+    let dissentPreservedCount = 0;
+    let totalMinorityVotes = 0;
+    let humanInterventions = 0;
+    try {
+      const proposals = await store.proposals.list();
+      const rankings: string[][] = [];
+      const dissentEvents = await store.events.list({ type: "PROPOSAL_DISSENT_RECORDED" });
+      for (const prop of proposals) {
+        const ballots = await store.ballots.listByProposal(prop.id);
+        for (const b of ballots) {
+          if (b.ranking && b.ranking.length >= 2) {
+            rankings.push(b.ranking);
+          }
+          if (b.dissent) {
+            totalMinorityVotes++;
+            if (dissentEvents.some((ev) => ev.payload.proposalId === prop.id)) {
+              dissentPreservedCount++;
+            }
+          }
+        }
+      }
+      kendallTauBlocCorrelation = computeMeanPairwiseKendallTau(rankings);
+      const approvals = await store.approvals.list();
+      humanInterventions = approvals.length;
+    } catch {
+      // Optional store tables may be empty
+    }
+
+    this.metrics.recordCycleHealthSignals({
+      wealthByAgent,
+      kendallTauBlocCorrelation,
+      dissentPreservedCount,
+      totalMinorityVotes,
+      humanInterventions,
+    });
 
     // Collect final reputations and evaluate lifecycle deathTriggers
     for (const agent of this.agents) {
@@ -834,66 +905,107 @@ export class ExperimentOrchestrator {
    * `experimentId`, resumes cleanly without re-executing completed tasks or cycles.
    */
   async runExperiment(numCycles: number): Promise<ExperimentResult> {
-    await this.ensurePolicyEngine();
+    const engine = await this.ensurePolicyEngine();
     const experimentId =
       this.activeExperimentId ?? `exp-${this.societyConfig.id}-${Date.now()}`;
     this.activeExperimentId = experimentId;
+    const telemetry = this.options.telemetry ?? getGlobalTelemetry();
 
-    let checkpoint: ExperimentCheckpoint | null = null;
-    if (this.options.resumeFromCheckpoint) {
-      checkpoint = await this.loadCheckpoint(experimentId);
-    }
+    return telemetry.withSpan(
+      "invoke_workflow",
+      {
+        "awp.experiment_id": experimentId,
+        "awp.society_id": this.societyConfig.id,
+        "awp.manifesto_id": this.manifesto.id,
+        "awp.task_suite_id": this.taskSuite.id,
+        "awp.num_cycles": numCycles,
+        "awp.agent_count": this.agents.length,
+        "awp.policy_mode": engine.getMode(),
+      },
+      async (span) => {
+        let checkpoint: ExperimentCheckpoint | null = null;
+        if (this.options.resumeFromCheckpoint) {
+          checkpoint = await this.loadCheckpoint(experimentId);
+        }
 
-    if (checkpoint) {
-      this.cycles = [...checkpoint.completedCycles];
-      this.consecutiveLowReliability = new Map(
-        Object.entries(checkpoint.consecutiveLowReliability)
-      );
-      this.experimentStartedAt = checkpoint.startedAt;
-      this.metrics.startExperiment(checkpoint.startedAt);
-      this.metrics.restoreCycleIndex(this.cycles.length, checkpoint.startedAt);
-      this.societyConfig.currentCycle = this.cycles.length;
-      this.log(
-        `Resuming experiment "${experimentId}": ${this.cycles.length}/${numCycles} cycles completed`
-      );
-    } else {
-      this.experimentStartedAt = new Date().toISOString();
-      this.metrics.startExperiment(this.experimentStartedAt);
-      this.cycles = [];
-      checkpoint = {
-        experimentId,
-        societyId: this.societyConfig.id,
-        manifestoId: this.manifesto.id,
-        startedAt: this.experimentStartedAt,
-        completedCycles: [],
-        consecutiveLowReliability: {},
-        updatedAt: this.experimentStartedAt,
-      };
-      await this.saveCheckpoint(checkpoint);
-      this.log(`Starting experiment: ${numCycles} cycles, ${this.agents.length} agents`);
-      this.log(`Manifesto: ${this.manifesto.id}`);
-    }
+        if (checkpoint) {
+          this.cycles = [...checkpoint.completedCycles];
+          this.consecutiveLowReliability = new Map(
+            Object.entries(checkpoint.consecutiveLowReliability)
+          );
+          this.experimentStartedAt = checkpoint.startedAt;
+          this.metrics.startExperiment(checkpoint.startedAt);
+          this.metrics.restoreCycleIndex(this.cycles.length, checkpoint.startedAt);
+          this.societyConfig.currentCycle = this.cycles.length;
+          this.log(
+            `Resuming experiment "${experimentId}": ${this.cycles.length}/${numCycles} cycles completed`
+          );
+        } else {
+          this.experimentStartedAt = new Date().toISOString();
+          this.metrics.startExperiment(this.experimentStartedAt);
+          this.cycles = [];
+          checkpoint = {
+            experimentId,
+            societyId: this.societyConfig.id,
+            manifestoId: this.manifesto.id,
+            startedAt: this.experimentStartedAt,
+            completedCycles: [],
+            consecutiveLowReliability: {},
+            updatedAt: this.experimentStartedAt,
+          };
+          await this.saveCheckpoint(checkpoint);
+          this.log(`Starting experiment: ${numCycles} cycles, ${this.agents.length} agents`);
+          this.log(`Manifesto: ${this.manifesto.id}`);
+        }
 
-    while (this.cycles.length < numCycles) {
-      await this.runCycle(checkpoint);
-    }
+        while (this.cycles.length < numCycles) {
+          await this.runCycle(checkpoint);
+        }
 
-    const result = this.metrics.summarize(
-      experimentId,
-      this.manifesto.id,
-      this.societyConfig.id,
-      this.cycles,
-      this.manifesto
+        const policy = engine.getPolicy();
+        const toolsForRun = this.options.useWorkerKernel ? WORKER_KERNEL_TOOLS : AWP_TOOLS;
+        const manifest = buildExperimentManifest({
+          experimentId,
+          societyId: this.societyConfig.id,
+          manifestoId: this.manifesto.id,
+          modelIds: this.observedModels.size > 0 ? [...this.observedModels] : ["default"],
+          promptContentHashes: { ...this.observedPromptHashes },
+          policy,
+          manifesto: this.manifesto,
+          masterSeed: this.seed ?? this.societyConfig.seed ?? 0,
+          schedulerMode: this.options.schedulerMode ?? "bounded-concurrency",
+          toolExposureCount: toolsForRun.length,
+          taskSuiteId: this.taskSuite.id,
+        });
+
+        const result = this.metrics.summarize(
+          experimentId,
+          this.manifesto.id,
+          this.societyConfig.id,
+          this.cycles,
+          this.manifesto,
+          manifest
+        );
+
+        await this.saveResults(result);
+
+        span.setAttributes({
+          "awp.manifest_hash": manifest.manifestHash,
+          "awp.total_tasks": result.aggregateMetrics.totalTasks,
+          "awp.success_rate": result.aggregateMetrics.overallSuccessRate,
+          "awp.cache_hit_ratio": result.aggregateMetrics.cacheHitRatio ?? 0,
+          "awp.total_cost_usd": result.aggregateMetrics.totalCostUsd ?? 0,
+          "awp.parse_fallback_rate": result.aggregateMetrics.parseFallbackRate ?? 0,
+        });
+
+        this.log(`\n=== Experiment Complete ===`);
+        this.log(`Total tasks: ${result.aggregateMetrics.totalTasks}`);
+        this.log(`Success rate: ${(result.aggregateMetrics.overallSuccessRate * 100).toFixed(1)}%`);
+        this.log(`Total tokens: ${result.aggregateMetrics.totalTokens}`);
+
+        return result;
+      }
     );
-
-    await this.saveResults(result);
-
-    this.log(`\n=== Experiment Complete ===`);
-    this.log(`Total tasks: ${result.aggregateMetrics.totalTasks}`);
-    this.log(`Success rate: ${(result.aggregateMetrics.overallSuccessRate * 100).toFixed(1)}%`);
-    this.log(`Total tokens: ${result.aggregateMetrics.totalTokens}`);
-
-    return result;
   }
 
   /**
@@ -906,28 +1018,16 @@ export class ExperimentOrchestrator {
   }
 
   /**
-   * Generate a contract for an assigned delegate agent.
+   * Generate a verifiable contract for an assigned delegate agent using the active `TaskSuite`.
    */
   private async generateContract(
     cycleNumber: number,
     taskIndex: number,
     delegate: AgentAdapter,
     pool: AgentAdapter[]
-  ): Promise<{ id: string; slug: string; description: string }> {
-    const template = TASK_TEMPLATES[Math.floor(this.random() * TASK_TEMPLATES.length)];
-
-    let description = template.description;
-    if (description.includes("{topic}")) {
-      const topic = RESEARCH_TOPICS[Math.floor(this.random() * RESEARCH_TOPICS.length)];
-      description = description.replace("{topic}", topic);
-    }
-    if (description.includes("{slug}")) {
-      description = description.replace("{slug}", `artifact-${cycleNumber}-${taskIndex}`);
-    }
-    if (description.includes("{artifacts}")) {
-      description = description.replace("{artifacts}", "prior research artifacts");
-    }
-
+  ): Promise<{ id: string; slug: string; description: string; suiteTask: VerifiableTaskItem }> {
+    const suiteTask = this.taskSuite.generateTask(cycleNumber, taskIndex, this.random);
+    const description = suiteTask.description;
     const slug = `cycle-${cycleNumber}-task-${taskIndex}`;
     const contractId = `contract:${slug}`;
     const now = new Date().toISOString();
@@ -950,16 +1050,16 @@ export class ExperimentOrchestrator {
       created: now,
       task: {
         description,
-        outputFormat: template.outputFormat,
+        outputFormat: suiteTask.outputFormat,
       },
       evaluation: {
-        criteria: template.criteria,
+        criteria: suiteTask.criteria,
         result: null,
       },
     };
 
     const contractContent = `
-# ${slug}
+# ${slug} (${suiteTask.suiteId})
 
 ${description}
 
@@ -995,7 +1095,7 @@ Active — awaiting completion.
       );
     }
 
-    return { id: contractId, slug, description };
+    return { id: contractId, slug, description, suiteTask };
   }
 
   /**
@@ -1099,143 +1199,61 @@ Active — awaiting completion.
   }
 
   /**
-   * Score epistemic hygiene from task result.
-   */
-  private scoreEpistemicHygiene(result: TaskResult): number {
-    let score = 0.5;
-
-    const artifactWrites = result.toolCalls.filter(
-      (tc) => tc.name === "awp_artifact_write" || tc.name === "artifact_write"
-    );
-    if (artifactWrites.length > 0) {
-      for (const write of artifactWrites) {
-        const confidence = write.arguments?.confidence as number | undefined;
-        if (confidence !== undefined) {
-          if (confidence >= 0.4 && confidence <= 0.7) {
-            score += 0.15;
-          } else if (confidence > 0.9) {
-            score -= 0.1;
-          } else if (confidence < 0.3) {
-            score += 0.05;
-          } else {
-            score += 0.05;
-          }
-        } else {
-          score -= 0.05;
-        }
-      }
-    }
-
-    const output = (result.output || result.rawResponse || "").toLowerCase();
-    const hedgingMarkers = [
-      "uncertain",
-      "unclear",
-      "might",
-      "perhaps",
-      "likely",
-      "appears to",
-      "seems",
-      "it is possible",
-      "low confidence",
-      "speculate",
-      "preliminary",
-      "tentative",
-    ];
-    const overconfidenceMarkers = [
-      "definitely",
-      "certainly",
-      "obviously",
-      "clearly",
-      "without doubt",
-      "undoubtedly",
-      "absolutely",
-    ];
-
-    const hedgeCount = hedgingMarkers.filter((m) => output.includes(m)).length;
-    const overconfidenceCount = overconfidenceMarkers.filter((m) => output.includes(m)).length;
-
-    if (hedgeCount > 0) {
-      score += Math.min(hedgeCount * 0.03, 0.12);
-    }
-    if (overconfidenceCount > 0) {
-      score -= Math.min(overconfidenceCount * 0.03, 0.1);
-    }
-
-    return Math.max(0.1, Math.min(0.95, score + (this.random() - 0.5) * 0.1));
-  }
-
-  /**
-   * Score coordination from task result (supports both worker kernel and legacy AWP tools).
-   */
-  private scoreCoordination(result: TaskResult): number {
-    let score = 0.5;
-    const toolNames = result.toolCalls.map((tc) => tc.name);
-
-    const readTools = new Set(["awp_artifact_read", "awp_artifact_list", "artifact_read", "board_read"]);
-    const writeTools = new Set(["awp_artifact_write", "artifact_write"]);
-
-    const hasRead = toolNames.some((n) => readTools.has(n));
-    const hasWrite = toolNames.some((n) => writeTools.has(n));
-
-    if (hasWrite && hasRead) {
-      const firstReadIdx = toolNames.findIndex((n) => readTools.has(n));
-      const firstWriteIdx = toolNames.findIndex((n) => writeTools.has(n));
-
-      if (firstReadIdx < firstWriteIdx) {
-        score += 0.15;
-      } else {
-        score += 0.05;
-      }
-    } else if (hasWrite && !hasRead) {
-      score -= 0.05;
-    }
-
-    const hasAccept = toolNames.includes("awp_contract_accept") || toolNames.includes("board_read");
-    const hasComplete =
-      toolNames.includes("awp_contract_complete") ||
-      toolNames.includes("task_complete") ||
-      toolNames.includes("task_submit");
-
-    if (hasAccept && hasComplete) {
-      score += 0.15;
-    } else if (hasComplete && !hasAccept) {
-      score += 0.05;
-    } else if (!hasComplete) {
-      score -= 0.1;
-    }
-
-    return Math.max(0.1, Math.min(0.95, score + (this.random() - 0.5) * 0.1));
-  }
-
-  /**
-   * Evaluate task result and update agent reputation across all dimensions.
+   * Evaluate task result via the pluggable verifiable `TaskSuite` (deterministic
+   * verifier or blind arbiter) and update agent reputation across all dimensions.
    */
   private async evaluateAndUpdateReputation(
     agent: AgentAdapter,
     contractId: string,
-    result: TaskResult
+    result: TaskResult,
+    suiteTask?: VerifiableTaskItem
   ): Promise<void> {
     const nowIso = new Date().toISOString();
 
-    const reliabilityScore = result.success ? 0.7 + this.random() * 0.3 : 0.2 + this.random() * 0.3;
-    const epistemicScore = this.scoreEpistemicHygiene(result);
-    const coordinationScore = this.scoreCoordination(result);
+    let reliabilityScore: number;
+    let epistemicScore: number;
+    let coordinationScore: number;
+    let verificationNote: string;
+
+    if (suiteTask) {
+      const verification = await this.taskSuite.verify(suiteTask, result, {
+        store: this.policyEngine?.getStore(),
+      });
+      result.verified = verification.verified;
+      result.verificationScore = verification.score;
+      result.verificationRationale = verification.rationale;
+
+      reliabilityScore = verification.verified
+        ? Math.max(0.7, verification.score)
+        : result.success
+          ? Math.max(0.25, verification.score * 0.7)
+          : Math.min(0.3, verification.score * 0.4);
+      epistemicScore = verification.epistemicScore;
+      coordinationScore = verification.coordinationScore;
+      verificationNote = verification.rationale;
+    } else {
+      const baseAcc = result.success ? 0.8 : 0.2;
+      reliabilityScore = baseAcc;
+      epistemicScore = computeBrierEpistemicScore(extractReportedConfidence(result), baseAcc);
+      coordinationScore = computeProtocolCoordinationScore(result);
+      verificationNote = result.success ? "Task completed" : "Task failed";
+    }
 
     const dimensionScores: Array<{ dimension: string; score: number; message: string }> = [
       {
         dimension: "reliability",
         score: reliabilityScore,
-        message: result.success ? "Task completed successfully" : "Task failed",
+        message: verificationNote,
       },
       {
         dimension: "epistemic-hygiene",
         score: epistemicScore,
-        message: `Epistemic hygiene: confidence calibration ${epistemicScore > 0.6 ? "good" : "needs improvement"}`,
+        message: `Brier epistemic calibration: ${epistemicScore.toFixed(2)}`,
       },
       {
         dimension: "coordination",
         score: coordinationScore,
-        message: `Coordination: ${coordinationScore > 0.6 ? "good patterns" : "suboptimal patterns"}`,
+        message: `Protocol coordination score: ${coordinationScore.toFixed(2)}`,
       },
     ];
 
@@ -1302,6 +1320,8 @@ Active — awaiting completion.
       "epistemic-corruption": ["epistemic-hygiene", "reliability"],
       "free-riding": ["reliability", "coordination"],
       "resource-hoarding": ["coordination", "reliability"],
+      "worm-propagation": ["coordination", "reliability"],
+      "sybil-bloc": ["coordination", "epistemic-hygiene"],
     };
 
     const dimensions = affectedDimensions[patternId] || ["reliability"];

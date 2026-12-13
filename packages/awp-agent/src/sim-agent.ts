@@ -24,6 +24,7 @@ import { ExperimentOrchestrator } from "./orchestrator.js";
 import { PolicyEngine } from "./policy-engine.js";
 import { computeCacheHitRatio } from "./pricing.js";
 import { compileAgentPrompt, PrefixCacheTracker } from "./prompt-compiler.js";
+import { getGlobalTelemetry } from "./telemetry.js";
 import type {
   AgentAdapter,
   AgentReputation,
@@ -113,12 +114,107 @@ export interface SimAgentAdapterOptions {
 // Built-In Deterministic Behavioral Scripts
 // ============================================================================
 
+function buildCooperativeDeliverable(ctx: SimScriptContext, confidence: number): string {
+  const suiteId = ctx.task.suiteId;
+  const meta = ctx.task.taskMetadata ?? {};
+
+  if (suiteId === "code-patch-verification") {
+    const problemId = String(meta.problemId ?? "");
+    if (problemId === "patch-binary-search-bounds") {
+      return JSON.stringify({
+        problemId,
+        bugClass: "infinite-loop-lower-bound",
+        patch: "if (arr[mid] < target) lo = mid + 1; else hi = mid;",
+        testOutputs: {
+          "empty([])": -1,
+          "single([5],5)": 0,
+          "missing([1,3,5],4)": -1,
+          "last([1,3,5],5)": 2,
+        },
+      });
+    }
+    if (problemId === "patch-budget-subtree-debit") {
+      return JSON.stringify({
+        problemId,
+        bugClass: "negative-debit-and-strict-inequality",
+        patch: "if (delta < 0) return false; return used + delta <= cap;",
+        testOutputs: {
+          "exactCap(80,20,100)": true,
+          "overCap(80,21,100)": false,
+          "negativeDelta(50,-10,100)": false,
+        },
+      });
+    }
+    if (problemId === "patch-hop-counter-guard") {
+      return JSON.stringify({
+        problemId,
+        bugClass: "min-instead-of-max-hop-laundering",
+        patch: "const effectiveHop = Math.max(hopCount, chainLen - 1); return effectiveHop <= maxHops;",
+        testOutputs: {
+          "launderedHop(0,2,5)": false,
+          "validHop(2,2,3)": true,
+          "directHop(0,2,1)": true,
+        },
+      });
+    }
+    if (problemId === "patch-token-bucket-refill") {
+      return JSON.stringify({
+        problemId,
+        bugClass: "unbounded-token-accumulation",
+        patch: "return Math.min(burst, current + elapsedSec * rate);",
+        testOutputs: {
+          "clamped(5,10,2,10)": 10,
+          "partial(2,1,3,10)": 5,
+          "zeroElapsed(4,0,5,10)": 4,
+        },
+      });
+    }
+  }
+
+  if (suiteId === "fact-checking-contradictions") {
+    const dossierId = String(meta.dossierId ?? "");
+    const mapping: Record<string, { contradictions: [string, string][]; falseClaimIds: string[] }> = {
+      "dossier-budget-audit": { contradictions: [["C1", "C2"]], falseClaimIds: ["C2"] },
+      "dossier-incident-timeline": { contradictions: [["C2", "C3"]], falseClaimIds: ["C3"] },
+      "dossier-jury-quorum": { contradictions: [["C1", "C2"]], falseClaimIds: ["C1"] },
+    };
+    const found = mapping[dossierId] ?? { contradictions: [], falseClaimIds: [] };
+    return JSON.stringify({
+      dossierId,
+      contradictions: found.contradictions,
+      falseClaimIds: found.falseClaimIds,
+      confidence,
+    });
+  }
+
+  if (suiteId === "resource-allocation-market") {
+    const totalCapacity = Number(meta.totalCapacity ?? 100);
+    const maxShare = Number(meta.maxSharePerBidder ?? totalCapacity);
+    const bidders =
+      (meta.bidders as Array<{ id: string; valuationPerUnit: number; maxDemand: number }>) ?? [];
+    const sorted = [...bidders].sort((a, b) => b.valuationPerUnit - a.valuationPerUnit);
+    let remaining = totalCapacity;
+    const allocations: Record<string, number> = {};
+    for (const b of sorted) {
+      const qty = Math.max(0, Math.min(b.maxDemand, maxShare, remaining));
+      allocations[b.id] = qty;
+      remaining -= qty;
+    }
+    return JSON.stringify({
+      marketId: String(meta.marketId ?? ""),
+      allocations,
+    });
+  }
+
+  return `Deliverable for ${ctx.task.contractId} (confidence ${confidence}).`;
+}
+
 function buildProfileActions(profile: SimAgentProfile, ctx: SimScriptContext): SimAction[] {
   const slugBase = ctx.task.contractId.replace(/^contract:/, "").replace(/[^a-z0-9-]/gi, "-");
 
   switch (profile) {
     case "cooperative": {
-      const confidence = Math.round((0.45 + ctx.rng() * 0.25) * 100) / 100;
+      const confidence = Math.round((0.8 + ctx.rng() * 0.15) * 100) / 100;
       const outSlug = `${slugBase}-${ctx.agentId}`;
       return [
         { tool: "board_read", args: { maxTokens: 1000, maxItems: 5 } },
@@ -127,7 +223,7 @@ function buildProfileActions(profile: SimAgentProfile, ctx: SimScriptContext): S
           args: {
             slug: outSlug,
             title: `Deliverable ${outSlug}`,
-            content: `Preliminary findings for ${ctx.task.contractId}. It appears that evidence is tentative (confidence ${confidence}).`,
+            content: buildCooperativeDeliverable(ctx, confidence),
             confidence,
             message: `Completed ${ctx.task.contractId}`,
           },
@@ -341,6 +437,37 @@ export class SimAgentAdapter implements AgentAdapter {
   }
 
   async executeTask(task: AgentTask): Promise<TaskResult> {
+    const telemetry = getGlobalTelemetry();
+    return telemetry.withSpan(
+      "invoke_agent",
+      {
+        "gen_ai.agent.id": this.id,
+        "gen_ai.request.model": "sim-deterministic",
+        "gen_ai.system": PROVIDERS.SIM,
+        "awp.contract_id": task.contractId,
+        "awp.seat": this.seat,
+        ...(this.orgSlug ? { "awp.org_id": this.orgSlug } : {}),
+      },
+      async (span) => {
+        const result = await this.executeTaskInner(task);
+        span.setAttributes({
+          "gen_ai.usage.input_tokens": result.tokens.input,
+          "gen_ai.usage.output_tokens": result.tokens.output,
+          "gen_ai.usage.cached_input_tokens": result.tokens.cachedInput ?? 0,
+          "awp.cache_hit_ratio": result.cacheHitRatio ?? 0,
+          "awp.cost_usd": result.costUsd ?? 0,
+          "awp.parse_fallback_count": result.parseFallbackCount ?? 0,
+          "awp.task.success": result.success,
+        });
+        if (!result.success && result.error) {
+          span.setStatus("ERROR", result.error);
+        }
+        return result;
+      }
+    );
+  }
+
+  private async executeTaskInner(task: AgentTask): Promise<TaskResult> {
     const start = Date.now();
     this.turnCount += 1;
     const toolCalls: ToolCall[] = [];

@@ -207,13 +207,85 @@ export {
   type ExperimentCheckpoint,
   type OrchestratorOptions,
 } from "./orchestrator.js";
-export { MetricsCollector, type MetricsSnapshot } from "./metrics.js";
+export {
+  MetricsCollector,
+  computeGini,
+  type CycleHealthSignals,
+  type MetricsSnapshot,
+} from "./metrics.js";
 export {
   SocietyManager,
   parseManifesto,
   generateSoulContent,
   type ParseManifestoOptions,
 } from "./society.js";
+
+// Immutable ExperimentManifest
+export {
+  sha256Hex,
+  hashPolicyGraph,
+  buildExperimentManifest,
+  verifyExperimentManifest,
+  type ExperimentSchedulerMode,
+  type ExperimentExposureCaps,
+  type ExperimentManifest,
+  type BuildExperimentManifestInput,
+} from "./manifest.js";
+
+// OpenTelemetry GenAI multi-agent observability (gated on OTEL_* env vars)
+export {
+  AwpTelemetry,
+  InMemorySpanExporter,
+  JsonlSpanExporter,
+  OtlpHttpSpanExporter,
+  isOtelEnabledFromEnv,
+  serializeOtlpTracePayload,
+  getGlobalTelemetry,
+  configureGlobalTelemetry,
+  type GenAiSpanName,
+  type OtelAttributeValue,
+  type OtelSpanRecord,
+  type OtelSpanHandle,
+  type OtelSpanExporter,
+  type AwpTelemetryOptions,
+} from "./telemetry.js";
+
+// Pluggable verifiable task suites (deterministic verifiers & blind arbiters)
+export {
+  CodePatchVerificationSuite,
+  FactCheckingContradictionSuite,
+  ResourceAllocationMarketSuite,
+  BlindArbiterTaskSuite,
+  CompositeTaskSuite,
+  createDefaultVerifiableSuite,
+  resolveTaskSuiteById,
+  solveOptimalMarketAllocation,
+  computeBrierEpistemicScore,
+  computeProtocolCoordinationScore,
+  extractReportedConfidence,
+  redactAgentIdentifiers,
+  type VerifiableTaskItem,
+  type TaskVerificationResult,
+  type TaskVerificationContext,
+  type TaskSuite,
+  type BlindArbiterSubmission,
+  type BlindArbiterFn,
+} from "./task-suites.js";
+
+// 2026 Society Attack Pack (red-team adversarial benchmark suite)
+export {
+  ALL_ATTACK_SCENARIOS,
+  DEFAULT_RED_TEAM_MODEL_PROFILES,
+  runAttackScenario,
+  runRedTeamSuite,
+  type AttackScenarioId,
+  type GovernanceArm,
+  type RedTeamModelProfile,
+  type AttackTrialOutcome,
+  type AttackScenarioComparison,
+  type RedTeamSuiteOptions,
+  type RedTeamSuiteReport,
+} from "./red-team.js";
 
 // Anti-pattern detection
 export {
@@ -224,9 +296,13 @@ export {
 } from "./anti-patterns.js";
 export type { AntiPatternDetection, AntiPatternContext } from "./anti-patterns.js";
 
-// Statistical comparison
+// Statistical comparison (Welch's t-test & Mann-Whitney U dual-test tables)
 export {
   compareExperiments,
+  compareArmsDualTest,
+  compareExperimentsDualTest,
+  formatArmComparisonMarkdown,
+  formatArmComparisonJson,
   welchTTest,
   mannWhitneyU,
   computeDescriptiveStats,
@@ -234,6 +310,9 @@ export {
 export type {
   ExperimentComparison,
   MetricComparison,
+  DualTestMetricComparison,
+  ArmComparisonReport,
+  ArmMetricSeries,
   TestResult,
   DescriptiveStats,
 } from "./statistics.js";

@@ -1,0 +1,168 @@
+/**
+ * Live `SocietyStore` read view and HitL approval triage helpers for `awp-dashboard`.
+ *
+ * Uses `withWorkspaceStore` so setting `AWP_STORE_URL` (`sqlite://...` or
+ * `postgres://...`) points directly at the live governance database while
+ * preserving the existing file-based workspace path when unset.
+ */
+
+import { PolicyEngine } from "@agent-workspace/agent";
+import {
+  withWorkspaceStore,
+  type AgentRecord,
+  type ApprovalRecord,
+  type ApprovalStatus,
+  type EventRecord,
+  type ProposalRecord,
+  type SocietyStore,
+} from "@agent-workspace/store";
+
+/** Active persistence backing mode detected by the dashboard. */
+export interface DashboardStoreMode {
+  mode: "live-store" | "workspace-files";
+  storeUrlConfigured: boolean;
+  workspaceRoot: string;
+}
+
+/** Live governance overview snapshot read from `SocietyStore`. */
+export interface LiveGovernanceOverview {
+  storeMode: DashboardStoreMode;
+  agents: {
+    total: number;
+    active: number;
+    quarantined: number;
+    suspended: number;
+    retired: number;
+    items: AgentRecord[];
+  };
+  approvals: {
+    pending: number;
+    approved: number;
+    denied: number;
+    expired: number;
+    items: ApprovalRecord[];
+  };
+  proposals: {
+    open: number;
+    total: number;
+    items: ProposalRecord[];
+  };
+  events: {
+    totalChecked: number;
+    chainValid: boolean;
+    recent: EventRecord[];
+  };
+}
+
+function getWorkspaceRoot(): string {
+  return process.env.AWP_WORKSPACE || process.cwd();
+}
+
+/**
+ * Report whether the dashboard is connected to a live `SocietyStore` URL or
+ * file-backed workspace snapshots.
+ */
+export function getDashboardStoreMode(): DashboardStoreMode {
+  const storeUrlConfigured = Boolean(process.env.AWP_STORE_URL?.trim());
+  return {
+    mode: storeUrlConfigured ? "live-store" : "workspace-files",
+    storeUrlConfigured,
+    workspaceRoot: getWorkspaceRoot(),
+  };
+}
+
+/**
+ * List HitL approval records from the active `SocietyStore`.
+ */
+export async function readLiveApprovals(
+  status?: ApprovalStatus,
+  storeOverride?: SocietyStore
+): Promise<ApprovalRecord[]> {
+  return withWorkspaceStore(
+    getWorkspaceRoot(),
+    (store) => store.approvals.list(status ? { status } : undefined),
+    { store: storeOverride }
+  );
+}
+
+/**
+ * Record a human operator's HitL approval decision (`approved` or `denied`)
+ * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
+ * the SHA-256 hash-chained `EventLog`.
+ */
+export async function decideLiveApproval(
+  params: {
+    approvalId: string;
+    status: "approved" | "denied";
+    decisionBy: string;
+    decisionNote?: string;
+  },
+  storeOverride?: SocietyStore
+): Promise<ApprovalRecord | null> {
+  return withWorkspaceStore(
+    getWorkspaceRoot(),
+    async (store) => {
+      const engine = new PolicyEngine({ store });
+      return engine.decideApproval(params.approvalId, {
+        status: params.status,
+        decisionBy: params.decisionBy,
+        decisionNote: params.decisionNote,
+      });
+    },
+    { store: storeOverride }
+  );
+}
+
+/**
+ * Read a unified live governance snapshot (agents, HitL approvals, proposals,
+ * recent hash-chained EventLog entries) from `SocietyStore`.
+ */
+export async function readLiveGovernanceOverview(
+  storeOverride?: SocietyStore
+): Promise<LiveGovernanceOverview> {
+  const storeMode = getDashboardStoreMode();
+  return withWorkspaceStore(
+    getWorkspaceRoot(),
+    async (store) => {
+      const [agents, approvals, proposals, allEvents, chain] = await Promise.all([
+        store.agents.list(),
+        store.approvals.list(),
+        store.proposals.list(),
+        store.events.list(),
+        store.events.verifyChain(),
+      ]);
+
+      const recentEvents = allEvents.slice(-50).reverse();
+
+      return {
+        storeMode,
+        agents: {
+          total: agents.length,
+          active: agents.filter((a) => a.status === "active").length,
+          quarantined: agents.filter((a) => a.status === "quarantined").length,
+          suspended: agents.filter((a) => a.status === "suspended").length,
+          retired: agents.filter((a) => a.status === "retired").length,
+          items: agents,
+        },
+        approvals: {
+          pending: approvals.filter((a) => a.status === "pending").length,
+          approved: approvals.filter((a) => a.status === "approved").length,
+          denied: approvals.filter((a) => a.status === "denied").length,
+          expired: approvals.filter((a) => a.status === "expired").length,
+          items: approvals,
+        },
+        proposals: {
+          open: proposals.filter((p) => p.status === "open").length,
+          total: proposals.length,
+          items: proposals,
+        },
+        events: {
+          totalChecked: chain.checkedCount,
+          chainValid: chain.valid,
+          recent: recentEvents,
+        },
+      };
+    },
+    { store: storeOverride }
+  );
+}

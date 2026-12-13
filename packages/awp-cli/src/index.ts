@@ -79,6 +79,7 @@ import {
   societyArchiveCommand,
   societyResumeCommand,
 } from "./commands/experiment.js";
+import { runExperimentCommand } from "./commands/run-experiment.js";
 import {
   manifestoValidateCommand,
   manifestoShowCommand,
@@ -621,6 +622,18 @@ program
   .option("-p, --port <port>", "Port number", "3000")
   .option("-w, --workspace <path>", "Path to AWP workspace (defaults to cwd)")
   .action(dashboardCommand);
+
+// awp run-experiment (headless experiment & red-team runner with JSONL trace export)
+program
+  .command("run-experiment")
+  .description(
+    "Run a reproducible headless experiment or 2026 Society Attack Pack from YAML/JSON config"
+  )
+  .requiredOption("-c, --config <path>", "Path to experiment YAML or JSON configuration file")
+  .option("-o, --out <dir>", "Output directory for manifest, results, comparison tables, and JSONL traces")
+  .option("--export <dir>", "Alias for --out <dir>")
+  .option("-q, --quiet", "Suppress stdout summary logging")
+  .action(runExperimentCommand);
 
 // awp experiment
 const experiment = program
