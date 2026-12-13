@@ -19,6 +19,7 @@ export type {
   AgentSeat,
   AgentRecord,
   AgentFilter,
+  BlackboardChannelKind,
   TrustTier,
   ProvenanceEnvelope,
   ArtifactRecord,
@@ -90,3 +91,18 @@ export {
   type OpenSocietyStoreOptions,
   type WorkspaceStoreSessionOptions,
 } from "./workspace-session.js";
+
+export {
+  StigmergicBlackboard,
+  DEFAULT_BLACKBOARD_CHANNEL_POLICIES,
+  estimateTokens,
+  type BlackboardChannelPolicy,
+  type StigmergicBlackboardOptions,
+  type PublishBlackboardArtifactInput,
+  type PostBlackboardMessageInput,
+  type RelayBlackboardMessageInput,
+  type BlackboardViewItem,
+  type BlackboardViewOptions,
+  type BlackboardView,
+  type BlackboardCompactionResult,
+} from "./blackboard.js";

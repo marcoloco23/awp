@@ -32,6 +32,32 @@ export {
   type SupermajorityVerificationResult,
 } from "./policy-engine.js";
 
+// Prefix-stable prompt compiler with structural provenance delimiters
+export {
+  PEER_DATA_TAG,
+  EXTERNAL_DATA_TAG,
+  TRUST_BOUNDARY_INSTRUCTIONS,
+  sanitizeUntrustedPayload,
+  renderDelimitedContent,
+  compileAgentPrompt,
+  type RenderDelimitedBlockOptions,
+  type PromptCompileInput,
+  type CompiledPrompt,
+} from "./prompt-compiler.js";
+
+// Collective decisions & Ostrom sampled peer juries
+export {
+  PeerJuryEngine,
+  type OrdinalVotingMethod,
+  type JurorReviewOrder,
+  type PeerJuryEngineOptions,
+  type CreateProposalInput,
+  type CreateProposalResult,
+  type CastBallotInput,
+  type ProposalTallyResult,
+  type TallyProposalOptions,
+} from "./jury.js";
+
 // Base agent class
 export { BaseAgent, MAX_ITERATIONS, DEFAULT_TIMEOUT_MS } from "./base-agent.js";
 

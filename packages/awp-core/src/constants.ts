@@ -146,3 +146,34 @@ export const REPUTATION_BASELINE = 0.5;
 
 /** Milliseconds per average month (30.44 days) */
 export const MS_PER_MONTH = 30.44 * 24 * 60 * 60 * 1000;
+
+// ============================================================================
+// Dual-Track Reporter Integrity Constants (Track B — EscRepVote + CARP)
+// ============================================================================
+
+/** Default Beta-Binomial alpha prior for Track B reporter integrity */
+export const REPORTER_INTEGRITY_PRIOR_ALPHA = 2;
+
+/** Default Beta-Binomial beta prior for Track B reporter integrity */
+export const REPORTER_INTEGRITY_PRIOR_BETA = 2;
+
+/** Default EscRepVote quadratic penalty scale `k` (j-th false report adds `k * j` to beta) */
+export const REPORTER_INTEGRITY_PENALTY_SCALE = 2;
+
+/** Default CARP deadband tolerance for noisy observations (`|reported - reference| <= deadband`) */
+export const REPORTER_INTEGRITY_DEADBAND = 0.15;
+
+/** Default alpha increment for an accurate report within CARP deadband */
+export const REPORTER_INTEGRITY_ACCURATE_REWARD = 1;
+
+// ============================================================================
+// Stigmergic Blackboard Constants
+// ============================================================================
+
+/** Canonical OGP-scoped stigmergic blackboard channels */
+export const BLACKBOARD_CHANNELS = [
+  "team",
+  "division",
+  "escalation",
+  "shared-artifacts",
+] as const;

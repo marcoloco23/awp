@@ -297,8 +297,10 @@ export async function exportMarkdown(
         outPath,
         stringifyDocument(profile.body, profile.frontmatter as unknown as Record<string, unknown>)
       );
-      if (profile.integrity) {
-        repMeta[profile.slug] = { integrity: profile.integrity };
+      const integrity =
+        profile.reporterIntegrity ?? profile.integrity ?? profile.frontmatter.reporterIntegrity;
+      if (integrity) {
+        repMeta[profile.slug] = { integrity };
       }
       summary.reputation += 1;
     }
@@ -630,11 +632,14 @@ export async function importMarkdown(
         if (data.type !== "reputation-profile") continue;
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as ReputationProfileFrontmatter;
+        const resolvedIntegrity = repMeta[slug]?.integrity ?? fm.reporterIntegrity;
         const record: ReputationRecord = {
           slug,
           frontmatter: fm,
           body: content,
-          ...(repMeta[slug]?.integrity ? { integrity: repMeta[slug].integrity } : {}),
+          ...(resolvedIntegrity
+            ? { integrity: resolvedIntegrity, reporterIntegrity: resolvedIntegrity }
+            : {}),
           updatedAt: fm.lastUpdated ?? fm.lastModified ?? nowIso,
         };
         await store.reputation.upsert(record);

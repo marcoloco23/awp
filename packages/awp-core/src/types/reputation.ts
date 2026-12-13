@@ -38,6 +38,25 @@ export interface ReputationSignal {
 }
 
 /**
+ * Track B reporter integrity state (Beta-Binomial posterior with EscRepVote
+ * quadratically escalating false-report penalties and CARP deadband tolerance).
+ */
+export interface ReporterIntegrityState {
+  /** Beta-Binomial alpha parameter (accurate reports + prior) */
+  alpha: number;
+  /** Beta-Binomial beta parameter (quadratically escalated false-report penalties + prior) */
+  beta: number;
+  /** Cumulative count of false/disputed reports submitted by this agent */
+  falseReportCount: number;
+  /** Total evaluated reports submitted by this agent */
+  totalReports: number;
+  /** Posterior integrity mean: `alpha / (alpha + beta)` */
+  score: number;
+  /** ISO 8601 timestamp of last update */
+  lastUpdated: string;
+}
+
+/**
  * Reputation profile frontmatter (reputation/<slug>.md).
  * Tracks multi-dimensional reputation for an agent using RDP (Reputation & Delegation Protocol).
  */
@@ -57,6 +76,8 @@ export interface ReputationProfileFrontmatter extends BaseFrontmatter {
   dimensions?: Record<string, ReputationDimension>;
   /** Domain-specific competence scores */
   domainCompetence?: Record<string, ReputationDimension>;
+  /** Track B reporter integrity posterior (EscRepVote + CARP) */
+  reporterIntegrity?: ReporterIntegrityState;
   /** Full history of reputation signals */
   signals: ReputationSignal[];
 }

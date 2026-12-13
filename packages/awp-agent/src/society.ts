@@ -20,6 +20,7 @@ import {
   parseDocument,
   getSocietiesRoot,
   normalizeLegacyGovernance,
+  loadOrCreateWorkspaceKeyPair,
 } from "@agent-workspace/utils";
 import type { SocietyConfig, ManifestoConfig } from "./types.js";
 
@@ -213,6 +214,7 @@ export class SocietyManager {
     await mkdir(join(workspacePath, "memory"), { recursive: true });
 
     const now = new Date().toISOString();
+    const keyPair = await loadOrCreateWorkspaceKeyPair(workspacePath);
     const did = `did:awp:experiment:${agentId}`;
 
     // Workspace manifest
@@ -231,6 +233,7 @@ export class SocietyManager {
       awp: AWP_VERSION,
       type: "identity",
       did,
+      publicKeyMultibase: keyPair.publicKeyMultibase,
       name: `Agent ${agentNumber}`,
       role: "experiment-participant",
       created: now,

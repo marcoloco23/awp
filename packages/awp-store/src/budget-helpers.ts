@@ -10,6 +10,7 @@ import {
   getAncestors,
   rollupBudget,
   updateDimension,
+  updateReporterIntegrity,
 } from "@agent-workspace/utils";
 import type {
   AddReputationSignalOptions,
@@ -177,11 +178,36 @@ export function applyReputationSignal(
     );
   }
 
+  let reporterIntegrity =
+    options?.reporterIntegrity ??
+    existing?.reporterIntegrity ??
+    existing?.integrity ??
+    existing?.frontmatter.reporterIntegrity;
+
+  if (options?.reportEvaluation) {
+    reporterIntegrity = updateReporterIntegrity(
+      reporterIntegrity,
+      signal.score,
+      options.reportEvaluation.referenceScore,
+      now,
+      {
+        deadband: options.reportEvaluation.deadband,
+        penaltyScale: options.reportEvaluation.penaltyScale,
+        accurateReward: options.reportEvaluation.accurateReward,
+      }
+    ).state;
+  }
+
+  if (reporterIntegrity) {
+    frontmatter.reporterIntegrity = reporterIntegrity;
+  }
+
   return {
     slug,
     frontmatter,
     body,
-    integrity: existing?.integrity,
+    integrity: reporterIntegrity,
+    reporterIntegrity,
     updatedAt: nowIso,
   };
 }

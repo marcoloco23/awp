@@ -1,18 +1,29 @@
 import type {
   ArtifactFrontmatter,
+  BlackboardChannelKind,
   DelegationContractFrontmatter,
   IdentityFrontmatter,
   OrgBudgetLine,
   OrganizationFrontmatter,
   OrgKind,
   ProjectFrontmatter,
+  ProvenanceEnvelope,
+  ReporterIntegrityState,
   ReputationProfileFrontmatter,
   ReputationSignal,
   SoulFrontmatter,
   SwarmFrontmatter,
   TaskFrontmatter,
+  TrustTier,
   WorkspaceManifest,
 } from "@agent-workspace/core";
+
+export type {
+  BlackboardChannelKind,
+  ProvenanceEnvelope,
+  ReporterIntegrityState,
+  TrustTier,
+};
 
 // ============================================================================
 // Workspace Documents
@@ -170,33 +181,6 @@ export interface AgentFilter {
 // ============================================================================
 
 /**
- * Trust tier classifying the origin of an artifact or message.
- */
-export type TrustTier = "system" | "org_peer" | "external_untrusted";
-
-/**
- * Cryptographic provenance envelope attached to blackboard artifacts and messages.
- */
-export interface ProvenanceEnvelope {
-  /** Original author DID (preserved across hops to prevent origin laundering) */
-  originatorDid: string;
-  /** Accountable human principal of the originator, when known */
-  humanOwner?: string;
-  /** Ordered DIDs through which the content propagated */
-  delegationChain: string[];
-  /** Number of relay hops since origination */
-  hopCount: number;
-  /** Structural trust tier used by the prompt compiler */
-  trustTier: TrustTier;
-  /** SHA-256 hex digest of the canonical content */
-  contentHash: string;
-  /** Optional cryptographic signature over envelope + contentHash */
-  signature?: string;
-  /** ISO 8601 signing timestamp */
-  signedAt?: string;
-}
-
-/**
  * Persisted SMP knowledge artifact / blackboard item.
  */
 export interface ArtifactRecord {
@@ -266,6 +250,8 @@ export interface MessageRecord {
   maxHops?: number;
   /** Original author DID (preserved across relays) */
   originatorDid: string;
+  /** Accountable human principal of the originator, when known */
+  humanOwner?: string;
   /** Ordered delegation/relay DID chain */
   delegationChain: string[];
   /** Structural trust tier */
@@ -274,6 +260,8 @@ export interface MessageRecord {
   contentHash?: string;
   /** Optional cryptographic signature */
   signature?: string;
+  /** Full signed provenance envelope (synchronized with top-level provenance fields) */
+  envelope?: ProvenanceEnvelope;
   /** Optional ISO 8601 expiry timestamp */
   ttlExpiresAt?: string;
   /** Extensible metadata bag */
@@ -350,25 +338,7 @@ export interface ContractFilter {
 // ============================================================================
 
 /**
- * Track B reporter integrity state (Beta-Binomial posterior for EscRepVote/CARP).
- */
-export interface ReporterIntegrityState {
-  /** Beta-Binomial alpha parameter (accurate reports + prior) */
-  alpha: number;
-  /** Beta-Binomial beta parameter (escalated false-report penalties + prior) */
-  beta: number;
-  /** Number of false/disputed reports submitted by this agent */
-  falseReportCount: number;
-  /** Total reports submitted by this agent */
-  totalReports: number;
-  /** Posterior integrity score: `alpha / (alpha + beta)` */
-  score: number;
-  /** ISO 8601 timestamp of last update */
-  lastUpdated: string;
-}
-
-/**
- * Persisted RDP reputation profile with optional Phase 3 integrity track.
+ * Persisted RDP reputation profile with dual-track Track B reporter integrity.
  */
 export interface ReputationRecord {
   /** Unique profile slug (matches `frontmatter.id` without the `reputation:` prefix) */
@@ -377,8 +347,10 @@ export interface ReputationRecord {
   frontmatter: ReputationProfileFrontmatter;
   /** Markdown body content */
   body: string;
-  /** Optional Track B reporter integrity posterior (Phase 3 EscRepVote/CARP) */
+  /** Track B reporter integrity posterior (Phase 3 EscRepVote/CARP; alias for `reporterIntegrity`) */
   integrity?: ReporterIntegrityState;
+  /** Canonical Track B reporter integrity posterior persisted alongside reputation records */
+  reporterIntegrity?: ReporterIntegrityState;
   /** ISO 8601 timestamp of last update */
   updatedAt: string;
 }
@@ -393,6 +365,18 @@ export interface AddReputationSignalOptions {
   agentName?: string;
   /** Reference timestamp for EWMA update (defaults to `new Date()`) */
   now?: Date;
+  /** Explicit Track B reporter integrity state to persist on this reputation record */
+  reporterIntegrity?: ReporterIntegrityState;
+  /**
+   * Optional ground-truth evaluation hook updating Track B `reporterIntegrity` via
+   * EscRepVote + CARP deadband (`|signal.score - referenceScore| <= deadband`).
+   */
+  reportEvaluation?: {
+    referenceScore: number;
+    deadband?: number;
+    penaltyScale?: number;
+    accurateReward?: number;
+  };
 }
 
 // ============================================================================
@@ -782,6 +766,7 @@ export interface SocietyStore {
     search(query: string): Promise<ArtifactRecord[]>;
     upsert(record: ArtifactRecord): Promise<void>;
     delete(slug: string): Promise<boolean>;
+    pruneExpired(nowIso?: string): Promise<number>;
   };
 
   /** Inter-agent messages/channels with hop and provenance metadata */
@@ -790,6 +775,7 @@ export interface SocietyStore {
     get(id: string): Promise<MessageRecord | null>;
     list(filter?: MessageFilter): Promise<MessageRecord[]>;
     countRecentBySender(senderDid: string, sinceIso: string): Promise<number>;
+    delete(id: string): Promise<boolean>;
     pruneExpired(nowIso?: string): Promise<number>;
   };
 
