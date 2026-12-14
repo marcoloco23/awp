@@ -40,3 +40,6 @@ societies/
 
 # Local Claude Code settings (per-machine permissions)
 .claude/
+
+# Local fleet telemetry
+/artifacts/observatory/

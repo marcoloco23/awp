@@ -48,6 +48,9 @@ export default function Observatory({
       <header className="flex flex-wrap justify-between items-end gap-3">
         <div>
           <h1 className="text-headline">Fleet observatory</h1>
+          <a className="text-[var(--accent)] underline" href="?view=live">
+            Follow live fleet →
+          </a>
           <p className={muted}>GPT-6 Luna · 100 workers in 10 teams · Recorded decisions</p>
         </div>
         <div className="flex flex-wrap gap-3">
