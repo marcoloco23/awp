@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useFleetFeed } from "./useFleetFeed";
+import { useState } from "react";
 import { reviewSummary, metrics, status, type Run } from "@/lib/fleet";
 const box = "rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4 space-y-3";
 const muted = "text-[var(--text-secondary)]";
@@ -17,46 +18,12 @@ export default function Fleet({
   initialId: number;
   initialCycle: number;
 }) {
-  const [snapshot, setSnapshot] = useState<{ run: Run; archive: boolean }>();
-  const [error, setError] = useState(false);
-  const [now, setNow] = useState(0);
+  const { snapshot, error, now } = useFleetFeed<Run>(archive);
   const [selected, select] = useState(initialSeed);
   const [index, seek] = useState(initialCycle - 1);
   const [id, inspect] = useState(
     Number.isInteger(initialId) && initialId >= 0 && initialId < 100 ? initialId : 50
   );
-  useEffect(() => {
-    const controller = new AbortController();
-    let tag = "",
-      timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const res = await fetch("/api/observatory" + (archive ? "?archive" : ""), {
-          signal: controller.signal,
-          cache: "no-store",
-          headers: tag ? { "If-None-Match": tag } : {},
-        });
-        if (res.status !== 304) {
-          if (!res.ok) throw Error();
-          const data = await res.json();
-          setSnapshot(data);
-          tag = res.headers.get("etag") || "";
-        }
-        setError(false);
-      } catch {
-        if (!controller.signal.aborted) setError(true);
-      }
-      if (!controller.signal.aborted) {
-        setNow(Date.now());
-        timer = setTimeout(poll, 4000);
-      }
-    }
-    poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [archive]);
   const run = snapshot?.run;
   const latest = run?.frames.at(-1);
   const seed = run?.seeds.includes(selected) ? selected : latest?.seed;
@@ -82,7 +49,10 @@ export default function Fleet({
           <h1 className="text-headline">Fleet observatory</h1>
           <p className={muted}>GPT-6 Luna · 100 workers · Five paired teams per policy</p>
         </div>
-        <nav className="flex gap-4">
+        <nav className="flex gap-4 flex-wrap">
+          <a className={action} href="?view=recovery">
+            Recovery study
+          </a>
           <a className={action} href="?seed=44">
             Earlier studies
           </a>

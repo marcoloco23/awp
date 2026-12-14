@@ -30,7 +30,7 @@ export function metrics(frame: Frame, previous: Frame | undefined, start: number
     checks: votes.filter((v) => v.recheck).length,
   };
 }
-export function status(run: Run, now: number) {
+export function status(run: Pick<Run, "updated" | "status">, now: number) {
   return run.status === "running"
     ? now - run.updated > 90000
       ? "Delayed"

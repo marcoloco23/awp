@@ -37,3 +37,39 @@ it("serves the workspace snapshot, avoids repeat transfers and reports corrupt u
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("keeps the two recovery studies distinct and rejects missing panel members", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "awp-recovery-"));
+  try {
+    vi.stubEnv("AWP_WORKSPACE", root);
+    const dir = path.join(root, "artifacts/observatory");
+    await mkdir(dir, { recursive: true });
+    const team = { truth: 0, bits: Array(10).fill(0), sensor: Array(10).fill(0) };
+    const frame = {
+      seed: 61,
+      cycle: 0,
+      after: 0,
+      teams: Array(10).fill(team),
+      panels: Array(10).fill([0, 1, 2, 3]),
+    };
+    for (const study of ["recovery", "shared"]) {
+      const file = path.join(dir, study + ".json");
+      const url = "http://localhost/api/observatory?" + study;
+      const run = {
+        post: 8,
+        status: "running",
+        updated: 1,
+        seeds: [61],
+        policies: Array(5).fill(study),
+        spend: { totalCalls: 100 },
+        frames: [frame],
+      };
+      await writeFile(file, JSON.stringify(run));
+      expect((await (await GET(new Request(url))).json()).run).toEqual(run);
+      await writeFile(file, JSON.stringify({ ...run, frames: [{ ...frame, panels: [] }] }));
+      expect((await GET(new Request(url))).status).toBe(503);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

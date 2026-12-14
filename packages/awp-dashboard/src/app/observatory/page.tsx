@@ -1,15 +1,33 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import Recovery from "./Recovery";
 import Fleet from "./Fleet";
 import Observatory from "./Observatory";
 export const metadata = { title: "Fleet observatory" };
 export default async function Page({
   searchParams,
 }: {
-  searchParams: Promise<{ seed?: string; view?: string; id?: string; cycle?: string }>;
+  searchParams: Promise<{
+    seed?: string;
+    view?: string;
+    shared?: string;
+    id?: string;
+    cycle?: string;
+  }>;
 }) {
   const params = await searchParams;
   const requested = Number(params.seed);
+  if (params.view === "recovery" || params.view === "reference")
+    return (
+      <Recovery
+        key={params.view + params.shared}
+        shared={params.shared === "1"}
+        archive={params.view === "reference"}
+        initialSeed={requested}
+        initialId={Number(params.id)}
+        initialCycle={Number(params.cycle)}
+      />
+    );
   if (params.view === "live" || params.view === "archive")
     return (
       <Fleet
