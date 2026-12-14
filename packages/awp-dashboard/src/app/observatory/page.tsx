@@ -1,9 +1,24 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import Fleet from "./Fleet";
 import Observatory from "./Observatory";
 export const metadata = { title: "Fleet observatory" };
-export default async function Page({ searchParams }: { searchParams: Promise<{ seed?: string }> }) {
-  const requested = Number((await searchParams).seed);
+export default async function Page({
+  searchParams,
+}: {
+  searchParams: Promise<{ seed?: string; view?: string; id?: string; cycle?: string }>;
+}) {
+  const params = await searchParams;
+  const requested = Number(params.seed);
+  if (params.view === "live" || params.view === "archive")
+    return (
+      <Fleet
+        archive={params.view === "archive"}
+        initialSeed={requested}
+        initialId={Number(params.id)}
+        initialCycle={Number(params.cycle)}
+      />
+    );
   const seed = Number.isInteger(requested) && requested >= 42 && requested <= 51 ? requested : 44;
   const file = seed < 44 ? "peer" : seed < 48 ? "adaptive" : "selective";
   const csv = await readFile(
