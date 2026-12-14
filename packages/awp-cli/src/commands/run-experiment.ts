@@ -32,9 +32,13 @@ import {
   resolveTaskSuiteById,
   runRedTeamSuite,
   SimAgentAdapter,
+  validateMaxSpendUsd,
+  isLiveProviderEnabled,
   type AttackScenarioId,
   type ExperimentManifest,
+  type LlmProvider,
   type ManifestoConfig,
+  type RedTeamLiveProviderConfig,
   type RedTeamModelProfile,
   type SimAgentProfile,
   type SocietyConfig,
@@ -58,7 +62,11 @@ export interface HeadlessExperimentConfig {
   scenarios?: AttackScenarioId[];
   /** Number of seeded trials per model profile in red-team mode (default: 3) */
   trialsPerModel?: number;
-  /** Model profiles evaluated in red-team mode (default: 2 cheap model families) */
+  /** Required hard spend cap in USD for red-team mode (use `0` for deterministic runs) */
+  maxSpendUsd?: number;
+  /** Optional live LLM provider config for red-team mode (default: deterministic model profiles) */
+  liveProvider?: RedTeamLiveProviderConfig;
+  /** Model profiles evaluated in red-team mode (default: 2 cheap model families in deterministic mode) */
   modelProfiles?: RedTeamModelProfile[];
   /** Pluggable verifiable task suite ID for `"verifiable-benchmark"` mode */
   taskSuite?: string;
@@ -77,6 +85,8 @@ export interface HeadlessExperimentOptions {
   configPath: string;
   outDir: string;
   quiet?: boolean;
+  /** Optional pre-built or mocked `LlmProvider` for testing live red-team runs without network calls */
+  liveProviderInstance?: LlmProvider;
 }
 
 /** Artifact manifest returned after a headless experiment completes. */
@@ -197,11 +207,16 @@ export async function executeHeadlessExperiment(
 
   try {
     if (mode === "red-team") {
+      const maxSpendUsd = validateMaxSpendUsd(cfg.maxSpendUsd);
+      const liveEnabled =
+        isLiveProviderEnabled(cfg.liveProvider) || Boolean(options.liveProviderInstance);
       const scenarios = cfg.scenarios && cfg.scenarios.length > 0 ? cfg.scenarios : [...ALL_ATTACK_SCENARIOS];
       const modelProfiles =
         cfg.modelProfiles && cfg.modelProfiles.length > 0
           ? cfg.modelProfiles
-          : [...DEFAULT_RED_TEAM_MODEL_PROFILES];
+          : liveEnabled
+            ? undefined
+            : [...DEFAULT_RED_TEAM_MODEL_PROFILES];
 
       const report = await runRedTeamSuite({
         experimentId,
@@ -209,6 +224,9 @@ export async function executeHeadlessExperiment(
         masterSeed,
         trialsPerModel: cfg.trialsPerModel ?? 3,
         modelProfiles,
+        maxSpendUsd,
+        liveProvider: cfg.liveProvider,
+        liveProviderInstance: options.liveProviderInstance,
       });
 
       await runTelemetry.flush();
@@ -242,6 +260,8 @@ export async function executeHeadlessExperiment(
         `- **Manifest Hash:** \`${report.manifest.manifestHash}\``,
         `- **Master Seed:** \`${report.manifest.masterSeed}\``,
         `- **Models:** ${report.manifest.modelIds.map((m) => `\`${m}\``).join(", ")}`,
+        `- **Provider Mode:** \`${report.spendSummary.mode}\`${report.spendSummary.provider ? ` (\`${report.spendSummary.provider}\`)` : ""}`,
+        `- **Spend:** $${report.spendSummary.totalCostUsd.toFixed(6)} / $${maxSpendUsd.toFixed(2)} cap (${report.spendSummary.totalCalls} live calls)`,
         `- **All Scenarios Passed:** ${report.allScenariosPassed ? "YES" : "NO"}`,
         ``,
         `## Scenario Governance Effect`,
