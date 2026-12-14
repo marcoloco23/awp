@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion } from "motion/react";
 import {
+  Telescope,
   LayoutDashboard,
   FolderKanban,
   Shield,
@@ -33,6 +34,7 @@ const federationItems = [
 ];
 
 const societyItems = [
+  { href: "/observatory", label: "Observatory", icon: Telescope },
   { href: "/experiments", label: "Experiments", icon: FlaskConical },
 ];
 
@@ -40,8 +42,13 @@ export function Sidebar() {
   const pathname = usePathname();
 
   return (
+    <>
+    <select aria-label="Dashboard navigation" className="md:hidden fixed left-3 top-3 z-50 p-1 bg-[var(--surface-2)] rounded" value={pathname} onChange={event=>location.assign(event.target.value)}>
+      <option value={pathname} disabled>Menu</option>
+      {[...navItems,...societyItems,...federationItems].filter(item=>item.href!==pathname).map(item=><option key={item.href} value={item.href}>{item.label}</option>)}
+    </select>
     <aside
-      className="fixed left-0 top-0 bottom-0 z-40 flex flex-col border-r border-[var(--border)]"
+      className="fixed left-0 top-0 bottom-0 z-40 hidden md:flex flex-col border-r border-[var(--border)]"
       style={{
         width: "var(--sidebar-width)",
         background: "var(--surface-1)",
@@ -188,6 +195,6 @@ export function Sidebar() {
           </span>
         </div>
       </div>
-    </aside>
+    </aside></>
   );
 }

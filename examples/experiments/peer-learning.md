@@ -42,3 +42,18 @@ The CSV records the actual peer IDs and votes shown to each worker. Compare fina
 | Always fresh |75|80|78|77|310|
 
 Adaptive rechecked 305 workers, corrected 15 errors and introduced seven. Its two-answer lead over advisory reversed on seed 46. Always refreshing lost nine answers relative to selective refreshing. With four seeds, keep the trigger experimental. All 12 policy chains validated across 2,400 live decisions, with estimated token spend of $0.052603.
+
+## Selective rechecks and the dashboard
+
+Run `node examples/experiments/peer-learning.mjs new-directory --selective` for seeds 48–51. The dashboard reads the committed observations for seeds 42–51 at /observatory. Each team shares one hidden bit. Choose a policy, team and worker to follow three stages. Peer buttons show the worker ID and the vote seen at that stage.
+
+The new run recorded 1,600 Luna completions ($0.034315 estimated) and eight valid policy chains. Each worker saw both final panels in separate calls with the same prior state. The dashboard replays each trigger by selecting the corresponding recorded answer. This works for the final simultaneous round because workers cannot see one another's final choices. It does not simulate subsequent feedback.
+
+| Policy | Rechecks | Correct / 400 |
+|---|---:|---:|
+| Block cited relays | 0 | 304 |
+| Replace every panel | 400 | 304 |
+| Replace incomplete panels or any disagreement | 303 | 306 |
+| Replace on at least three opposing votes | 75 | 303 |
+
+Selective replay avoided 228 panel replacements but lost three correct answers versus broad replay. These are counts of information changes, not measured API savings. Four seeds give little evidence for choosing a default. Only 40 teams had separate hidden values.
