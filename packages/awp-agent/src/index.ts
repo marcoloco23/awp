@@ -287,6 +287,26 @@ export {
   type RedTeamSuiteReport,
 } from "./red-team.js";
 
+// Live red-team provider selection & hard USD spend cap
+export {
+  DEFAULT_RED_TEAM_LIVE_MAX_TOKENS,
+  DEFAULT_RED_TEAM_LIVE_TIMEOUT_MS,
+  SpendCapExceededError,
+  SpendCappedLlmProvider,
+  validateMaxSpendUsd,
+  estimateRequestCostUsd,
+  isLiveProviderEnabled,
+  resolveApiKeyEnvName,
+  createRedTeamLiveProvider,
+  buildLiveModelProfile,
+  extractJsonObject,
+  type RedTeamLiveProviderKind,
+  type RedTeamLiveProviderConfig,
+  type RedTeamSpendSummary,
+  type CreateRedTeamLiveProviderOptions,
+  type SpendCappedLlmProviderOptions,
+} from "./red-team-live.js";
+
 // Anti-pattern detection
 export {
   detectAntiPatterns,

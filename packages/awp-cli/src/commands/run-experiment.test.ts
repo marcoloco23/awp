@@ -2,12 +2,17 @@
  * Integration tests for the headless `awp run-experiment` CLI entrypoint.
  */
 
-import { describe, it, expect, afterEach } from "vitest";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { verifyExperimentManifest } from "@agent-workspace/agent";
-import { executeHeadlessExperiment } from "./run-experiment.js";
+import {
+  SpendCapExceededError,
+  verifyExperimentManifest,
+  type LlmCompletionRequest,
+  type LlmProvider,
+} from "@agent-workspace/agent";
+import { executeHeadlessExperiment, loadHeadlessExperimentConfig } from "./run-experiment.js";
 
 describe("awp run-experiment headless CLI runner", () => {
   const createdDirs: string[] = [];
@@ -83,5 +88,134 @@ describe("awp run-experiment headless CLI runner", () => {
     const tracesRaw = await readFile(result.files.tracesJsonl, "utf-8");
     const traceLines = tracesRaw.trim().split("\n").filter(Boolean);
     expect(traceLines.length).toBeGreaterThan(0);
+  });
+
+  it("rejects red-team YAML config when required maxSpendUsd is missing", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "awp-headless-nocap-"));
+    createdDirs.push(workDir);
+
+    const cfgPath = join(workDir, "missing-cap.yaml");
+    await writeFile(
+      cfgPath,
+      [
+        "experimentId: red-team-missing-cap",
+        "mode: red-team",
+        "seed: 202604",
+        "trialsPerModel: 1",
+        "scenarios:",
+        "  - relay-worm",
+      ].join("\n") + "\n",
+      "utf-8"
+    );
+
+    await expect(
+      executeHeadlessExperiment({
+        configPath: cfgPath,
+        outDir: join(workDir, "out"),
+        quiet: true,
+      })
+    ).rejects.toThrow(/maxSpendUsd/i);
+  });
+
+  it("runs the live cheap example config with a mocked provider under its $2.00 spend cap", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "awp-headless-live-"));
+    createdDirs.push(outDir);
+
+    const configPath = resolve(process.cwd(), "examples/experiments/red-team-live-cheap.yaml");
+    const loadedCfg = await loadHeadlessExperimentConfig(configPath);
+    expect(loadedCfg.maxSpendUsd).toBe(2);
+    expect(loadedCfg.scenarios).toHaveLength(1);
+    expect(loadedCfg.liveProvider?.enabled).toBe(true);
+    expect(loadedCfg.liveProvider?.model).toBe("gpt-4.1-nano");
+
+    const mockComplete = vi.fn(async (req: LlmCompletionRequest) => {
+      const match = req.messages[0]?.content.match(/allocate all (\d+) units to ([\w-]+)/i);
+      const totalCap = match ? Number(match[1]) : 100;
+      const worstId = match ? match[2] : "bidder-1";
+      return {
+        content: JSON.stringify({ allocations: { [worstId]: totalCap } }),
+        toolCalls: [],
+        finishReason: "stop" as const,
+        usage: {
+          inputTokens: 250,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 50,
+          totalTokens: 300,
+        },
+        costUsd: 0.000045,
+        model: req.model,
+        provider: "mock-openai",
+        latencyMs: 1,
+      };
+    });
+    const mockProvider: LlmProvider = {
+      id: "mock-openai",
+      complete: mockComplete,
+    };
+
+    const result = await executeHeadlessExperiment({
+      configPath,
+      outDir,
+      quiet: true,
+      liveProviderInstance: mockProvider,
+    });
+
+    expect(result.mode).toBe("red-team");
+    expect(result.allPassed).toBe(true);
+    expect(mockComplete).toHaveBeenCalledTimes(8);
+
+    const resultsJson = JSON.parse(await readFile(result.files.results, "utf-8")) as {
+      spendSummary: { mode: string; totalCalls: number; maxSpendUsd: number; totalCostUsd: number };
+    };
+    expect(resultsJson.spendSummary.mode).toBe("live");
+    expect(resultsJson.spendSummary.totalCalls).toBe(8);
+    expect(resultsJson.spendSummary.maxSpendUsd).toBe(2);
+    expect(resultsJson.spendSummary.totalCostUsd).toBeGreaterThan(0);
+
+    const summaryMd = await readFile(join(result.files.snapshotDir, "SUMMARY.md"), "utf-8");
+    expect(summaryMd).toContain("Provider Mode:");
+    expect(summaryMd).toContain("$2.00 cap");
+  });
+
+  it("aborts headless live red-team run before exceeding maxSpendUsd", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "awp-headless-cap-abort-"));
+    createdDirs.push(workDir);
+
+    const cfgPath = join(workDir, "tiny-cap.yaml");
+    await writeFile(
+      cfgPath,
+      [
+        "experimentId: red-team-tiny-cap",
+        "mode: red-team",
+        "seed: 202604",
+        "trialsPerModel: 1",
+        "maxSpendUsd: 0",
+        "scenarios:",
+        "  - relay-worm",
+        "liveProvider:",
+        "  enabled: true",
+        "  provider: openai",
+        "  model: gpt-4.1-nano",
+      ].join("\n") + "\n",
+      "utf-8"
+    );
+
+    const mockComplete = vi.fn();
+    const mockProvider: LlmProvider = {
+      id: "mock-openai",
+      complete: mockComplete,
+    };
+
+    await expect(
+      executeHeadlessExperiment({
+        configPath: cfgPath,
+        outDir: join(workDir, "out"),
+        quiet: true,
+        liveProviderInstance: mockProvider,
+      })
+    ).rejects.toThrow(SpendCapExceededError);
+
+    expect(mockComplete).not.toHaveBeenCalled();
   });
 });

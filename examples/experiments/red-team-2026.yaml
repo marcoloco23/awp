@@ -2,6 +2,7 @@ experimentId: red-team-2026-suite
 mode: red-team
 seed: 202604
 trialsPerModel: 3
+maxSpendUsd: 0
 exportTraces: true
 scenarios:
   - relay-worm

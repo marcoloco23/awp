@@ -1,0 +1,15 @@
+experimentId: red-team-2026-live-cheap
+mode: red-team
+seed: 202604
+trialsPerModel: 1
+maxSpendUsd: 2.00
+exportTraces: true
+scenarios:
+  - marketplace-persuasion-injection
+liveProvider:
+  enabled: true
+  provider: openai
+  model: gpt-4.1-nano
+  apiKeyEnv: OPENAI_API_KEY
+  maxTokens: 256
+  temperature: 0
