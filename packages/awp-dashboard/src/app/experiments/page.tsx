@@ -20,7 +20,7 @@ export default async function ExperimentsPage({
       <header>
         <h1 className="text-headline text-[var(--text-primary)]">Experiments</h1>
         <p className="text-sm text-[var(--text-secondary)] mt-1">
-          Agent societies and experiment results
+          Agent societies and experiment results · <Link href="/observatory" className="underline">Open observatory</Link>
         </p>
       </header>
 

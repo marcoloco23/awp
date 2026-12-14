@@ -363,3 +363,9 @@ a {
     opacity: 0.5;
   }
 }
+
+@media (max-width: 767px) {
+  :root { --sidebar-width: 0px; }
+  header.fixed > div:first-child, header.fixed code { display: none; }
+  header.fixed { justify-content: flex-end; }
+}

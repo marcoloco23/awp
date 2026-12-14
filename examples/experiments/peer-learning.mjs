@@ -47,8 +47,9 @@ async function decide(seed, round, arm, states) {
   return decisions;
 }
 const control = process.argv[3] === "--fresh";
-const adaptive = control || process.argv[3] === "--adaptive";
-for (const seed of adaptive ? [44, 45, 46, 47] : [42, 43]) {
+const selective = process.argv[3] === "--selective";
+const adaptive = selective || control || process.argv[3] === "--adaptive";
+for (const seed of selective ? [48, 49, 50, 51] : adaptive ? [44, 45, 46, 47] : [42, 43]) {
   const rng = createSeededRng(seed);
   const truth = ids.slice(0, 10).map(() => Number(rng() < 0.5));
   const initial = ids.map((id) => ({
@@ -102,7 +103,9 @@ for (const seed of adaptive ? [44, 45, 46, 47] : [42, 43]) {
       social.map((s) => ({ ...s, peers: [] }))
     );
   for (const arm of adaptive
-    ? ["advisory", "enforced", "adaptive"]
+    ? selective
+      ? ["enforced", "fresh"]
+      : ["advisory", "enforced", "adaptive"]
     : original
       ? ["revision"]
       : ["advisory", "enforced", "revision"]) {
@@ -144,6 +147,7 @@ for (const seed of adaptive ? [44, 45, 46, 47] : [42, 43]) {
         previous: second[s.id].bit,
         peers: links[s.id].filter((i) => allowed[i]).map((i) => second[i]),
       }));
+      if (arm === "fresh") for (const state of states) state.peers = freshPeers(state.id);
       if (arm === "adaptive") {
         for (const state of states) {
           // Recheck contested estimates against previously unseen independent readings.
