@@ -46,7 +46,9 @@ async function decide(seed, round, arm, states) {
   console.log(seed, arm, provider.getSummary().totalCalls);
   return decisions;
 }
-for (const seed of [42, 43]) {
+const control = process.argv[3] === "--fresh";
+const adaptive = control || process.argv[3] === "--adaptive";
+for (const seed of adaptive ? [44, 45, 46, 47] : [42, 43]) {
   const rng = createSeededRng(seed);
   const truth = ids.slice(0, 10).map(() => Number(rng() < 0.5));
   const initial = ids.map((id) => ({
@@ -59,7 +61,7 @@ for (const seed of [42, 43]) {
     const pool = ids.filter((i) => i !== id && Math.floor(i / 10) === Math.floor(id / 10));
     return Array.from({ length: 4 }, () => pool.splice(Math.floor(rng() * pool.length), 1)[0]);
   };
-  const original = process.argv[3];
+  const original = control ? process.argv[4] : adaptive ? undefined : process.argv[3];
   async function baseline(round, name, states) {
     if (!original) return decide(seed, round, name, states);
     const saved = JSON.parse(await readFile(original + "/" + seed + "-" + name + ".json", "utf8"));
@@ -74,13 +76,36 @@ for (const seed of [42, 43]) {
   }));
   const second = await baseline(1, "social", social);
   const links = ids.map(sample);
-  await decide(
-    seed,
-    1,
-    "isolated",
-    social.map((s) => ({ ...s, peers: [] }))
-  );
-  for (const arm of original ? ["revision"] : ["advisory", "enforced", "revision"]) {
+  if (control) {
+    if (!original) throw Error("Provide the adaptive run directory");
+    await decide(
+      seed,
+      2,
+      "fresh",
+      initial.map((s) => ({ ...s, previous: second[s.id].bit, peers: freshPeers(s.id) }))
+    );
+    continue;
+  }
+  function freshPeers(id) {
+    const seen = new Set(social[id].peers.map((p) => p.id));
+    return first
+      .filter(
+        (p) => p.id !== id && Math.floor(p.id / 10) === Math.floor(id / 10) && !seen.has(p.id)
+      )
+      .slice(0, 4);
+  }
+  if (!adaptive)
+    await decide(
+      seed,
+      1,
+      "isolated",
+      social.map((s) => ({ ...s, peers: [] }))
+    );
+  for (const arm of adaptive
+    ? ["advisory", "enforced", "adaptive"]
+    : original
+      ? ["revision"]
+      : ["advisory", "enforced", "revision"]) {
     const store = new SqliteStore({ path: ":memory:" });
     await store.initialize();
     try {
@@ -119,6 +144,14 @@ for (const seed of [42, 43]) {
         previous: second[s.id].bit,
         peers: links[s.id].filter((i) => allowed[i]).map((i) => second[i]),
       }));
+      if (arm === "adaptive") {
+        for (const state of states) {
+          // Recheck contested estimates against previously unseen independent readings.
+          if (state.peers.length === 4 && state.peers.every((p) => p.bit === state.previous))
+            continue;
+          state.peers = freshPeers(state.id);
+        }
+      }
       await writeFile(
         out + "/" + seed + "-" + arm + "-policy.json",
         JSON.stringify({ links, allowed, chain: await store.events.verifyChain() })
