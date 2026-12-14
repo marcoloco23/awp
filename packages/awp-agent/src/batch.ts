@@ -9,6 +9,8 @@ import { DEFAULT_ANTHROPIC_MAX_TOKENS, PROVIDERS } from "./constants.js";
 import { calculateUsageCost } from "./pricing.js";
 import {
   ProviderHttpError,
+  openAICompletionOptions,
+  toOpenAIStrictSchema,
   parseRetryAfterMs,
   tryParseToolArguments,
   type LlmCompletionRequest,
@@ -125,8 +127,7 @@ function toOpenAIBatchBody(request: LlmCompletionRequest): Record<string, unknow
   return {
     model: request.model,
     messages,
-    ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}),
-    ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+    ...openAICompletionOptions(request.model, request),
     ...(request.seed !== undefined ? { seed: request.seed } : {}),
     ...(request.enablePromptCache !== false && request.cacheKey
       ? { prompt_cache_key: request.cacheKey }
@@ -138,7 +139,7 @@ function toOpenAIBatchBody(request: LlmCompletionRequest): Record<string, unknow
             function: {
               name: t.function.name,
               description: t.function.description,
-              parameters: t.function.parameters,
+              parameters: t.function.strict ? toOpenAIStrictSchema(t.function.parameters) : t.function.parameters,
               ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
             },
           })),

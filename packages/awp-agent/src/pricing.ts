@@ -77,6 +77,20 @@ const TOKENS_PER_MILLION = 1_000_000;
  * Default model-keyed pricing table (USD per 1M tokens).
  */
 export const MODEL_PRICING: Record<string, ModelPricing> = {
+  // Standard short-context rates, verified 2026-12-14:
+  // https://developers.openai.com/api/docs/pricing
+  "gpt-6-luna": {
+    input: 0.1, cachedInput: 0.01, cacheWrite: 0.125, output: 0.5,
+    batchDiscount: 0.5, provider: "openai", tier: "cheap",
+  },
+  "gpt-6.1-terra": {
+    input: 1, cachedInput: 0.05, cacheWrite: 1.25, output: 5,
+    batchDiscount: 0.5, provider: "openai", tier: "mid",
+  },
+  "gpt-6.3-astra": {
+    input: 8, cachedInput: 0.4, cacheWrite: 10, output: 40,
+    batchDiscount: 0.5, provider: "openai", tier: "frontier",
+  },
   // OpenAI cheap / mini / nano tier
   "gpt-4.1-nano": {
     input: 0.1,

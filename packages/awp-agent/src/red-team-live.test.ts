@@ -60,6 +60,30 @@ function createMockProvider(
 }
 
 describe("Spend cap validation & SpendCappedLlmProvider", () => {
+  it("forwards the output ceiling used to reserve spend", async () => {
+    const { provider, completeMock } = createMockProvider(() => ({}));
+    const capped = new SpendCappedLlmProvider(provider, { maxSpendUsd: 1, defaultMaxTokens: 64 });
+    await capped.complete({ model: "gpt-4.1-nano", staticPrefix: "", messages: [] });
+    expect(completeMock.mock.calls[0][0].maxTokens).toBe(64);
+  });
+
+  it.each([NaN, Infinity, -1, 0, 1.5])("rejects invalid output token limit %s before dispatch", async (maxTokens) => {
+    const { provider, completeMock } = createMockProvider(() => ({}));
+    const capped = new SpendCappedLlmProvider(provider, { maxSpendUsd: 1 });
+    await expect(capped.complete({ model: "gpt-4.1-nano", staticPrefix: "", messages: [], maxTokens })).rejects.toThrow(/maxTokens/);
+    expect(completeMock).not.toHaveBeenCalled();
+  });
+
+  it("reserves spend for calls already in flight", async () => {
+    const req: LlmCompletionRequest = { model: "gpt-4.1-nano", staticPrefix: "", messages: [], maxTokens: 256 };
+    const { estimatedCostUsd } = estimateRequestCostUsd(req);
+    const { provider, completeMock } = createMockProvider(() => ({ usage: { inputTokens: 0, outputTokens: 256, totalTokens: 256 } }));
+    const capped = new SpendCappedLlmProvider(provider, { maxSpendUsd: estimatedCostUsd * 1.5 });
+    const results = await Promise.allSettled([capped.complete(req), capped.complete(req)]);
+    expect(completeMock).toHaveBeenCalledTimes(1);
+    expect(results.map(r => r.status)).toEqual(["fulfilled", "rejected"]);
+  });
+
   it("validates maxSpendUsd strictly", () => {
     expect(validateMaxSpendUsd(0)).toBe(0);
     expect(validateMaxSpendUsd(2)).toBe(2);

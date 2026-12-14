@@ -13,7 +13,7 @@ import { AWP_TOOLS, executeToolCall } from "./tools.js";
 import { DEFAULT_OPENAI_MODEL, PROVIDERS } from "./constants.js";
 import type { PolicyEngine } from "./policy-engine.js";
 import { calculateUsageCost, computeCacheHitRatio } from "./pricing.js";
-import { tryParseToolArguments } from "./providers.js";
+import { openAICompletionOptions, toOpenAIStrictSchema, tryParseToolArguments } from "./providers.js";
 import { logParseFallback } from "./worker-kernel.js";
 
 /**
@@ -37,6 +37,7 @@ export class OpenAIAgent extends BaseAgent {
     this.client = new OpenAI({
       apiKey: apiKey || process.env.OPENAI_API_KEY,
       ...(baseURL ? { baseURL } : {}),
+      maxRetries: 0,
     });
   }
 
@@ -61,7 +62,7 @@ export class OpenAIAgent extends BaseAgent {
         function: {
           name: t.function.name,
           description: t.function.description,
-          parameters: t.function.parameters,
+          parameters: t.function.strict ? toOpenAIStrictSchema(t.function.parameters) : t.function.parameters,
           ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
         },
       }));
@@ -142,13 +143,14 @@ export class OpenAIAgent extends BaseAgent {
         }
 
         const response = await this.client.chat.completions.create({
+          ...openAICompletionOptions(this.model, { maxTokens: 4096 }),
           model: this.model,
           messages,
           tools: openaiTools,
           tool_choice: "auto",
           prompt_cache_key: cacheKey,
           ...(task.seed !== undefined ? { seed: task.seed } : {}),
-        });
+        }, { timeout: Math.max(1, timeout - (Date.now() - startTime)) });
 
         const choice = response.choices[0];
         if (!choice) {
@@ -163,6 +165,7 @@ export class OpenAIAgent extends BaseAgent {
         const turnCost = calculateUsageCost(this.model, {
           inputTokens: turnInput,
           cachedInputTokens: turnCached,
+          cacheCreationTokens: response.usage?.prompt_tokens_details?.cache_write_tokens ?? 0,
           outputTokens: turnOutput,
         }).totalCostUsd;
 

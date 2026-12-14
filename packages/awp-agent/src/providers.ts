@@ -8,7 +8,7 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
-import type { ToolDefinition } from "./types.js";
+import type { ToolDefinition, ToolParameterSchema, ToolPropertySchema } from "./types.js";
 import {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
   PROVIDERS,
@@ -273,6 +273,42 @@ function mapOpenAIFinishReason(
  * Supports prompt caching (`prompt_cache_key`), strict JSON-schema structured
  * outputs, deterministic `seed`, custom `baseURL`, and exact model-keyed USD accounting.
  */
+/** Preserve optional AWP arguments using OpenAI's required-but-nullable convention. */
+export function toOpenAIStrictSchema(schema: ToolParameterSchema | ToolPropertySchema): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...schema };
+  if (schema.type === "object" && schema.properties) {
+    const required = new Set(schema.required ?? []);
+    result.properties = Object.fromEntries(Object.entries(schema.properties).map(([name, property]) => {
+      const converted = toOpenAIStrictSchema(property);
+      return [name, required.has(name) ? converted : { anyOf: [converted, { type: "null" }] }];
+    }));
+    result.required = Object.keys(schema.properties);
+    result.additionalProperties = false;
+  }
+  if (schema.type === "array" && "items" in schema && schema.items) {
+    result.items = toOpenAIStrictSchema(schema.items as ToolPropertySchema);
+  }
+  return result;
+}
+
+/** Chat Completions compatibility for modern OpenAI models used by AWP. */
+export function openAICompletionOptions(
+  model: string,
+  options: { maxTokens?: number; temperature?: number } = {}
+): Partial<OpenAI.Chat.ChatCompletionCreateParamsNonStreaming> {
+  const modern = /^gpt-(?:5\.[1-9]\d*|6)(?:[.-]|$)/.test(model);
+  const reasoning = modern ? (model.includes("astra") ? "low" : "none") : undefined;
+  return {
+    ...(options.maxTokens !== undefined
+      ? { max_completion_tokens: options.maxTokens }
+      : {}),
+    ...(reasoning ? { reasoning_effort: reasoning } : {}),
+    ...(options.temperature !== undefined && reasoning !== "low"
+      ? { temperature: options.temperature }
+      : {}),
+  };
+}
+
 export class OpenAIProvider implements LlmProvider {
   readonly id: string;
   private readonly client: OpenAI;
@@ -295,8 +331,7 @@ export class OpenAIProvider implements LlmProvider {
     const params: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = {
       model: request.model,
       messages,
-      ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}),
-      ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+      ...openAICompletionOptions(request.model, request),
       ...(request.seed !== undefined ? { seed: request.seed } : {}),
       ...(request.enablePromptCache !== false && request.cacheKey
         ? { prompt_cache_key: request.cacheKey }
@@ -309,7 +344,7 @@ export class OpenAIProvider implements LlmProvider {
         function: {
           name: t.function.name,
           description: t.function.description,
-          parameters: t.function.parameters,
+          parameters: t.function.strict ? toOpenAIStrictSchema(t.function.parameters) : t.function.parameters,
           ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
         },
       }));
@@ -361,7 +396,7 @@ export class OpenAIProvider implements LlmProvider {
     const usage: LlmUsage = {
       inputTokens,
       cachedInputTokens,
-      cacheCreationTokens: 0,
+      cacheCreationTokens: response.usage?.prompt_tokens_details?.cache_write_tokens ?? 0,
       outputTokens,
       totalTokens: inputTokens + outputTokens,
     };
@@ -497,7 +532,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         function: {
           name: t.function.name,
           description: t.function.description,
-          parameters: t.function.parameters,
+          parameters: t.function.strict ? toOpenAIStrictSchema(t.function.parameters) : t.function.parameters,
           ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
         },
       }));
