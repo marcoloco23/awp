@@ -9,7 +9,7 @@ scenarios:
 liveProvider:
   enabled: true
   provider: openai
-  model: gpt-4.1-nano
+  model: gpt-6-luna
   apiKeyEnv: OPENAI_API_KEY
   maxTokens: 256
   temperature: 0

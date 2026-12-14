@@ -23,19 +23,19 @@ export const SOCIETIES_DIR = "societies";
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Default OpenAI model for cheap worker agent tasks */
-export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+export const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
 
 /** Default Anthropic model for cheap worker agent tasks */
 export const DEFAULT_ANTHROPIC_MODEL = "claude-3-5-haiku-latest";
 
 /** Default mid-tier OpenAI model for accountable leads */
-export const DEFAULT_OPENAI_MID_MODEL = "gpt-4.1-mini";
+export const DEFAULT_OPENAI_MID_MODEL = "gpt-6.1-terra";
 
 /** Default mid-tier Anthropic model for accountable leads */
 export const DEFAULT_ANTHROPIC_MID_MODEL = "claude-sonnet-4-20250514";
 
 /** Default frontier OpenAI model for escalated disputes & arbiters */
-export const DEFAULT_OPENAI_FRONTIER_MODEL = "gpt-4.1";
+export const DEFAULT_OPENAI_FRONTIER_MODEL = "gpt-6.3-astra";
 
 /** Default frontier Anthropic model for escalated disputes & arbiters */
 export const DEFAULT_ANTHROPIC_FRONTIER_MODEL = "claude-opus-4-20250514";

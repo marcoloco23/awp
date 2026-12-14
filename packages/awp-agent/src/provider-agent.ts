@@ -81,7 +81,6 @@ export class ProviderAgent extends BaseAgent {
   private readonly defaultModel: string;
   private readonly roleSchema?: string;
   private readonly humanOwner?: string;
-  private readonly store?: SocietyStore;
   private readonly blackboard?: StigmergicBlackboard;
   private readonly peerJury?: PeerJuryEngine;
   private readonly router?: TieredModelRouter;
@@ -97,7 +96,8 @@ export class ProviderAgent extends BaseAgent {
       options.workspace,
       options.manifesto,
       options.policyEngine,
-      options.orgSlug
+      options.orgSlug,
+      options.store ?? options.policyEngine?.getStore()
     );
     if (options.did) {
       this._did = options.did;
@@ -113,7 +113,6 @@ export class ProviderAgent extends BaseAgent {
     this.cellId = options.cellId;
     this.roleSchema = options.roleSchema;
     this.humanOwner = options.humanOwner;
-    this.store = options.store ?? options.policyEngine?.getStore();
     this.blackboard = options.blackboard;
     this.peerJury = options.peerJury;
     this.router = options.router;

@@ -54,6 +54,20 @@ afterEach(async () => {
 });
 
 describe("OpenAIAgent.executeTask", () => {
+  it("uses bounded Luna tool calls and forwards the remaining task timeout", async () => {
+    createMock.mockResolvedValueOnce({
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Done" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 5 },
+    });
+    const result = await new OpenAIAgent("a", ws, undefined, "test-key").executeTask({
+      contractId: "contract:test", description: "Finish", tools: AWP_TOOLS, timeout: 5000,
+    });
+    expect(result.success).toBe(true);
+    expect(createMock.mock.calls[0][0]).toMatchObject({ model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: 4096 });
+    expect(createMock.mock.calls[0][1].timeout).toBeGreaterThan(0);
+    expect(createMock.mock.calls[0][1].timeout).toBeLessThanOrEqual(5000);
+  });
+
   it("completes when the model calls task_complete", async () => {
     createMock.mockResolvedValueOnce({
       choices: [

@@ -44,7 +44,7 @@
   "dependencies": {
     "@agent-workspace/core": "*",
     "@agent-workspace/utils": "*",
-    "simple-git": "^3.27.0"
+    "simple-git": "4.3.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

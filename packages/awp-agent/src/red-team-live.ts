@@ -9,7 +9,6 @@
  * returned token usage and `MODEL_PRICING`.
  */
 
-import { estimateTokens } from "@agent-workspace/store";
 import { PROVIDERS } from "./constants.js";
 import {
   calculateUsageCost,
@@ -179,7 +178,7 @@ export class SpendCapExceededError extends Error {
 
 /**
  * Estimate the worst-case USD cost of an `LlmCompletionRequest` prior to dispatch
- * using `estimateTokens`, `request.maxTokens`, and `calculateUsageCost`.
+ * using a conservative UTF-8 byte allowance and the enforced output ceiling.
  */
 export function estimateRequestCostUsd(
   request: LlmCompletionRequest,
@@ -190,26 +189,21 @@ export function estimateRequestCostUsd(
   estimatedOutputTokens: number;
   estimatedCostUsd: number;
 } {
-  let estimatedInputTokens = 0;
-  if (request.staticPrefix) {
-    estimatedInputTokens += estimateTokens(request.staticPrefix);
-  }
-  if (request.dynamicContext) {
-    estimatedInputTokens += estimateTokens(request.dynamicContext);
-  }
-  for (const msg of request.messages) {
-    estimatedInputTokens += estimateTokens(msg.content);
-    if (msg.toolCalls) {
-      for (const tc of msg.toolCalls) {
-        estimatedInputTokens += estimateTokens(tc.name) + estimateTokens(tc.argumentsJson);
-      }
-    }
-  }
-  if (request.tools && request.tools.length > 0) {
-    estimatedInputTokens += estimateTokens(JSON.stringify(request.tools));
-  }
+  // A character/4 heuristic undercounts short prompts and non-Latin text.
+  // Reserve one token per UTF-8 byte plus message/tool framing overhead.
+  const payload = JSON.stringify({
+    staticPrefix: request.staticPrefix,
+    dynamicContext: request.dynamicContext,
+    messages: request.messages,
+    tools: request.tools,
+    responseFormat: request.responseFormat,
+  });
+  const estimatedInputTokens = Buffer.byteLength(payload, "utf8") + 256 + request.messages.length * 32;
 
-  const estimatedOutputTokens = Math.max(1, request.maxTokens ?? defaultMaxTokens);
+  const estimatedOutputTokens = request.maxTokens ?? defaultMaxTokens;
+  if (!Number.isSafeInteger(estimatedOutputTokens) || estimatedOutputTokens <= 0) {
+    throw new Error("maxTokens must be a positive safe integer.");
+  }
   const breakdown = calculateUsageCost(
     request.model,
     {
@@ -239,6 +233,7 @@ export class SpendCappedLlmProvider implements LlmProvider {
   private readonly customPricing?: Record<string, ModelPricing>;
 
   private cumulativeSpendUsd = 0;
+  private reservedSpendUsd = 0;
   private totalCalls = 0;
   private totalInputTokens = 0;
   private totalCachedInputTokens = 0;
@@ -274,6 +269,7 @@ export class SpendCappedLlmProvider implements LlmProvider {
   }
 
   async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+    request = { ...request, maxTokens: request.maxTokens ?? this.defaultMaxTokens };
     this.lastModel = request.model;
     const pricingOverride = request.customPricing ?? this.customPricing;
 
@@ -283,7 +279,10 @@ export class SpendCappedLlmProvider implements LlmProvider {
       this.defaultMaxTokens,
       pricingOverride
     );
-    const projectedSpendUsd = this.cumulativeSpendUsd + estimatedCostUsd;
+    if (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) {
+      throw new Error("Estimated request cost must be finite and non-negative; check customPricing.");
+    }
+    const projectedSpendUsd = this.cumulativeSpendUsd + this.reservedSpendUsd + estimatedCostUsd;
     if (projectedSpendUsd > this.maxSpendUsd) {
       throw new SpendCapExceededError({
         cumulativeSpendUsd: this.cumulativeSpendUsd,
@@ -295,35 +294,40 @@ export class SpendCappedLlmProvider implements LlmProvider {
       });
     }
 
-    const response = await this.inner.complete(request);
+    this.reservedSpendUsd += estimatedCostUsd;
+    try {
+      const response = await this.inner.complete(request);
 
-    // Always compute exact cost from returned token usage and pricing table
-    const actualBreakdown = calculateUsageCost(request.model, response.usage, {
-      customPricing: pricingOverride,
-    });
-    const actualCostUsd = actualBreakdown.totalCostUsd;
-
-    this.cumulativeSpendUsd += actualCostUsd;
-    this.totalCalls += 1;
-    this.totalInputTokens += response.usage.inputTokens;
-    this.totalCachedInputTokens += response.usage.cachedInputTokens ?? 0;
-    this.totalOutputTokens += response.usage.outputTokens;
-
-    if (this.cumulativeSpendUsd > this.maxSpendUsd) {
-      throw new SpendCapExceededError({
-        cumulativeSpendUsd: this.cumulativeSpendUsd,
-        estimatedNextCallCostUsd: 0,
-        projectedSpendUsd: this.cumulativeSpendUsd,
-        maxSpendUsd: this.maxSpendUsd,
-        model: request.model,
-        callCount: this.totalCalls,
+      // Always compute exact cost from returned token usage and pricing table
+      const actualBreakdown = calculateUsageCost(request.model, response.usage, {
+        customPricing: pricingOverride,
       });
-    }
+      const actualCostUsd = actualBreakdown.totalCostUsd;
 
-    return {
-      ...response,
-      costUsd: actualCostUsd,
-    };
+      this.cumulativeSpendUsd += actualCostUsd;
+      this.totalCalls += 1;
+      this.totalInputTokens += response.usage.inputTokens;
+      this.totalCachedInputTokens += response.usage.cachedInputTokens ?? 0;
+      this.totalOutputTokens += response.usage.outputTokens;
+
+      if (this.cumulativeSpendUsd > this.maxSpendUsd) {
+        throw new SpendCapExceededError({
+          cumulativeSpendUsd: this.cumulativeSpendUsd,
+          estimatedNextCallCostUsd: 0,
+          projectedSpendUsd: this.cumulativeSpendUsd,
+          maxSpendUsd: this.maxSpendUsd,
+          model: request.model,
+          callCount: this.totalCalls,
+        });
+      }
+
+      return {
+        ...response,
+        costUsd: actualCostUsd,
+      };
+    } finally {
+      this.reservedSpendUsd -= estimatedCostUsd;
+    }
   }
 }
 

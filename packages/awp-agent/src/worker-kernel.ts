@@ -624,6 +624,14 @@ export async function parseKernelToolArguments(
     }
   }
 
+  // OpenAI strict function schemas represent omitted optional fields as null.
+  const schema = KERNEL_TOOL_MAP.get(toolName)?.function.parameters;
+  if (schema && candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    candidate = Object.fromEntries(Object.entries(candidate).filter(([key, value]) =>
+      value !== null || !Object.hasOwn(schema.properties, key) || schema.required?.includes(key)
+    ));
+  }
+
   const validation = validateKernelToolArgs(toolName, candidate);
   if (!validation.valid) {
     const error = `Schema validation failed for "${toolName}": ${validation.errors.join("; ")}`;

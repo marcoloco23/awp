@@ -23,6 +23,11 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 }
 
 describe("Model-keyed pricing table & exact USD calculation", () => {
+  it("prices current Luna and Astra usage including cache writes", () => {
+    expect(calculateUsageCost("gpt-6-luna", { inputTokens: 1000000, cachedInputTokens: 200000, cacheCreationTokens: 100000, outputTokens: 1000000 }).totalCostUsd).toBeCloseTo(0.5845);
+    expect(calculateUsageCost("gpt-6.3-astra", { inputTokens: 1000000, outputTokens: 1000000 }).totalCostUsd).toBe(48);
+  });
+
   it("computes exact separate input, cachedInput, cacheWrite, and output USD spend", () => {
     // OpenAI gpt-4o-mini: input=0.15, cachedInput=0.075, output=0.60 per 1M
     const oa = calculateUsageCost("gpt-4o-mini", {
@@ -78,6 +83,27 @@ describe("Model-keyed pricing table & exact USD calculation", () => {
 });
 
 describe("Provider adapter contract tests with mocked HTTP", () => {
+  it.each(["gpt-6-luna", "gpt-6.3-astra", "gpt-5.1"])("uses supported completion parameters for %s", async (model) => {
+    let body: Record<string, unknown> = {};
+    const provider = new OpenAIProvider({
+      apiKey: "test-key",
+      fetch: async (_input, init) => {
+        body = JSON.parse(String(init?.body));
+        return jsonResponse({
+          model,
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 4 },
+        });
+      },
+    });
+    await provider.complete({ model, staticPrefix: "", messages: [{ role: "user", content: "Hello" }], maxTokens: 256, temperature: 0 });
+    expect(body.max_completion_tokens).toBe(256);
+    expect(body).not.toHaveProperty("max_tokens");
+    expect(body.reasoning_effort).toBe(model.includes("astra") ? "low" : "none");
+    if (model.includes("astra")) expect(body).not.toHaveProperty("temperature");
+    else expect(body.temperature).toBe(0);
+  });
+
   it("OpenAIProvider sends frozen staticPrefix, prompt_cache_key, strict schema, and computes exact USD", async () => {
     let capturedUrl = "";
     let capturedBody: Record<string, unknown> = {};
@@ -148,6 +174,11 @@ describe("Provider adapter contract tests with mocked HTTP", () => {
       content: "STATIC RULEBOOK PREFIX",
     });
     expect(capturedBody.response_format).toMatchObject({ type: "json_schema" });
+    const sentTools = capturedBody.tools as Array<{function: {parameters: {properties: Record<string, unknown>; required: string[]}}}>;
+    for (const tool of sentTools) {
+      expect(tool.function.parameters.required).toEqual(Object.keys(tool.function.parameters.properties));
+    }
+    expect(sentTools[0].function.parameters.properties.channel).toMatchObject({anyOf: [{type: "string"}, {type: "null"}]});
 
     expect(res.toolCalls).toHaveLength(1);
     expect(res.toolCalls[0].parsedArguments).toEqual({ summary: "verified", confidence: 0.65 });

@@ -27,6 +27,32 @@ afterEach(async () => {
 });
 
 describe("Minimal 7-tool worker kernel & strict JSON-schema validation", () => {
+  it("treats null optional fields from strict OpenAI tool calls as omitted", async () => {
+    const args = { channel: null, scope: null, maxTokens: 1000, maxItems: null };
+    const parsed = await parseKernelToolArguments("board_read", args, { store, actorDid: "did:awp:test" });
+    expect(parsed).toEqual({ ok: true, args: {maxTokens: 1000} });
+    expect(args.channel).toBeNull();
+    const invalid = await parseKernelToolArguments("artifact_read", {slug: null}, {store,actorDid:"did:awp:test"});
+    expect(invalid.ok).toBe(false);
+  });
+
+  it("reads fleet identity and updated reputation from the shared store without a workspace", async () => {
+    const now = new Date().toISOString();
+    const did = "did:awp:shared-worker";
+    await store.agents.upsert({ id: "shared-worker", did, name: "Shared Worker", status: "active", createdAt: now, updatedAt: now });
+    await store.reputation.upsert({
+      slug: "shared-worker", frontmatter: {
+        awp: AWP_VERSION, rdp: "1.0.0", type: "reputation-profile", id: "reputation:shared-worker",
+        agentDid: did, agentName: "Shared Worker", lastUpdated: now,
+        dimensions: { reliability: { score: 0.9, confidence: 1, sampleSize: 10, lastSignal: now } }, signals: [],
+      }, body: "", updatedAt: now,
+    });
+    const provider: LlmProvider = { id: "unused", complete: async () => { throw new Error("No LLM call expected"); } };
+    const agent = new ProviderAgent({ id: "shared-worker", workspace: "/nonexistent/awp-fleet-worker", did, store, provider, model: "gpt-6-luna" });
+    expect(await agent.getIdentity()).toEqual({ name: "Shared Worker", did });
+    expect((await agent.getReputation()).dimensions.reliability.score).toBeCloseTo(0.9);
+  });
+
   it("exposes exactly the 7 kernel tools with strict JSON schemas", () => {
     expect(WORKER_KERNEL_TOOLS).toHaveLength(7);
     const names = WORKER_KERNEL_TOOLS.map((t) => t.function.name);

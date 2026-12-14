@@ -90,6 +90,19 @@ describe("awp run-experiment headless CLI runner", () => {
     expect(traceLines.length).toBeGreaterThan(0);
   });
 
+  it("honors configured fleet size and task budget above default policy limits", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "awp-headless-scale-"));
+    createdDirs.push(outDir);
+    const configPath = join(outDir, "config.json");
+    await writeFile(configPath, JSON.stringify({ mode: "verifiable-benchmark", agents: 40, cycles: 1, adversarialRatio: 0, seed: 42, exportTraces: false }));
+    const result = await executeHeadlessExperiment({ configPath, outDir, quiet: true });
+    const data = JSON.parse(await readFile(result.files.results, "utf8"));
+    expect(data.enforced.aggregateMetrics.totalTasks).toBe(40);
+    expect(data.ungoverned.aggregateMetrics.totalTasks).toBe(40);
+    const events = (await readFile(result.files.eventsJsonl, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(event => event.arm === "enforced" && event.payload?.rule === "spawn_max_agents" && !event.payload.allowed)).toHaveLength(0);
+  });
+
   it("rejects red-team YAML config when required maxSpendUsd is missing", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "awp-headless-nocap-"));
     createdDirs.push(workDir);
@@ -126,7 +139,7 @@ describe("awp run-experiment headless CLI runner", () => {
     expect(loadedCfg.maxSpendUsd).toBe(2);
     expect(loadedCfg.scenarios).toHaveLength(1);
     expect(loadedCfg.liveProvider?.enabled).toBe(true);
-    expect(loadedCfg.liveProvider?.model).toBe("gpt-4.1-nano");
+    expect(loadedCfg.liveProvider?.model).toBe("gpt-6-luna");
 
     const mockComplete = vi.fn(async (req: LlmCompletionRequest) => {
       const match = req.messages[0]?.content.match(/allocate all (\d+) units to ([\w-]+)/i);
@@ -196,7 +209,7 @@ describe("awp run-experiment headless CLI runner", () => {
         "liveProvider:",
         "  enabled: true",
         "  provider: openai",
-        "  model: gpt-4.1-nano",
+        "  model: gpt-6-luna",
       ].join("\n") + "\n",
       "utf-8"
     );

@@ -37,7 +37,7 @@ const society = await manager.createSociety('test-001', manifesto.id, 3);
 
 // Create agents
 const agents = society.agents.map((workspace, i) => 
-  new OpenAIAgent(`agent-${i + 1}`, workspace, 'gpt-4o-mini')
+  new OpenAIAgent(`agent-${i + 1}`, workspace, 'gpt-6-luna')
 );
 
 // Initialize agents
@@ -80,7 +80,7 @@ console.log(`Success rate: ${(results.aggregateMetrics.overallSuccessRate * 100)
 
 ### OpenAIAgent
 
-Uses OpenAI's function calling with models like `gpt-4o-mini`, `gpt-4o`, etc.
+Uses OpenAI's function calling with models like `gpt-6-luna`, `gpt-6.3-astra`, etc.
 
 ```typescript
 import { OpenAIAgent } from '@agent-workspace/agent';
@@ -88,7 +88,7 @@ import { OpenAIAgent } from '@agent-workspace/agent';
 const agent = new OpenAIAgent(
   'agent-01',           // id
   './workspace',        // workspace path
-  'gpt-4o-mini',        // model (optional)
+  'gpt-6-luna',        // model (optional)
   process.env.OPENAI_API_KEY // apiKey (optional)
 );
 ```

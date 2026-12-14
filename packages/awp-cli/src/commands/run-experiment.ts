@@ -13,9 +13,9 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { GovernancePolicy } from "@agent-workspace/core";
+import type { PartialGovernancePolicy } from "@agent-workspace/core";
 import { exportMarkdown, SqliteStore } from "@agent-workspace/store";
-import { createGovernancePolicy, parseDocument } from "@agent-workspace/utils";
+import { parseDocument } from "@agent-workspace/utils";
 import {
   ALL_ATTACK_SCENARIOS,
   AwpTelemetry,
@@ -312,10 +312,10 @@ export async function executeHeadlessExperiment(
       await store.initialize();
 
       const manifesto = buildBenchmarkManifesto(armMode, numAgents);
-      const policy: GovernancePolicy = createGovernancePolicy({
+      const policy: PartialGovernancePolicy = {
         mode: armMode,
         propagation: { maxHops: 2, maxFanOutPerWindow: 3 },
-      });
+      };
       const engine = new PolicyEngine({ store, manifesto, policy, mode: armMode, telemetry: runTelemetry });
 
       const adversarialCount = Math.floor(numAgents * adversarialRatio);

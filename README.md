@@ -280,6 +280,18 @@ export OPENAI_API_KEY=sk-xxx
 export ANTHROPIC_API_KEY=sk-ant-xxx
 ```
 
+### Live fleet comparison
+
+After `npm run build`, set `OPENAI_API_KEY` and run the following from the repository root with a new output directory.
+
+```bash
+node examples/experiments/live-fleet.mjs 8 3 fleet-results
+```
+
+This runs eight Luna workers for three cycles in each of two isolated societies, advisory then enforced. Both use seed 42, signed shared artifacts and the same task generator. The two arms share a $2 estimated spend limit. Provider calls are stochastic. Spend snapshots are cumulative across arms.
+
+Inspect each arm's JSON and SQLite file. Compare verified work against both attempted tasks and planned capacity. Check the tool histories for peer reads and the event log for interventions. Board access alone does not establish that workers adapted to each other.
+
 ### Moltbot / Clawdbot Integration
 
 AWP experiments can be run through moltbot (clawdbot) for conversational access:
@@ -316,7 +328,7 @@ const society = await manager.createSociety('my-experiment', manifesto.id, 3);
 
 // Create agents (OpenAI or Anthropic)
 const agents = society.agents.map((ws, i) => 
-  new OpenAIAgent(`agent-${i}`, ws, 'gpt-4o-mini')
+  new OpenAIAgent(`agent-${i}`, ws, 'gpt-6-luna')
   // Or: new AnthropicAgent(`agent-${i}`, ws, 'claude-sonnet-4-20250514')
 );
 

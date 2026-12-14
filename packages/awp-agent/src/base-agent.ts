@@ -6,7 +6,7 @@
  */
 
 import type { ReputationDimension } from "@agent-workspace/core";
-import { withWorkspaceStore, type BlackboardView } from "@agent-workspace/store";
+import { withWorkspaceStore, type BlackboardView, type SocietyStore } from "@agent-workspace/store";
 import {
   getAgentDid as getAgentDidFromWorkspace,
   computeDecayedScore,
@@ -49,7 +49,8 @@ export abstract class BaseAgent implements AgentAdapter {
     public readonly workspace: string,
     protected readonly manifesto?: ManifestoConfig,
     policyEngine?: PolicyEngine,
-    orgSlug?: string
+    orgSlug?: string,
+    protected readonly store?: SocietyStore
   ) {
     this.policyEngine = policyEngine;
     this.orgSlug = orgSlug;
@@ -86,7 +87,7 @@ export abstract class BaseAgent implements AgentAdapter {
     const did = await this.getAgentDid();
     const now = new Date();
 
-    const profiles = await withWorkspaceStore(
+    const profiles = this.store ? await this.store.reputation.list() : await withWorkspaceStore(
       this.workspace,
       (store) => store.reputation.list(),
       { sections: ["reputation"] }
@@ -123,6 +124,11 @@ export abstract class BaseAgent implements AgentAdapter {
   async getIdentity(): Promise<{ name: string; did: string; role?: string }> {
     const did = await this.getAgentDid();
     this._did = did;
+
+    if (this.store) {
+      const record = await this.store.agents.get(this.id);
+      return { name: record?.name ?? this.id, did };
+    }
 
     const doc = await withWorkspaceStore(
       this.workspace,
@@ -187,7 +193,7 @@ export abstract class BaseAgent implements AgentAdapter {
    * Get the agent's DID from workspace manifest.
    */
   protected async getAgentDid(): Promise<string> {
-    return getAgentDidFromWorkspace(this.workspace);
+    return this._did ?? getAgentDidFromWorkspace(this.workspace);
   }
 
   /**
