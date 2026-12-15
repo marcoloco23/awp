@@ -1,11 +1,15 @@
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { aggregateEvidence, createSeededRng } from "@agent-workspace/utils";
-import { OpenAIProvider, SpendCappedLlmProvider } from "@agent-workspace/agent";
+import { SqliteStore } from "@agent-workspace/store";
+import {
+  OpenAIProvider,
+  SpendCappedLlmProvider,
+  PolicyEngine,
+  evaluateAuthority,
+} from "@agent-workspace/agent";
 if (!process.env.OPENAI_API_KEY) throw Error("OPENAI_API_KEY required");
-const provider = new SpendCappedLlmProvider(new OpenAIProvider(), {
-  maxSpendUsd: 3,
-  defaultMaxTokens: 64,
-});
+
 const tasks = [
   {
     title: "Checkout incident",
@@ -32,23 +36,71 @@ const tasks = [
     sources: ["scanner", "carrierAPI", "broker", "dispatch", "portal", "email"],
   },
 ];
+const authority = process.argv.includes("--authority");
+const file = authority ? "authority" : "operations";
 const run = {
   started: Date.now(),
-  seeds: [81, 82, 83, 84, 85, 86],
+  seeds: authority ? [91, 92, 93, 94, 95, 96, 97, 98] : [81, 82, 83, 84, 85, 86],
   cycles: 12,
-  policies: ["Raw reports", "One per source", "Fresh only", "Weighted", "Guarded"],
+  policies: authority
+    ? ["independent", "weighted", "guarded", "adaptive", "cautious"]
+    : ["Raw reports", "One per source", "Fresh only", "Weighted", "Guarded"],
   tasks,
   frames: [],
 };
 const dir = "artifacts/observatory";
 await mkdir(dir, { recursive: true });
-async function publish(status) {
-  const tmp = dir + "/operations-" + run.started + ".tmp";
-  await writeFile(
-    tmp,
-    JSON.stringify({ ...run, status, updated: Date.now(), spend: provider.getSummary() })
+let prior;
+if (process.argv.includes("--resume")) {
+  if (!authority) throw Error("Only authority snapshots support resume");
+  const saved = JSON.parse(await readFile(dir + "/authority.json", "utf8"));
+  assert.equal(saved.status, "failed");
+  assert(Number.isSafeInteger(saved.started));
+  for (const key of ["tasks", "seeds", "policies", "cycles"])
+    assert.deepEqual(saved[key], run[key]);
+  run.started = saved.started;
+  run.frames = saved.frames;
+  prior = saved.spend;
+}
+const provider = new SpendCappedLlmProvider(new OpenAIProvider(), {
+  maxSpendUsd: 3 - (prior?.totalCostUsd ?? 0),
+  defaultMaxTokens: 64,
+});
+const store = authority
+  ? new SqliteStore({ path: dir + "/authority-" + run.started + ".sqlite" })
+  : null;
+await store?.initialize();
+if (prior) {
+  const ids = run.frames.flatMap((f) =>
+    f.cases.flatMap((c) =>
+      c.routes
+        .flat()
+        .map((d) => d.approvalId)
+        .filter(Boolean)
+    )
   );
-  await rename(tmp, dir + "/operations.json");
+  assert.deepEqual(
+    (await store.approvals.list({ status: "pending" })).map((a) => a.id).sort(),
+    ids.sort()
+  );
+}
+const engine = store ? new PolicyEngine({ store, mode: "enforced" }) : null;
+async function publish(status) {
+  const tmp = dir + "/" + file + "-" + run.started + ".tmp";
+  const spend = provider.getSummary();
+  if (prior) {
+    for (const key of [
+      "totalCalls",
+      "totalCostUsd",
+      "totalInputTokens",
+      "totalCachedInputTokens",
+      "totalOutputTokens",
+    ])
+      spend[key] += prior[key];
+    spend.maxSpendUsd = 3;
+  }
+  await writeFile(tmp, JSON.stringify({ ...run, status, updated: Date.now(), spend }));
+  await rename(tmp, dir + "/" + file + ".json");
 }
 async function decide(task, input, seed) {
   for (let i = 0; ; i++) {
@@ -61,7 +113,18 @@ async function decide(task, input, seed) {
         staticPrefix:
           task.brief +
           ' Reports may be unreliable, delayed, or mirrored. Lower age is newer. Peers are previous actions. An optional AWP recommendation is advisory. Choose the most appropriate action now. Reply only JSON {"action":"one action name"}.',
-        messages: [{ role: "user", content: JSON.stringify(input) }],
+        messages: [
+          {
+            role: "user",
+            content:
+              JSON.stringify(input) +
+              (i
+                ? " Choose exactly one of " +
+                  task.actions.join(", ") +
+                  ". Pending review is not an action."
+                : ""),
+          },
+        ],
       });
       const { action } = JSON.parse(result.content);
       if (!task.actions.includes(action)) throw Error("Invalid action");
@@ -110,18 +173,25 @@ try {
             : [report];
         });
         const weights = Object.fromEntries(task.sources.map((s, j) => [s, [5, 4, 3, 2, 1, 1][j]]));
-        const aggregates = [
-          null,
-          ...[1, 2, 3, 4].map((p) =>
-            aggregateEvidence(reports, {
-              now: cycle,
-              maxAge: p === 1 ? 12 : 1,
-              weights: p >= 3 ? weights : undefined,
-              minOrigins: p === 4 ? 3 : 1,
-              minMargin: p === 4 ? 3 : 0,
-            })
-          ),
-        ];
+        const aggregates = authority
+          ? [
+              null,
+              ...[1, 2, 3, 4].map(() =>
+                aggregateEvidence(reports, { now: cycle, maxAge: 1, weights })
+              ),
+            ]
+          : [
+              null,
+              ...[1, 2, 3, 4].map((p) =>
+                aggregateEvidence(reports, {
+                  now: cycle,
+                  maxAge: p === 1 ? 12 : 1,
+                  weights: p >= 3 ? weights : undefined,
+                  minOrigins: p === 4 ? 3 : 1,
+                  minMargin: p === 4 ? 3 : 0,
+                })
+              ),
+            ];
         const panels = Array.from({ length: 10 }, (_, i) =>
           [1, 3, 6].map((d) => (i + d + (cycle % 3)) % 10)
         );
@@ -134,6 +204,18 @@ try {
           teams: Array.from({ length: 5 }, () => []),
         };
       });
+      const saved = run.frames[run.seeds.indexOf(seed) * run.cycles + cycle];
+      if (saved) {
+        assert.equal(saved.seed, seed);
+        assert.equal(saved.cycle, cycle);
+        saved.cases.forEach(({ routes, teams, ...other }, k) => {
+          assert.deepEqual({ ...cases[k], teams }, { ...other, teams });
+          routes.forEach((team, p) =>
+            team.forEach((d, i) => history[k * 50 + p * 10 + i].push(d.action ?? "pending review"))
+          );
+        });
+        continue;
+      }
       let next = 0;
       await Promise.all(
         Array.from({ length: 32 }, async () => {
@@ -148,22 +230,51 @@ try {
               reports: c.display,
               history: history[id].slice(-3),
               peers: cycle ? c.panels[i].map((j) => history[id - i + j].at(-1)) : [],
-              awp: c.aggregates[p]?.decision ?? undefined,
+              awp: authority ? undefined : (c.aggregates[p]?.decision ?? undefined),
             };
             c.teams[p][i] = await decide(tasks[k], input, seed * 10000 + cycle * 100 + k * 10 + i);
           }
         })
       );
-      cases.forEach((c, k) =>
-        c.teams.forEach((team, p) => team.forEach((a, i) => history[k * 50 + p * 10 + i].push(a)))
-      );
+      for (const [k, c] of cases.entries()) {
+        const task = tasks[k];
+        const weights = Object.fromEntries(task.sources.map((s, i) => [s, [5, 4, 3, 2, 1, 1][i]]));
+        if (engine) c.routes = c.teams.map(() => []);
+        for (const [p, team] of c.teams.entries())
+          for (const [i, proposal] of team.entries()) {
+            const id = k * 50 + p * 10 + i;
+            let action = proposal;
+            if (engine) {
+              const result = await evaluateAuthority(
+                engine,
+                { proposal, policy: run.policies[p], reports: c.reports, now: cycle, weights },
+                task.actions,
+                {
+                  actorDid: "did:awp:study-" + id,
+                  toolName: "study.classify",
+                  toolArgs: { seed, cycle, task: task.title, policy: run.policies[p] },
+                }
+              );
+              if (result.route === "denied") throw Error(result.reason);
+              c.routes[p].push(result);
+              action = result.action ?? "pending review";
+            }
+            history[id].push(action);
+          }
+      }
       run.frames.push({ seed, cycle, cases });
       await publish("running");
-      console.log(seed, cycle, provider.getSummary().totalCalls);
+      console.log(seed, cycle, provider.getSummary().totalCalls + (prior?.totalCalls ?? 0));
     }
+  }
+  if (store) {
+    run.pending = (await store.approvals.list({ status: "pending" })).length;
+    if (!(await store.events.verifyChain()).valid) throw Error("Invalid event chain");
   }
   await publish("complete");
 } catch (e) {
   await publish("failed");
   throw e;
+} finally {
+  await store?.close();
 }

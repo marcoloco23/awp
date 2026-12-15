@@ -235,3 +235,36 @@ export { SocietyManager, parseManifesto } from './society';
 ## License
 
 Apache-2.0
+
+## Adaptive authority
+
+Use `evaluateAuthority` before dispatching a categorical action. The caller supplies authenticated observations, a permitted action vocabulary, policy and weights. Keep these inputs outside model control. `now`, observation time and arrival time use integer rounds.
+
+```ts
+import { evaluateAuthority, PolicyEngine } from "@agent-workspace/agent";
+
+// store is an initialized SocietyStore.
+const engine = new PolicyEngine({ store, mode: "enforced" });
+const input = {
+  proposal: "track",
+  policy: "adaptive" as const,
+  weights: { carrier: 4, scanner: 3, dispatch: 2 },
+  now: 5,
+  reports: [
+    { origin: "carrier", value: "rebook", observed: 5, arrived: 5 },
+    { origin: "scanner", value: "rebook", observed: 5, arrived: 5 },
+    { origin: "dispatch", value: "rebook", observed: 4, arrived: 5 },
+  ],
+};
+const request = {
+  actorDid: "did:awp:worker",
+  toolName: "shipment.classify",
+  toolArgs: { shipmentId: "demo-42", revision: 5 },
+};
+const decision = await evaluateAuthority(engine, input, ["track", "rebook"], request);
+// With no additional gates, evidence selects "rebook".
+```
+
+The function binds the selected value to `toolArgs.action` and runs the existing action approval checks. It does not execute the tool. A null action means stop. If pending, persist the approval ID. After an authorized human decides through the normal approval workflow, retry with the same request and approval ID. A changed action, actor or argument cannot use that approval. A denied or expired request stays blocked. Use a unique case revision to distinguish requests. All other capability, budget and execution checks remain the host's responsibility.
+
+`requireHuman: true` on the input sends the original proposal to review. `routeAuthority` alone is a pure selection function for analysis and has no approval or execution authority. See the [experiment protocol](../../examples/experiments/authority.md) for rule thresholds and tradeoffs.

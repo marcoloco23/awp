@@ -336,3 +336,11 @@ export type {
   TestResult,
   DescriptiveStats,
 } from "./statistics.js";
+
+export {
+  evaluateAuthority,
+  routeAuthority,
+  type AuthorityInput,
+  type AuthorityRoute,
+  type AuthorityPolicy,
+} from "./authority.js";

@@ -1,6 +1,12 @@
 import type { aggregateEvidence, EvidenceReport } from "@agent-workspace/utils";
 import type { Run } from "./fleet";
 export type Observation = {
+  routes?: {
+    route: "agent" | "human" | "evidence";
+    reason: string;
+    action: string | null;
+    approvalId?: string;
+  }[][];
   truth: string;
   reports: EvidenceReport[];
   display: { origin: string; age: number; signal: string; via?: string }[];
@@ -13,7 +19,7 @@ export type OperationsRun = Omit<Run, "frames"> & {
   tasks: { title: string; brief: string; actions: string[]; sources: string[] }[];
   frames: { seed: number; cycle: number; cases: Observation[] }[];
 };
-export function validOperations(r: OperationsRun) {
+export function validOperations(r: OperationsRun, authority = false) {
   return (
     r.cycles === 12 &&
     r.policies.length === 5 &&
@@ -30,6 +36,21 @@ export function validOperations(r: OperationsRun) {
         f.cases.every(
           (c, k) =>
             r.tasks[k].actions.includes(c.truth) &&
+            (!authority ||
+              (c.routes?.length === 5 &&
+                c.routes.every(
+                  (team) =>
+                    team.length === 10 &&
+                    team.every(
+                      (d) =>
+                        typeof d.reason === "string" &&
+                        (d.route === "human"
+                          ? d.action === null && !!d.approvalId
+                          : (d.route === "agent" || d.route === "evidence") &&
+                            d.action !== null &&
+                            r.tasks[k].actions.includes(d.action))
+                    )
+                ))) &&
             c.teams.length === 5 &&
             c.aggregates.length === 5 &&
             c.aggregates.every((a, p) =>
@@ -58,6 +79,7 @@ export function validOperations(r: OperationsRun) {
   );
 }
 export function score(c: Observation, p: number) {
+  if (c.routes) return c.routes[p].filter((d) => d.action === c.truth).length;
   return c.teams[p].filter((a) => a === c.truth).length;
 }
 export function summary(run: OperationsRun, k: number, p: number) {
@@ -74,4 +96,35 @@ export function summary(run: OperationsRun, k: number, p: number) {
     issued: advice.length,
     correct: advice.filter((c) => c.aggregates[p]?.decision === c.truth).length,
   };
+}
+
+export function outcome(c: Observation, p: number, i: number) {
+  return c.routes ? (c.routes[p][i].action ?? "pending review") : c.teams[p][i];
+}
+export function authorityTotals(run: OperationsRun, split: number, reviewCost: number) {
+  const frames = run.frames.filter(
+    (f) => !split || (split === 1 ? run.seeds.indexOf(f.seed) < 4 : run.seeds.indexOf(f.seed) >= 4)
+  );
+  return run.policies
+    .map((name, p) => {
+      let agent = 0,
+        evidence = 0,
+        human = 0,
+        correct = 0,
+        wrong = 0;
+      for (const f of frames)
+        for (const c of f.cases)
+          for (const d of c.routes?.[p] ?? []) {
+            if (d.route === "human") {
+              human++;
+              continue;
+            }
+            if (d.route === "agent") agent++;
+            else evidence++;
+            if (d.action === c.truth) correct++;
+            else wrong++;
+          }
+      return { name, p, agent, evidence, human, correct, wrong, loss: wrong + human * reviewCost };
+    })
+    .sort((a, b) => a.loss - b.loss || a.human - b.human);
 }
