@@ -3,7 +3,7 @@
   "version": "0.10.0",
   "private": true,
   "type": "module",
-  "description": "Agent Workspace Protocol \u2014 coordination infrastructure for the agent economy",
+  "description": "Agent Workspace Protocol \u2014 evidence, oversight and coordination for agent fleets",
   "license": "Apache-2.0",
   "workspaces": [
     "packages/*"

@@ -61,3 +61,16 @@ it("counts held requests separately and follows executed actions into peer histo
   expect(authorityTotals(sample, 2, 0.25)[0].correct).toBe(0);
   expect(validOperations(run, true)).toBe(false);
 });
+
+it("validates the full learning trace and separates group counts from human decisions", () => {
+  const study: OperationsRun = JSON.parse(
+    readFileSync(new URL("../../../../examples/experiments/learning.json", import.meta.url), "utf8")
+  );
+  expect(validOperations(study, true, true)).toBe(true);
+  const first = { ...study, frames: study.frames.slice(0, 1) };
+  const rows = authorityTotals(first, 0, 0.5);
+  expect(rows.reduce((sum, r) => sum + r.groups, 0)).toBe(4);
+  expect(rows.reduce((sum, r) => sum + r.human, 0)).toBe(40);
+  first.frames[0].cases[0].learned = { traces: 6 };
+  expect(validOperations(first, true, true)).toBe(false);
+});

@@ -17,13 +17,17 @@ export default async function Page({
   }>;
 }) {
   const params = await searchParams;
-  const authority = params.view === "authority" || params.view === "routing";
+  const learning = params.view === "learning" || params.view === "weights";
+  const authority = learning || params.view === "authority" || params.view === "routing";
   if (authority || params.view === "operations" || params.view === "evidence")
     return (
       <Operations
         key={params.view}
         authority={authority}
-        archive={params.view === "evidence" || params.view === "routing"}
+        learning={learning}
+        archive={
+          params.view === "weights" || params.view === "evidence" || params.view === "routing"
+        }
         initialSeed={Number(params.seed)}
         initialId={Number(params.id)}
         initialCycle={Number(params.cycle)}

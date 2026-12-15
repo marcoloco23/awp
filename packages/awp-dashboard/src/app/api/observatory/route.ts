@@ -13,11 +13,13 @@ export async function GET(request: Request) {
     : params.has("recovery")
       ? "recovery.json"
       : null;
-  const operations = params.has("authority")
-    ? "authority.json"
-    : params.has("operations")
-      ? "operations.json"
-      : null;
+  const operations = params.has("learning")
+    ? "learning.json"
+    : params.has("authority")
+      ? "authority.json"
+      : params.has("operations")
+        ? "operations.json"
+        : null;
   const latest = path.join(
     process.env.AWP_WORKSPACE || root,
     "artifacts/observatory",
@@ -38,7 +40,7 @@ export async function GET(request: Request) {
       return new Response(null, { status: 304, headers });
     const data = JSON.parse(await readFile(file, "utf8"));
     if (operations) {
-      if (!validOperations(data, operations === "authority.json"))
+      if (!validOperations(data, operations !== "operations.json", operations === "learning.json"))
         throw Error("Invalid operations snapshot");
       return Response.json({ archive: file === archive, run: data }, { headers });
     }

@@ -20,7 +20,7 @@ import {
 
 const navItems = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
-  { href: "/approvals", label: "HitL Approvals", icon: ShieldCheck },
+  { href: "/approvals", label: "Human oversight", icon: ShieldCheck },
   { href: "/org", label: "Organizations", icon: Network },
   { href: "/projects", label: "Projects", icon: FolderKanban },
   { href: "/reputation", label: "Reputation", icon: Shield },
@@ -191,7 +191,7 @@ export function Sidebar() {
         <div className="flex items-center gap-2">
           <Activity size={12} className="text-[var(--success)]" />
           <span className="text-[10px] font-mono text-[var(--text-muted)] tracking-wider uppercase">
-            Read-only
+            {pathname === "/approvals" ? "Decisions enabled" : "Workspace"}
           </span>
         </div>
       </div>

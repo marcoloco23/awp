@@ -10,11 +10,10 @@ export default async function ApprovalsPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
-          Live Governance &amp; HitL Approvals
+          Human oversight
         </h1>
         <p className="text-sm text-[var(--text-secondary)] mt-1">
-          Inspect live SocietyStore state, verify hash-chained governance events, and triage pending
-          Human-in-the-Loop approvals.
+          Review matching requests together. Each decision applies to a single agent and action.
         </p>
       </div>
 

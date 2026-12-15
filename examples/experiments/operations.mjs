@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
-import { aggregateEvidence, createSeededRng } from "@agent-workspace/utils";
+import { aggregateEvidence, learnSourceWeights, createSeededRng } from "@agent-workspace/utils";
 import { SqliteStore } from "@agent-workspace/store";
 import {
   OpenAIProvider,
@@ -36,15 +36,22 @@ const tasks = [
     sources: ["scanner", "carrierAPI", "broker", "dispatch", "portal", "email"],
   },
 ];
-const authority = process.argv.includes("--authority");
-const file = authority ? "authority" : "operations";
+const learning = process.argv.includes("--learning");
+const authority = learning || process.argv.includes("--authority");
+const file = learning ? "learning" : authority ? "authority" : "operations";
 const run = {
   started: Date.now(),
-  seeds: authority ? [91, 92, 93, 94, 95, 96, 97, 98] : [81, 82, 83, 84, 85, 86],
-  cycles: 12,
-  policies: authority
-    ? ["independent", "weighted", "guarded", "adaptive", "cautious"]
-    : ["Raw reports", "One per source", "Fresh only", "Weighted", "Guarded"],
+  seeds: learning
+    ? [101, 102, 103, 104, 105, 106, 107, 108]
+    : authority
+      ? [91, 92, 93, 94, 95, 96, 97, 98]
+      : [81, 82, 83, 84, 85, 86],
+  cycles: learning ? 18 : 12,
+  policies: learning
+    ? ["independent", "adaptive", "learned adaptive", "cautious", "learned cautious"]
+    : authority
+      ? ["independent", "weighted", "guarded", "adaptive", "cautious"]
+      : ["Raw reports", "One per source", "Fresh only", "Weighted", "Guarded"],
   tasks,
   frames: [],
 };
@@ -53,7 +60,7 @@ await mkdir(dir, { recursive: true });
 let prior;
 if (process.argv.includes("--resume")) {
   if (!authority) throw Error("Only authority snapshots support resume");
-  const saved = JSON.parse(await readFile(dir + "/authority.json", "utf8"));
+  const saved = JSON.parse(await readFile(dir + "/" + file + ".json", "utf8"));
   assert.equal(saved.status, "failed");
   assert(Number.isSafeInteger(saved.started));
   for (const key of ["tasks", "seeds", "policies", "cycles"])
@@ -67,7 +74,7 @@ const provider = new SpendCappedLlmProvider(new OpenAIProvider(), {
   defaultMaxTokens: 64,
 });
 const store = authority
-  ? new SqliteStore({ path: dir + "/authority-" + run.started + ".sqlite" })
+  ? new SqliteStore({ path: dir + "/" + file + "-" + run.started + ".sqlite" })
   : null;
 await store?.initialize();
 if (prior) {
@@ -144,10 +151,12 @@ try {
     const states = [0, 0];
     for (let cycle = 0; cycle < run.cycles; cycle++) {
       const cases = tasks.map((task, k) => {
-        if ([3, 6, 9].includes(cycle)) states[k] = (states[k] + 1 + Number(rng() < 0.5)) % 3;
+        if (cycle && cycle % 3 === 0) states[k] = (states[k] + 1 + Number(rng() < 0.5)) % 3;
         const current = states[k];
         for (const [j, origin] of task.sources.entries()) {
-          const reliability = [0.95, 0.9, 0.82, 0.72, 0.6, 0.54][j];
+          const reliability = [0.95, 0.9, 0.82, 0.72, 0.6, 0.54][
+            learning && cycle >= 9 ? 5 - j : j
+          ];
           const outage = (seed + cycle + k) % 7 === 0 && j < 2;
           const value =
             outage || rng() > reliability ? (current + 1 + Number(rng() < 0.5)) % 3 : current;
@@ -173,11 +182,25 @@ try {
             : [report];
         });
         const weights = Object.fromEntries(task.sources.map((s, j) => [s, [5, 4, 3, 2, 1, 1][j]]));
+        const learned = learning
+          ? learnSourceWeights(
+              weights,
+              buffers[k],
+              run.frames
+                .filter((f) => f.seed === seed && f.cycle < cycle)
+                .map((f) => ({ observed: f.cycle, arrived: f.cycle + 2, value: f.cases[k].truth })),
+              cycle
+            )
+          : undefined;
         const aggregates = authority
           ? [
               null,
-              ...[1, 2, 3, 4].map(() =>
-                aggregateEvidence(reports, { now: cycle, maxAge: 1, weights })
+              ...[1, 2, 3, 4].map((p) =>
+                aggregateEvidence(reports, {
+                  now: cycle,
+                  maxAge: 1,
+                  weights: learned && p % 2 === 0 ? learned : weights,
+                })
               ),
             ]
           : [
@@ -199,6 +222,7 @@ try {
           truth: task.actions[current],
           reports,
           display,
+          ...(learning ? { learned } : {}),
           aggregates,
           panels,
           teams: Array.from({ length: 5 }, () => []),
@@ -247,7 +271,13 @@ try {
             if (engine) {
               const result = await evaluateAuthority(
                 engine,
-                { proposal, policy: run.policies[p], reports: c.reports, now: cycle, weights },
+                {
+                  proposal,
+                  policy: run.policies[p].replace("learned ", ""),
+                  reports: c.reports,
+                  now: cycle,
+                  weights: learning && (p === 2 || p === 4) ? c.learned : weights,
+                },
                 task.actions,
                 {
                   actorDid: "did:awp:study-" + id,

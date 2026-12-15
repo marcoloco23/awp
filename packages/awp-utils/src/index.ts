@@ -197,4 +197,9 @@ export {
   type ParsedDeathTriggerCondition,
 } from "./policy.js";
 
-export { aggregateEvidence, type EvidenceReport, type EvidenceOptions } from "./evidence.js";
+export {
+  learnSourceWeights,
+  aggregateEvidence,
+  type EvidenceReport,
+  type EvidenceOptions,
+} from "./evidence.js";

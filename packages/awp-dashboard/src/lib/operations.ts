@@ -1,6 +1,7 @@
 import type { aggregateEvidence, EvidenceReport } from "@agent-workspace/utils";
 import type { Run } from "./fleet";
 export type Observation = {
+  learned?: Record<string, number>;
   routes?: {
     route: "agent" | "human" | "evidence";
     reason: string;
@@ -19,9 +20,9 @@ export type OperationsRun = Omit<Run, "frames"> & {
   tasks: { title: string; brief: string; actions: string[]; sources: string[] }[];
   frames: { seed: number; cycle: number; cases: Observation[] }[];
 };
-export function validOperations(r: OperationsRun, authority = false) {
+export function validOperations(r: OperationsRun, authority = false, learning = false) {
   return (
-    r.cycles === 12 &&
+    r.cycles === (learning ? 18 : 12) &&
     r.policies.length === 5 &&
     r.tasks.length === 2 &&
     Number.isFinite(r.updated) &&
@@ -30,12 +31,17 @@ export function validOperations(r: OperationsRun, authority = false) {
     Array.isArray(r.seeds) &&
     r.frames.every(
       (f, i) =>
-        f.seed === r.seeds[Math.floor(i / 12)] &&
-        f.cycle === i % 12 &&
+        f.seed === r.seeds[Math.floor(i / r.cycles)] &&
+        f.cycle === i % r.cycles &&
         f.cases.length === 2 &&
         f.cases.every(
           (c, k) =>
             r.tasks[k].actions.includes(c.truth) &&
+            (!learning ||
+              r.tasks[k].sources.every((s) => {
+                const w = c.learned?.[s];
+                return w !== undefined && Number.isInteger(w) && w >= 1 && w <= 5;
+              })) &&
             (!authority ||
               (c.routes?.length === 5 &&
                 c.routes.every(
@@ -107,16 +113,19 @@ export function authorityTotals(run: OperationsRun, split: number, reviewCost: n
   );
   return run.policies
     .map((name, p) => {
-      let agent = 0,
+      let groups = 0,
+        agent = 0,
         evidence = 0,
         human = 0,
         correct = 0,
         wrong = 0;
       for (const f of frames)
-        for (const c of f.cases)
-          for (const d of c.routes?.[p] ?? []) {
+        for (const c of f.cases) {
+          const requests = new Set<string>();
+          for (const [i, d] of (c.routes?.[p] ?? []).entries()) {
             if (d.route === "human") {
               human++;
+              requests.add(JSON.stringify([c.teams[p][i], d.reason]));
               continue;
             }
             if (d.route === "agent") agent++;
@@ -124,7 +133,19 @@ export function authorityTotals(run: OperationsRun, split: number, reviewCost: n
             if (d.action === c.truth) correct++;
             else wrong++;
           }
-      return { name, p, agent, evidence, human, correct, wrong, loss: wrong + human * reviewCost };
+          groups += requests.size;
+        }
+      return {
+        name,
+        p,
+        groups,
+        agent,
+        evidence,
+        human,
+        correct,
+        wrong,
+        loss: wrong + human * reviewCost,
+      };
     })
     .sort((a, b) => a.loss - b.loss || a.human - b.human);
 }
