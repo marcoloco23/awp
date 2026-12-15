@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 export function useFleetFeed<T>(
   archive: boolean,
-  study: "recovery" | "shared" | "fleet" = "fleet"
+  study: "operations" | "recovery" | "shared" | "fleet" = "fleet"
 ) {
   const [snapshot, setSnapshot] = useState<{ run: T; archive: boolean }>();
   const [error, setError] = useState(false);

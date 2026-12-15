@@ -196,3 +196,5 @@ export {
   type NormalizedGovernanceResult,
   type ParsedDeathTriggerCondition,
 } from "./policy.js";
+
+export { aggregateEvidence, type EvidenceReport, type EvidenceOptions } from "./evidence.js";

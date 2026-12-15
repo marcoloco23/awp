@@ -54,6 +54,9 @@ export default function Observatory({
           <a className="ml-4 text-[var(--accent)] underline" href="?view=recovery">
             Recovery study →
           </a>
+          <a className="ml-4 text-[var(--accent)] underline" href="?view=operations">
+            Evidence study →
+          </a>
           <p className={muted}>GPT-6 Luna · 100 workers in 10 teams · Recorded decisions</p>
         </div>
         <div className="flex flex-wrap gap-3">
