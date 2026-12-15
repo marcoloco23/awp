@@ -15,6 +15,7 @@
 | How quickly do teams recover from a change? | [Recovery and shared sources](../examples/experiments/recovery.md) |
 | How do delayed and unreliable reports affect decisions? | [Operations](../examples/experiments/operations.md) |
 | Which decisions need human approval? | [Adaptive authority](../examples/experiments/authority.md) |
+| Can learning reduce human workload safely? | [Reliability and grouped review](../examples/experiments/learning.md) |
 
 Use the [governance manifesto](MANIFESTO.md) and [alternative templates](../templates/manifestos/) to configure society experiments.
 

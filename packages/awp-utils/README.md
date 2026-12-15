@@ -100,3 +100,21 @@ const result = aggregateEvidence(
 Use nonnegative integer clocks in the same unit. The age limit includes its boundary. Only reports received by `now` count. Each source contributes its newest eligible observation. Conflicting values at the same newest timestamp exclude that source. Weights are positive integers and default to one. Use `minOrigins` to set the required number of eligible sources and `minMargin` for the minimum lead in points. Ties always abstain.
 
 A null decision means insufficient evidence. Use `reason`, `scores`, `margin`, `origins`, `conflicts`, `expired` and `unavailable` for review. The utility has no side effects and never authorizes an action.
+
+### Learning source reliability
+
+Call `learnSourceWeights(priors, reports, outcomes, now)` with one subject's history. A verified outcome uses the same clocks and value as a report, without an origin. Only earlier observations with both report and outcome available by `now` affect the result. Supply independent verification and retain history outside the function. Never use a model vote as verification.
+
+```typescript
+import { learnSourceWeights } from "@agent-workspace/utils";
+
+const weights = learnSourceWeights(
+  { scanner: 2, carrier: 4 },
+  [{ origin: "scanner", value: "track", observed: 3, arrived: 4 }],
+  [{ value: "track", observed: 3, arrived: 5 }],
+  5
+);
+// { scanner: 3, carrier: 4 }
+```
+
+Pass the result to `aggregateEvidence` or `evaluateAuthority`. Each configured origin starts with two pseudo-observations. Weights 1–5 represent 50–100% prior accuracy in equal steps. Historical observations have a four-tick half-life. At most one sample counts per origin and observation time. Contradictions count as misses, and conflicting verified outcomes stop the update. Unlisted origins earn no learned weight and retain the aggregator's default of one. Use the same fixed priors on every call to avoid counting history twice.

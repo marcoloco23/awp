@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { CheckCircle2, XCircle, ShieldAlert, Database, Link2 } from "lucide-react";
+import { reviewGroups } from "@/lib/review";
 import type { ApprovalRecord } from "@agent-workspace/store";
 import type { LiveGovernanceOverview } from "@/lib/governance";
 
@@ -34,10 +35,20 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         throw new Error(data.error || "Decision failed");
       }
 
+      setOverview((current) => ({
+        ...current,
+        approvals: {
+          ...current.approvals,
+          pending: current.approvals.pending - 1,
+          [status]: current.approvals[status] + 1,
+          items: current.approvals.items.map((item) =>
+            item.id === approvalId ? (data.approval ?? item) : item
+          ),
+        },
+      }));
       const refresh = await fetch("/api/governance");
-      if (refresh.ok) {
-        setOverview((await refresh.json()) as LiveGovernanceOverview);
-      }
+      if (!refresh.ok) throw Error("Decision recorded. Reload to refresh the queue.");
+      setOverview((await refresh.json()) as LiveGovernanceOverview);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to submit decision");
     } finally {
@@ -45,7 +56,9 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
     }
   }
 
-  const pendingApprovals = overview.approvals.items.filter((a) => a.status === "pending");
+  const groups = useMemo(() => reviewGroups(overview.approvals.items), [overview]);
+  const [selected, select] = useState<string | null | undefined>(undefined);
+  const expanded = selected === undefined ? groups[0]?.key : selected;
   const resolvedApprovals = overview.approvals.items.filter((a) => a.status !== "pending");
 
   return (
@@ -53,7 +66,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
       {/* Live SocietyStore Status Bar */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4">
-          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-secondary)]">
             <Database size={14} /> Store Backend
           </div>
           <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
@@ -62,8 +75,8 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4">
-          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-muted)]">
-            <ShieldAlert size={14} /> Pending HitL
+          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-secondary)]">
+            <ShieldAlert size={14} /> Pending decisions
           </div>
           <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
             {overview.approvals.pending}
@@ -71,7 +84,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4">
-          <div className="text-xs font-mono uppercase text-[var(--text-muted)]">
+          <div className="text-xs font-mono uppercase text-[var(--text-secondary)]">
             Agents (Active / Quarantined)
           </div>
           <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
@@ -80,7 +93,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4">
-          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 text-xs font-mono uppercase text-[var(--text-secondary)]">
             <Link2 size={14} /> EventLog Chain
           </div>
           <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
@@ -98,72 +111,100 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         </div>
       )}
 
-      {/* Pending HitL Approval Triage Queue */}
+      {/* Pending decisions Approval Triage Queue */}
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-5 space-y-4">
         <h2 className="text-base font-semibold text-[var(--text-primary)]">
-          Pending HitL Approval Triage ({pendingApprovals.length})
+          {groups.length} review groups · {overview.approvals.pending} requests
         </h2>
 
-        {pendingApprovals.length === 0 ? (
-          <p className="text-sm text-[var(--text-secondary)]">
-            No pending high-blast-radius actions awaiting human approval.
-          </p>
+        {groups.length === 0 ? (
+          <p className="text-sm text-[var(--text-secondary)]">All requests have been reviewed.</p>
         ) : (
           <div className="space-y-4">
-            {pendingApprovals.map((item) => (
-              <div
-                key={item.id}
-                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3"
+            {groups.map(({ key, first, requests }) => (
+              <details
+                key={key}
+                open={expanded === key}
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-4 [overflow-wrap:anywhere]"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--text-primary)]">
-                      {item.toolName}{" "}
-                      <span className="font-mono text-xs text-[var(--text-muted)]">
-                        ({item.capability})
-                      </span>
-                    </div>
-                    <div className="text-xs font-mono text-[var(--text-muted)]">
-                      Actor: {item.actorDid} · Approver: {item.approver}
-                    </div>
-                  </div>
-                  <span className="rounded-full px-2.5 py-0.5 text-xs font-mono uppercase bg-amber-500/20 text-amber-300">
-                    {item.irreversible ? "Irreversible" : "High Blast Radius"}
+                <summary
+                  onClick={(event) => {
+                    event.preventDefault();
+                    select(expanded === key ? null : key);
+                  }}
+                  className="cursor-pointer text-sm font-semibold"
+                >
+                  <span className="text-[var(--accent)]">{first.toolName}</span> · {requests.length}{" "}
+                  {requests.length === 1 ? "request" : "requests"}
+                  {expanded !== key && (
+                    <span className="block truncate font-mono text-xs font-normal mt-1">
+                      {JSON.stringify(first.toolArgs).slice(0, 90)}
+                      {JSON.stringify(first.toolArgs).length > 90 ? "…" : ""}
+                    </span>
+                  )}
+                  {first.irreversible && (
+                    <strong className="ml-2 text-[var(--warning)]">Irreversible</strong>
+                  )}
+                  <span className="block text-xs font-normal text-[var(--text-secondary)] mt-1">
+                    {first.reason} · {first.approver} {first.orgId && " · " + first.orgId}
                   </span>
-                </div>
-
-                <p className="text-sm text-[var(--text-secondary)]">{item.reason}</p>
-
-                <pre className="rounded-md bg-[var(--surface-1)] p-3 text-xs font-mono overflow-x-auto text-[var(--text-secondary)]">
-                  {JSON.stringify(item.toolArgs, null, 2)}
-                </pre>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="Optional decision note..."
-                    value={notes[item.id] ?? ""}
-                    onChange={(e) => setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                    className="flex-1 min-w-[200px] rounded-md border border-[var(--border)] bg-[var(--surface-1)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
-                  />
-                  <button
-                    type="button"
-                    disabled={busyId === item.id}
-                    onClick={() => handleDecision(item.id, "approved")}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
-                  >
-                    <CheckCircle2 size={14} /> Approve
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === item.id}
-                    onClick={() => handleDecision(item.id, "denied")}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
-                  >
-                    <XCircle size={14} /> Deny
-                  </button>
-                </div>
-              </div>
+                </summary>
+                {expanded === key && (
+                  <>
+                    {" "}
+                    <p className="mt-3 text-xs">
+                      Capability · {first.capability}{" "}
+                      {first.expiresAt && " · Expires " + first.expiresAt}
+                    </p>
+                    <pre className="my-3 rounded-md bg-[var(--surface-1)] p-3 text-xs font-mono whitespace-pre-wrap">
+                      {JSON.stringify(first.toolArgs, null, 2)}
+                    </pre>
+                    {requests.map((item) => (
+                      <div
+                        key={item.id}
+                        className="border-t border-[var(--border)] py-3 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="text-sm font-semibold">
+                          {item.actorDid}
+                          <div className="text-xs font-normal text-[var(--text-secondary)]">
+                            {item.id} · {item.createdAt}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label={"Note for " + item.actorDid}
+                            placeholder="Optional decision note..."
+                            value={notes[item.id] ?? ""}
+                            onChange={(e) =>
+                              setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                            className="basis-full sm:flex-1 min-w-0 sm:min-w-[180px] rounded-md border border-[var(--border)] bg-[var(--surface-1)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            aria-label={"Approve " + item.actorDid}
+                            onClick={() => handleDecision(item.id, "approved")}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
+                          >
+                            <CheckCircle2 size={14} /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            aria-label={"Deny " + item.actorDid}
+                            onClick={() => handleDecision(item.id, "denied")}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
+                          >
+                            <XCircle size={14} /> Deny
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </>
+                )}{" "}
+              </details>
             ))}
           </div>
         )}
@@ -185,10 +226,10 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                   <span className="font-mono font-medium text-[var(--text-primary)]">
                     {item.toolName}
                   </span>{" "}
-                  <span className="text-[var(--text-muted)]">by {item.actorDid}</span>
+                  <span className="text-[var(--text-secondary)]">by {item.actorDid}</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[var(--text-muted)]">
+                  <span className="font-mono text-[var(--text-secondary)]">
                     {item.decisionBy ?? "operator"}
                   </span>
                   <span
@@ -213,9 +254,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
           Live Governance EventLog ({overview.events.recent.length})
         </h2>
         {overview.events.recent.length === 0 ? (
-          <p className="text-sm text-[var(--text-secondary)]">
-            No governance events recorded yet.
-          </p>
+          <p className="text-sm text-[var(--text-secondary)]">No governance events recorded yet.</p>
         ) : (
           <div className="space-y-1.5 max-h-80 overflow-y-auto">
             {overview.events.recent.map((ev) => (
@@ -223,9 +262,11 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                 key={ev.seq}
                 className="flex items-center justify-between gap-2 rounded border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-mono"
               >
-                <span className="text-[var(--accent)]">#{ev.seq} {ev.type}</span>
+                <span className="text-[var(--accent)]">
+                  #{ev.seq} {ev.type}
+                </span>
                 <span className="text-[var(--text-secondary)] truncate">{ev.actorDid}</span>
-                <span className="text-[var(--text-muted)]">{ev.timestamp}</span>
+                <span className="text-[var(--text-secondary)]">{ev.timestamp}</span>
               </div>
             ))}
           </div>

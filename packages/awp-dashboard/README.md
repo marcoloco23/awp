@@ -1,6 +1,12 @@
 # @agent-workspace/dashboard
 
-Visual governance layer for AWP workspaces. A Next.js application that provides a read-only web UI for monitoring agent workspaces.
+Monitor agent workspaces, replay fleet experiments and review live requests. This dashboard can write decisions. Run it in a trusted environment. The local operator label is not authenticated reviewer identity.
+
+## Human oversight
+
+Open `/approvals` to compare matching requests from different actors. The queue groups identical serialized arguments, tool, capability, organization, approver, escalation path, reason and expiry. Irreversible actions always appear separately. Inspect the full arguments and actor before deciding. Each decision writes one request ID through the policy engine.
+
+Open `/observatory?view=weights` for the [source reliability study](../../examples/experiments/learning.md). The observatory only reads snapshots. Its isolated study queue is separate from the active workspace.
 
 ## Features
 
@@ -28,6 +34,7 @@ npm run dev --workspace=packages/awp-dashboard
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `AWP_STORE_URL` | Live approval store connection (SQLite or PostgreSQL) | Workspace files |
 | `AWP_WORKSPACE` | Path to the AWP workspace to display | Current directory |
 
 ## Pages

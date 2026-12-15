@@ -88,3 +88,49 @@ export function aggregateEvidence(reports: readonly EvidenceReport[], options: E
     unavailable,
   };
 }
+
+/** One subject per call. Supply externally verified outcomes, never fleet votes.
+ * Each origin earns at most one observation per timestamp. Contradictions count as misses. */
+export function learnSourceWeights(
+  priors: Readonly<Record<string, number>>,
+  reports: readonly EvidenceReport[],
+  outcomes: readonly Omit<EvidenceReport, "origin">[],
+  now: number
+): Record<string, number> {
+  const valid = (t: number) => Number.isSafeInteger(t) && t >= 0;
+  if (!valid(now)) throw new RangeError("Invalid clock");
+  const available = ({ observed, arrived, value }: Omit<EvidenceReport, "origin">) => {
+    if (!valid(observed) || !valid(arrived) || observed > arrived || !value.trim())
+      throw new TypeError("Invalid observation");
+    return arrived <= now && observed < now;
+  };
+  const labels = new Map<number, string>();
+  for (const outcome of outcomes.filter(available)) {
+    const { observed, value } = outcome;
+    if (labels.has(observed) && labels.get(observed) !== value) throw Error("Conflicting outcomes");
+    labels.set(observed, value);
+  }
+  const seen = reports.filter(available);
+  return Object.fromEntries(
+    Object.entries(priors).map(([origin, prior]) => {
+      if (!origin.trim() || !Number.isInteger(prior) || prior < 1 || prior > 5)
+        throw new RangeError("Invalid source prior");
+      const hits = new Map<number, boolean>();
+      for (const r of seen)
+        if (r.origin === origin && labels.has(r.observed))
+          hits.set(
+            r.observed,
+            hits.get(r.observed) !== false && labels.get(r.observed) === r.value
+          );
+      // Two pseudo-observations. Map accuracy 50–100% onto weights 1–5.
+      let mass = 2,
+        correct = 2 * (0.5 + (prior - 1) / 8);
+      for (const [t, hit] of [...hits].sort(([a], [b]) => a - b)) {
+        const weight = 2 ** (-(now - t - 1) / 4);
+        mass += weight;
+        if (hit) correct += weight;
+      }
+      return [origin, Math.max(1, Math.round((8 * correct) / mass - 3))];
+    })
+  );
+}

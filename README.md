@@ -1,42 +1,48 @@
 # AWP · Agent Workspace Protocol
 
-AWP helps people coordinate agent fleets and investigate their decisions. A workspace records who can act, what evidence they used, and which work needs human approval. The dashboard lets you follow a fleet over time and inspect individual decisions.
+AWP helps teams decide **when agents can act, when evidence should override a proposal, and when a person needs to intervene**. It combines a versioned workspace, a policy engine, an auditable decision store and a dashboard for following fleets over time.
 
-[Quick start](docs/QUICKSTART.md) · [Protocol](spec/awp-spec.md) · [Governance](spec/ogp/ogp-spec.md) · [Study results](examples/experiments/operations.md)
+[Get started](docs/QUICKSTART.md) · [Documentation](docs/README.md) · [Protocol](spec/awp-spec.md) · [Research](examples/experiments/learning.md)
 
-## Explore a fleet locally
+## Explore 100 agents locally
 
-Use Node.js 22 and npm from the repository root. The recorded studies require no API key.
+Use Node.js 22 and npm from the repository root. The recorded experiments run without an API key.
 
 ```sh
 npm ci
 npm run build
-npm run start -w packages/awp-dashboard
+npm run start -w packages/awp-dashboard -- --hostname 127.0.0.1
 ```
 
-Open the [evidence study](http://localhost:3000/observatory?view=evidence&seed=81&cycle=4&id=30). Select a round to compare ten workers with AWP’s recommendation. Follow a peer link to inspect the earlier decision the worker saw.
+[Open the fleet observatory](http://127.0.0.1:3000/observatory?view=weights&seed=101&cycle=10&id=20). In round 10, previously dependable sources become unreliable. Compare errors and review demand before and after the change. Select a source weight to inspect a round, then follow a worker’s peer links to trace its decision.
 
-![Checkout incident review in the AWP observatory](docs/observatory/evidence1440dark.png)
+![Source reliability and review workload in the AWP observatory](docs/observatory/learning1440dark.png)
 
-The studies use real model responses to simulated tasks. The observatory can follow a local study runner or replay its archived results. The dashboard does not automatically collect events from unrelated agents.
+The experiment uses real Luna responses on simulated tasks. AWP updates source weights from delayed, verified outcomes. The [study report](examples/experiments/learning.md) separates wrong automated actions, pending decisions and repeated review context. It includes the data and replay commands.
 
 ## Govern a workspace
 
-- **Define responsibilities.** Store identities, constraints and approval rules in versioned files. [Create a workspace](docs/QUICKSTART.md).
-- **Coordinate work.** Assign tasks, track dependencies and delegate through [contracts](spec/rdp/rdp-spec.md) and [projects](spec/cdp/cdp-spec.md).
-- **Check evidence.** Count each original source once, filter late reports and abstain on conflicting evidence. [Use the aggregation API](packages/awp-utils/README.md#deterministic-evidence).
-- **Inspect outcomes.** Compare [peer influence](examples/experiments/peer-learning.md), [adaptive checks](examples/experiments/fleet.md), [recovery after a change](examples/experiments/recovery.md) and [repeated operational changes](examples/experiments/operations.md).
+| Goal | Start here |
+| --- | --- |
+| Define roles and coordinate work | [Workspace setup](docs/QUICKSTART.md), [projects](spec/cdp/cdp-spec.md) and [delegation](spec/rdp/rdp-spec.md) |
+| Integrate a runtime | [Harness guide](docs/HARNESS.md) and [authority routing](packages/awp-agent/README.md#adaptive-authority) |
+| Reconcile reports from independent sources | [Evidence aggregation](packages/awp-utils/README.md#deterministic-evidence) and [source reliability](packages/awp-utils/README.md#learning-source-reliability) |
+| Review matching requests together | [Dashboard configuration](packages/awp-dashboard/README.md#human-oversight) and [live approvals](http://127.0.0.1:3000/approvals) |
 
-## Develop
+The approvals page writes to the configured store. Each decision applies to one request. Keep the dashboard in a trusted environment. The observatory reads local study snapshots and archives separately from the live approval queue.
+
+## Verify changes
 
 ```sh
 npm run typecheck
 npm run lint
 npm test
 npm test -w packages/awp-dashboard
-node examples/experiments/audit-operations.mjs
+node examples/experiments/audit-authority.mjs examples/experiments/learning.json
 ```
 
-See the [documentation index](docs/README.md) for packages, specifications and live experiments. Running live studies uses paid model calls.
+Explore the [research index](docs/README.md#fleet-research) for peer influence, recovery and adaptive governance experiments. Running new model studies incurs API charges.
 
-Licensed under Apache-2.0.
+## License
+
+Apache-2.0

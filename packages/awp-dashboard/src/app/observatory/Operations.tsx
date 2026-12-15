@@ -10,12 +10,14 @@ const pick =
   "p-2 cursor-pointer rounded bg-[var(--surface-2)] aria-pressed:ring-2 ring-[var(--accent)] disabled:opacity-40";
 const link = "cursor-pointer underline text-[var(--accent)]";
 export default function Operations({
+  learning,
   authority,
   archive,
   initialId,
   initialSeed,
   initialCycle,
 }: {
+  learning: boolean;
   authority: boolean;
   archive: boolean;
   initialId: number;
@@ -24,7 +26,7 @@ export default function Operations({
 }) {
   const { snapshot, error, now } = useFleetFeed<OperationsRun>(
     archive,
-    authority ? "authority" : "operations"
+    learning ? "learning" : authority ? "authority" : "operations"
   );
   const [seed, select] = useState(initialSeed),
     [index, seek] = useState(initialCycle - 1),
@@ -34,7 +36,10 @@ export default function Operations({
   const run = snapshot?.run;
   const selected = run?.seeds.includes(seed) ? seed : run?.frames.at(-1)?.seed;
   const frames = run?.frames.filter((f) => f.seed === selected) ?? [];
-  const f = Number.isInteger(index) && index >= 0 && index < 12 ? frames[index] : frames.at(-1);
+  const f =
+    Number.isInteger(index) && index >= 0 && index < (run?.cycles ?? 0)
+      ? frames[index]
+      : frames.at(-1);
   const k = Math.floor(id / 50),
     p = Math.floor(id / 10) % 5,
     i = id % 10,
@@ -42,8 +47,8 @@ export default function Operations({
   const c = f?.cases[k],
     a = c?.aggregates[p];
   const route = c?.routes?.[p][i];
-  const liveView = authority ? "authority" : "operations",
-    recordedView = authority ? "routing" : "evidence";
+  const liveView = learning ? "learning" : authority ? "authority" : "operations",
+    recordedView = learning ? "weights" : authority ? "routing" : "evidence";
   const [metric, setMetric] = useState("Correct");
   const jump = (cycle: number) => {
     select(selected ?? NaN);
@@ -54,11 +59,25 @@ export default function Operations({
       <header className="flex flex-wrap justify-between gap-3 items-center">
         <div>
           <h1 className="text-headline">
-            {authority ? "Adaptive authority" : "Evidence under change"}
+            {learning
+              ? "Source reliability"
+              : authority
+                ? "Adaptive authority"
+                : "Evidence under change"}
           </h1>
           <p className={muted}>100 Luna workers · Simulated operations · Five matched policies</p>
         </div>
         <nav className="flex flex-wrap gap-4">
+          {!learning && (
+            <a className={link} href="?view=learning">
+              Reliability
+            </a>
+          )}
+          {learning && (
+            <a className={link} href="?view=authority">
+              Authority
+            </a>
+          )}
           <a className={link} href={authority ? "?view=operations" : "?view=authority"}>
             {authority ? "Evidence" : "Authority"}
           </a>
@@ -155,13 +174,15 @@ export default function Operations({
                   )}
                 </div>
                 <div
-                  className="grid gap-1 items-center text-xs sm:text-sm"
-                  style={{ gridTemplateColumns: "clamp(72px,18vw,115px) repeat(12,minmax(0,1fr))" }}
+                  className="grid gap-1 items-center text-xs sm:text-sm overflow-x-auto"
+                  style={{
+                    gridTemplateColumns: `clamp(72px,18vw,115px) repeat(${run.cycles},minmax(24px,1fr))`,
+                  }}
                 >
                   {["Round", ...run.policies].map((name, row) => (
                     <div key={name} className="contents">
                       <span className={row === p + 1 ? "font-bold" : muted}>{name}</span>
-                      {Array.from({ length: 12 }, (_, j) => {
+                      {Array.from({ length: run.cycles }, (_, j) => {
                         const change = j > 0 && j % 3 === 0;
                         if (!row)
                           return (
@@ -230,6 +251,55 @@ export default function Operations({
                     </div>
                   ))}
                 </div>
+                {learning && (
+                  <>
+                    <h3 className="font-semibold">Learned source weights · Round {f.cycle + 1}</h3>
+                    <p className={muted}>
+                      Reliability reverses in round 10. Only arrived reports with verified outcomes
+                      at least two rounds old affect the learned policies. Select a weight to
+                      inspect that round.
+                    </p>
+                    <div
+                      className="overflow-x-auto grid gap-1 text-xs items-center"
+                      style={{
+                        gridTemplateColumns: `110px repeat(${run.cycles},minmax(24px,1fr))`,
+                      }}
+                    >
+                      <span className={muted}>Round</span>
+                      {Array.from({ length: run.cycles }, (_, j) => (
+                        <span key={j} className="text-center">
+                          {j + 1}
+                        </span>
+                      ))}
+                      {run.tasks[k].sources.map((origin) => (
+                        <div key={origin} className="contents">
+                          <span className="sticky left-0 bg-[var(--surface-1)]">{origin}</span>
+                          {Array.from({ length: run.cycles }, (_, j) => {
+                            const w = frames[j]?.cases[k].learned?.[origin];
+                            return w ? (
+                              <button
+                                key={j}
+                                className="rounded py-1 cursor-pointer aria-pressed:underline aria-pressed:font-bold"
+                                aria-label={origin + " round " + (j + 1) + " weight " + w}
+                                aria-pressed={j === f.cycle}
+                                style={{
+                                  backgroundColor:
+                                    "color-mix(in srgb,var(--accent) " + w * 10 + "%,transparent)",
+                                  borderLeft: j === 9 ? "2px solid var(--warning)" : undefined,
+                                }}
+                                onClick={() => jump(j)}
+                              >
+                                {w}
+                              </button>
+                            ) : (
+                              <span key={j} />
+                            );
+                          })}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
                 <p className={muted}>
                   Blue lines mark changes in the underlying state. Select a cell to inspect the
                   reports and worker decisions.
@@ -267,7 +337,9 @@ export default function Operations({
                               : a.origins.includes(d.origin)
                                 ? "Weight " +
                                   (authority || p >= 3
-                                    ? [5, 4, 3, 2, 1, 1][run.tasks[k].sources.indexOf(d.origin)]
+                                    ? c.learned && (p === 2 || p === 4)
+                                      ? c.learned[d.origin]
+                                      : [5, 4, 3, 2, 1, 1][run.tasks[k].sources.indexOf(d.origin)]
                                     : 1)
                                 : "Excluded"}
                         </span>
@@ -374,10 +446,11 @@ export default function Operations({
                 <section className={box}>
                   <h2 className="text-lg font-semibold">How routing works</h2>
                   <p>
-                    Independent uses the proposal. Weighted binds the last two rounds of evidence.
-                    Guarded also needs three origins and a three-point lead. Adaptive and cautious
-                    compare the recent winner with current reports. Strong agreement accepts a
-                    matching proposal or overrides a conflicting one.
+                    Independent uses the proposal.{" "}
+                    {!learning &&
+                      "Weighted binds the last two rounds of evidence. Guarded also needs three origins and a three-point lead."}{" "}
+                    Adaptive and cautious compare the recent winner with current reports. Strong
+                    agreement accepts a matching proposal or overrides a conflicting one.
                   </p>
                   <p>
                     With weaker evidence, adaptive allows a consistent proposal or a well-supported
