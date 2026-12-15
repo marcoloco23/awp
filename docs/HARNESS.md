@@ -1,8 +1,6 @@
 # AWP and Harness Engineering
 
-> Where AWP sits in an agent-first world: the portable **state** layer beneath
-> the **runtime** (the harness). For phase architecture see
-> [`PLAN.md`](./PLAN.md); for the roadmap see [`ROADMAP.md`](./ROADMAP.md).
+AWP stores portable agent state and governance rules. See the [documentation index](README.md) for workspace setup, the observatory and experiments.
 
 ## What "harness engineering" means
 
@@ -52,7 +50,7 @@ agents continuity across sessions and machines.
 | Harness principle | How AWP already expresses it |
 |---|---|
 | Small map + progressive disclosure | `.awp/workspace.json` + `IDENTITY.md`/`SOUL.md` are the small, stable default; `artifacts/` and `memory/` (with `pinned` and confidence scores) are deeper, *explicit* reads — pulled, not dumped |
-| Co-located, versioned plans | CDP `projects/` and `tasks/`, plus `docs/PLAN.md` and `docs/ROADMAP.md`, all live in the repo next to the work |
+| Co-located, versioned plans | Project plans and tasks live in the workspace alongside the work |
 | Machine-readable verification + remedies | `awp validate`, OGP structural validation (now with per-issue **remediation** — see below), and configurable anti-pattern detectors |
 | Humans steer; agents execute | `SOUL.governance` (`humanApprovalRequired` vs `autonomouslyAllowed`), OGP's *warn-don't-block* gates with explicit human owners and escalation paths, and reputation-gated assignment |
 
