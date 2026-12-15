@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import type { RecoveryRun } from "@/lib/recovery";
+import { validOperations } from "@/lib/operations";
 import type { Run } from "@/lib/fleet";
 import path from "node:path";
 
@@ -12,12 +13,13 @@ export async function GET(request: Request) {
     : params.has("recovery")
       ? "recovery.json"
       : null;
+  const operations = params.has("operations") ? "operations.json" : null;
   const latest = path.join(
     process.env.AWP_WORKSPACE || root,
     "artifacts/observatory",
-    recovery ?? "latest.json"
+    operations ?? recovery ?? "latest.json"
   );
-  const archive = path.join(root, "examples/experiments", recovery ?? "fleet.json");
+  const archive = path.join(root, "examples/experiments", operations ?? recovery ?? "fleet.json");
   const replay = params.has("archive");
   let file = replay ? archive : latest;
   try {
@@ -31,6 +33,10 @@ export async function GET(request: Request) {
     if (request.headers.get("if-none-match") === etag)
       return new Response(null, { status: 304, headers });
     const data = JSON.parse(await readFile(file, "utf8"));
+    if (operations) {
+      if (!validOperations(data)) throw Error("Invalid operations snapshot");
+      return Response.json({ archive: file === archive, run: data }, { headers });
+    }
     if (recovery) {
       const run: RecoveryRun = data;
       if (

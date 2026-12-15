@@ -1,11 +1,32 @@
-# AWP Docs
+# AWP documentation
 
-| Doc | What it covers |
+## Start here
+
+- [Workspace setup](QUICKSTART.md) covers the CLI, validation and dashboard.
+- [Harness integration](HARNESS.md) explains how a runtime uses workspace state.
+- [Evidence aggregation](../packages/awp-utils/README.md#deterministic-evidence) covers source identity, clocks and abstention.
+
+## Fleet research
+
+| Question | Study |
 |---|---|
-| [QUICKSTART.md](QUICKSTART.md) | Five-minute path: install, init a workspace, run an experiment |
-| [PLAN.md](PLAN.md) | The full build plan — phases, success criteria, project structure |
-| [MANIFESTO.md](MANIFESTO.md) | The alignment philosophy and institutional architecture |
-| [MANIFESTO-MARKET.md](MANIFESTO-MARKET.md) | Contrast manifesto: market-dynamics variant for experiments |
+| When does peer pressure override private evidence? | [Peer learning](../examples/experiments/peer-learning.md) |
+| Do repeated checks improve outcomes? | [Adaptive governance](../examples/experiments/fleet.md) |
+| How quickly do teams recover from a change? | [Recovery and shared sources](../examples/experiments/recovery.md) |
+| How do delayed and unreliable reports affect decisions? | [Operations](../examples/experiments/operations.md) |
 
-For the protocol spec itself, see [../spec/](../spec/). For package APIs, see
-each `packages/*/README.md`.
+Use the [governance manifesto](MANIFESTO.md) and [alternative templates](../templates/manifestos/) to configure society experiments.
+
+## Packages
+
+| Component | Responsibility |
+|---|---|
+| [Core](../packages/awp-core/) and [utilities](../packages/awp-utils/) | Types, validation, provenance and evidence |
+| [Agent](../packages/awp-agent/) | Worker runtime, policy enforcement and experiments |
+| [Store](../packages/awp-store/) and [sync](../packages/awp-sync/) | Persistence and workspace synchronization |
+| [CLI](../packages/awp-cli/) and [MCP server](../packages/awp-mcp-server/) | Human and tool access |
+| [Dashboard](../packages/awp-dashboard/) | Oversight, approvals and the fleet observatory |
+
+## Specifications
+
+[Workspace](../spec/awp-spec.md) · [Knowledge](../spec/smp/smp-spec.md) · [Delegation](../spec/rdp/rdp-spec.md) · [Coordination](../spec/cdp/cdp-spec.md) · [Governance](../spec/ogp/ogp-spec.md) · [Experiments](../spec/experiment/experiment-spec.md)

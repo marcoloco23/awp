@@ -48,7 +48,6 @@ class InMemoryPgPool implements PgPoolLike {
 
   private translateSql(sql: string): string {
     return sql
-      .replace(/\$(\d+)/g, "?$1")
       .replace(/\bJSONB\b/gi, "TEXT")
       .replace(/\bBOOLEAN\b/gi, "INTEGER")
       .replace(/\bDEFAULT\s+FALSE\b/gi, "DEFAULT 0")
@@ -104,16 +103,20 @@ class InMemoryPgPool implements PgPoolLike {
       }
     }
 
-    const params = (values ?? []).map((v) => this.normalizeParam(v));
+    // SQLite treats $1 as a named parameter. Bind by name to preserve repeated
+    // and out-of-order placeholders across node:sqlite versions.
+    const params = Object.fromEntries(
+      (values ?? []).map((v, i) => ["$" + (i + 1), this.normalizeParam(v)])
+    );
     const stmt = this.db.prepare(translated);
 
     if (/^SELECT\b/i.test(translated) || /\bRETURNING\b/i.test(translated)) {
-      const rawRows = stmt.all(...params) as Record<string, unknown>[];
+      const rawRows = stmt.all(params) as Record<string, unknown>[];
       const rows = rawRows.map((r) => this.normalizeRow(r)) as unknown as T[];
       return { rows, rowCount: rows.length };
     }
 
-    const res = stmt.run(...params);
+    const res = stmt.run(params);
     return { rows: [], rowCount: Number(res.changes) };
   }
 

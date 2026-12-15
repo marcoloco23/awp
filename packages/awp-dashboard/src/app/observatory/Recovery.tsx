@@ -76,6 +76,9 @@ export default function Recovery({
           <a className={link} href={(archive ? "?view=recovery" : "?view=reference") + suffix}>
             {archive ? "Live study" : "Reference run"}
           </a>
+          <a className={link} href="?view=operations">
+            Evidence study
+          </a>
         </nav>
       </header>
       <nav className="flex flex-wrap gap-3">

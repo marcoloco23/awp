@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import Operations from "./Operations";
 import Recovery from "./Recovery";
 import Fleet from "./Fleet";
 import Observatory from "./Observatory";
@@ -16,6 +17,15 @@ export default async function Page({
   }>;
 }) {
   const params = await searchParams;
+  if (params.view === "operations" || params.view === "evidence")
+    return (
+      <Operations
+        archive={params.view === "evidence"}
+        initialSeed={Number(params.seed)}
+        initialId={Number(params.id)}
+        initialCycle={Number(params.cycle)}
+      />
+    );
   const requested = Number(params.seed);
   if (params.view === "recovery" || params.view === "reference")
     return (

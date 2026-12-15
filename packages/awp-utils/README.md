@@ -78,3 +78,25 @@ This package is part of the [Agent Workspace Protocol](https://github.com/marcol
 ## License
 
 Apache-2.0
+
+### Deterministic evidence
+
+Pass observations for a single question. Assign the original source ID before ingestion and preserve it across relays. The caller must authenticate source IDs and supply trusted timestamps and weights. The function cannot discover shared upstream sources or verify authenticity.
+
+```typescript
+import { aggregateEvidence } from "@agent-workspace/utils";
+
+const result = aggregateEvidence(
+  [
+    { origin: "scanner", value: "rebook", observed: 8, arrived: 9 },
+    { origin: "carrier", value: "rebook", observed: 9, arrived: 9 },
+    { origin: "email", value: "track", observed: 6, arrived: 9 },
+  ],
+  { now: 9, maxAge: 1, minOrigins: 2, weights: { scanner: 2 } }
+);
+// result.decision === "rebook" and result.expired === 1
+```
+
+Use nonnegative integer clocks in the same unit. The age limit includes its boundary. Only reports received by `now` count. Each source contributes its newest eligible observation. Conflicting values at the same newest timestamp exclude that source. Weights are positive integers and default to one. Use `minOrigins` to set the required number of eligible sources and `minMargin` for the minimum lead in points. Ties always abstain.
+
+A null decision means insufficient evidence. Use `reason`, `scores`, `margin`, `origins`, `conflicts`, `expired` and `unavailable` for review. The utility has no side effects and never authorizes an action.

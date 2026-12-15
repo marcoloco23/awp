@@ -59,6 +59,9 @@ export default function Fleet({
           <a className={action} href={archive ? "?view=live" : "?view=archive"}>
             {archive ? "Live feed" : "Reference run"}
           </a>
+          <a className={action} href="?view=operations">
+            Evidence study
+          </a>
         </nav>
       </header>
       {error && (
