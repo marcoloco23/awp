@@ -62,6 +62,9 @@ export default function Fleet({
           <a className={action} href="?view=operations">
             Evidence study
           </a>
+          <a className={action} href="?view=authority">
+            Authority
+          </a>
         </nav>
       </header>
       {error && (

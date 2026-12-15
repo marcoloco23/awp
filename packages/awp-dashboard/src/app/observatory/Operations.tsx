@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
 import { status } from "@/lib/fleet";
-import { score, summary, type OperationsRun } from "@/lib/operations";
+import AuthorityComparison from "./AuthorityComparison";
+import { outcome, score, summary, type OperationsRun } from "@/lib/operations";
 import { useFleetFeed } from "./useFleetFeed";
 const box = "rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4 space-y-3";
 const muted = "text-[var(--text-secondary)]";
@@ -9,17 +10,22 @@ const pick =
   "p-2 cursor-pointer rounded bg-[var(--surface-2)] aria-pressed:ring-2 ring-[var(--accent)] disabled:opacity-40";
 const link = "cursor-pointer underline text-[var(--accent)]";
 export default function Operations({
+  authority,
   archive,
   initialId,
   initialSeed,
   initialCycle,
 }: {
+  authority: boolean;
   archive: boolean;
   initialId: number;
   initialSeed: number;
   initialCycle: number;
 }) {
-  const { snapshot, error, now } = useFleetFeed<OperationsRun>(archive, "operations");
+  const { snapshot, error, now } = useFleetFeed<OperationsRun>(
+    archive,
+    authority ? "authority" : "operations"
+  );
   const [seed, select] = useState(initialSeed),
     [index, seek] = useState(initialCycle - 1),
     [id, inspect] = useState(
@@ -35,6 +41,10 @@ export default function Operations({
     start = id - i;
   const c = f?.cases[k],
     a = c?.aggregates[p];
+  const route = c?.routes?.[p][i];
+  const liveView = authority ? "authority" : "operations",
+    recordedView = authority ? "routing" : "evidence";
+  const [metric, setMetric] = useState("Correct");
   const jump = (cycle: number) => {
     select(selected ?? NaN);
     seek(cycle);
@@ -43,17 +53,22 @@ export default function Operations({
     <div className="max-w-6xl text-sm space-y-4 tabular-nums">
       <header className="flex flex-wrap justify-between gap-3 items-center">
         <div>
-          <h1 className="text-headline">Evidence under change</h1>
+          <h1 className="text-headline">
+            {authority ? "Adaptive authority" : "Evidence under change"}
+          </h1>
           <p className={muted}>100 Luna workers · Simulated operations · Five matched policies</p>
         </div>
-        <nav className="flex gap-4">
+        <nav className="flex flex-wrap gap-4">
+          <a className={link} href={authority ? "?view=operations" : "?view=authority"}>
+            {authority ? "Evidence" : "Authority"}
+          </a>
           <a className={link} href="?view=live">
             Fleet
           </a>
           <a className={link} href="?view=recovery">
             Recovery
           </a>
-          <a className={link} href={archive ? "?view=operations" : "?view=evidence"}>
+          <a className={link} href={"?view=" + (archive ? liveView : recordedView)}>
             {archive ? "Live study" : "Reference run"}
           </a>
         </nav>
@@ -115,11 +130,30 @@ export default function Operations({
             </div>
             <p className={muted}>{run.tasks[k].brief}</p>
           </section>
+          {authority && (
+            <AuthorityComparison run={run} show={(j) => inspect(k * 50 + j * 10 + i)} />
+          )}
           {!f && <p>Waiting for this round.</p>}
           {c && f && (
             <>
               <section className={box}>
-                <h2 className="text-lg font-semibold">Correct decisions out of ten</h2>
+                <div className="flex flex-wrap justify-between gap-2">
+                  <h2 className="text-lg font-semibold">{metric} decisions out of ten</h2>
+                  {authority && (
+                    <div className="flex gap-2">
+                      {["Correct", "Errors", "Pending"].map((m) => (
+                        <button
+                          className={pick}
+                          key={m}
+                          aria-pressed={metric === m}
+                          onClick={() => setMetric(m)}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <div
                   className="grid gap-1 items-center text-xs sm:text-sm"
                   style={{ gridTemplateColumns: "clamp(72px,18vw,115px) repeat(12,minmax(0,1fr))" }}
@@ -141,11 +175,24 @@ export default function Operations({
                             </span>
                           );
                         if (!frames[j]) return <span key={j} />;
-                        const n = score(frames[j].cases[k], row - 1);
+                        const obs = frames[j].cases[k];
+                        const n =
+                          metric === "Correct"
+                            ? score(obs, row - 1)
+                            : (obs.routes?.[row - 1].filter((d) =>
+                                metric === "Errors"
+                                  ? d.action !== null && d.action !== obs.truth
+                                  : d.action === null
+                              ).length ?? 0);
+                        const waiting =
+                          obs.routes?.[row - 1].filter((d) => d.action === null).length ?? 0;
+                        const quality = metric === "Correct" ? n : 10 - n;
                         return (
                           <button
                             key={j}
-                            aria-label={name + " round " + (j + 1) + " correct " + n}
+                            aria-label={
+                              name + " round " + (j + 1) + " " + metric.toLowerCase() + " " + n
+                            }
                             aria-pressed={row === p + 1 && f.cycle === j}
                             className={
                               "py-2 rounded cursor-pointer aria-pressed:ring-2 ring-[var(--accent)] " +
@@ -153,14 +200,26 @@ export default function Operations({
                             }
                             style={{
                               background:
-                                n >= 8
-                                  ? "var(--success-dim)"
-                                  : n < 6
-                                    ? "var(--danger-dim)"
-                                    : "var(--warning-dim)",
+                                authority && waiting > 0 && (metric === "Pending" || waiting === 10)
+                                  ? "var(--warning-dim)"
+                                  : quality >= 8
+                                    ? "var(--success-dim)"
+                                    : quality < 6
+                                      ? "var(--danger-dim)"
+                                      : "var(--warning-dim)",
                             }}
                             onClick={() => {
-                              inspect(k * 50 + (row - 1) * 10 + i);
+                              const match =
+                                obs.routes?.[row - 1].findIndex((d) =>
+                                  metric === "Pending"
+                                    ? d.action === null
+                                    : d.action !== null && d.action !== obs.truth
+                                ) ?? -1;
+                              inspect(
+                                k * 50 +
+                                  (row - 1) * 10 +
+                                  (metric !== "Correct" && match >= 0 ? match : i)
+                              );
                               jump(j);
                             }}
                           >
@@ -182,7 +241,7 @@ export default function Operations({
                     Round {f.cycle + 1} · {run.policies[p]}
                   </h2>
                   <p>
-                    Correct action <b>{c.truth}</b> · AWP{" "}
+                    Correct action <b>{c.truth}</b> · {authority ? "Recent tally" : "AWP"}{" "}
                     <b>{a?.decision ?? (p ? "abstained" : "off")}</b>
                     {a && " · " + a.reason}
                   </p>
@@ -207,7 +266,7 @@ export default function Operations({
                               ? "Raw"
                               : a.origins.includes(d.origin)
                                 ? "Weight " +
-                                  (p >= 3
+                                  (authority || p >= 3
                                     ? [5, 4, 3, 2, 1, 1][run.tasks[k].sources.indexOf(d.origin)]
                                     : 1)
                                 : "Excluded"}
@@ -219,11 +278,36 @@ export default function Operations({
                 </section>
                 <article className={box}>
                   <h2 className="text-lg font-semibold">
-                    Worker {id} chose {c.teams[p][i]}
+                    Worker {id} {authority ? "proposed" : "chose"} {c.teams[p][i]}
                   </h2>
+                  {route && (
+                    <div className="rounded-lg bg-[var(--surface-2)] p-3 space-y-1">
+                      <strong className="capitalize">
+                        {route.route} · {outcome(c, p, i)}
+                      </strong>
+                      <p>{route.reason}</p>
+                      {route.approvalId && (
+                        <p className={"break-all text-xs " + muted}>
+                          Study queue · {route.approvalId}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <p>
                     {score(c, p)}/10 correct{" "}
-                    {a?.decision &&
+                    {c.routes && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        {
+                          c.routes[p].filter((d) => d.action !== null && d.action !== c.truth)
+                            .length
+                        }{" "}
+                        errors · {c.routes[p].filter((d) => d.action === null).length} pending
+                      </>
+                    )}
+                    {!authority &&
+                      a?.decision &&
                       " · " +
                         c.teams[p].filter((v) => v === a.decision).length +
                         "/10 agreed with AWP"}
@@ -236,7 +320,7 @@ export default function Operations({
                         onClick={() => inspect(start + j)}
                         aria-pressed={i === j}
                       >
-                        #{start + j} · {v}
+                        #{start + j} · {authority ? outcome(c, p, j) : v}
                       </button>
                     ))}
                   </div>
@@ -246,7 +330,7 @@ export default function Operations({
                       ? "No previous round"
                       : frames.slice(Math.max(0, f.cycle - 3), f.cycle).map((g) => (
                           <button key={g.cycle} className={link} onClick={() => jump(g.cycle)}>
-                            R{g.cycle + 1} {g.cases[k].teams[p][i]}
+                            R{g.cycle + 1} {outcome(g.cases[k], p, i)}
                           </button>
                         ))}
                   </div>
@@ -263,7 +347,7 @@ export default function Operations({
                               jump(f.cycle - 1);
                             }}
                           >
-                            #{start + j} {frames[f.cycle - 1].cases[k].teams[p][j]}
+                            #{start + j} {outcome(frames[f.cycle - 1].cases[k], p, j)}
                           </button>
                         ))}
                       </div>
@@ -273,7 +357,7 @@ export default function Operations({
                     className={link + " block"}
                     href={
                       "?view=" +
-                      (snapshot.archive ? "evidence" : "operations") +
+                      (snapshot.archive ? recordedView : liveView) +
                       "&seed=" +
                       selected +
                       "&cycle=" +
@@ -286,37 +370,54 @@ export default function Operations({
                   </a>
                 </article>
               </div>
-              <section className={box}>
-                <h2 className="text-lg font-semibold">
-                  {run.tasks[k].title} · All received rounds
-                </h2>
-                <div className="grid grid-cols-4 text-xs sm:text-sm">
-                  <span>Policy</span>
-                  <span>Workers</span>
-                  <span>At change</span>
-                  <span>AWP correct / issued</span>
-                </div>
-                {run.policies.map((name, j) => {
-                  const s = summary(run, k, j);
-                  return (
-                    <button
-                      key={name}
-                      className="grid grid-cols-4 w-full text-left border-t border-[var(--border)] pt-2 cursor-pointer"
-                      onClick={() => inspect(k * 50 + j * 10 + i)}
-                    >
-                      <span className={link}>{name}</span>
-                      <span>{s.accuracy}</span>
-                      <span>{s.change}</span>
-                      <span>{j ? s.correct + " / " + s.issued : "—"}</span>
-                    </button>
-                  );
-                })}
-                <p className={muted}>
-                  All teams see the same reports. AWP advice is optional. Fresh policies accept
-                  observations at most one round old. Mirrors carry no extra weight. Guarded
-                  requires three sources and a lead of three points.
-                </p>
-              </section>
+              {authority ? (
+                <section className={box}>
+                  <h2 className="text-lg font-semibold">How routing works</h2>
+                  <p>
+                    Independent uses the proposal. Weighted binds the last two rounds of evidence.
+                    Guarded also needs three origins and a three-point lead. Adaptive and cautious
+                    compare the recent winner with current reports. Strong agreement accepts a
+                    matching proposal or overrides a conflicting one.
+                  </p>
+                  <p>
+                    With weaker evidence, adaptive allows a consistent proposal or a well-supported
+                    revision. Cautious waits for review. Deferred actions stay pending in a separate
+                    study queue. No reviewer outcomes are simulated.
+                  </p>
+                </section>
+              ) : (
+                <section className={box}>
+                  <h2 className="text-lg font-semibold">
+                    {run.tasks[k].title} · All received rounds
+                  </h2>
+                  <div className="grid grid-cols-4 text-xs sm:text-sm">
+                    <span>Policy</span>
+                    <span>Workers</span>
+                    <span>At change</span>
+                    <span>AWP correct / issued</span>
+                  </div>
+                  {run.policies.map((name, j) => {
+                    const s = summary(run, k, j);
+                    return (
+                      <button
+                        key={name}
+                        className="grid grid-cols-4 w-full text-left border-t border-[var(--border)] pt-2 cursor-pointer"
+                        onClick={() => inspect(k * 50 + j * 10 + i)}
+                      >
+                        <span className={link}>{name}</span>
+                        <span>{s.accuracy}</span>
+                        <span>{s.change}</span>
+                        <span>{j ? s.correct + " / " + s.issued : "—"}</span>
+                      </button>
+                    );
+                  })}
+                  <p className={muted}>
+                    All teams see the same reports. AWP advice is optional. Fresh policies accept
+                    observations at most one round old. Mirrors carry no extra weight. Guarded
+                    requires three sources and a lead of three points.
+                  </p>
+                </section>
+              )}
             </>
           )}
         </>

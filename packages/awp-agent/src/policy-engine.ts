@@ -263,6 +263,8 @@ export interface LifecycleEvaluationRequest {
  * Request to evaluate action-level HitL approval requirements from parsed tool arguments.
  */
 export interface ActionApprovalRequest {
+  /** An additional trusted runtime gate. Never removes existing approval requirements. */
+  reviewReason?: string;
   actorDid: string;
   orgId?: string;
   /** Tool identifier invoked by the agent */
@@ -1747,6 +1749,7 @@ export class PolicyEngine {
 
     const irreversible = Boolean(request.irreversible || capCheck.irreversible);
     const reasons: string[] = [];
+    if (request.reviewReason !== undefined) reasons.push(request.reviewReason || "Review requested");
 
     if (
       irreversible &&

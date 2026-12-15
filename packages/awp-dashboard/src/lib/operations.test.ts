@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
-import { summary, validOperations, type OperationsRun } from "./operations";
+import {
+  outcome,
+  authorityTotals,
+  summary,
+  validOperations,
+  type OperationsRun,
+} from "./operations";
 
 const run: OperationsRun = JSON.parse(
   readFileSync(new URL("../../../../examples/experiments/operations.json", import.meta.url), "utf8")
@@ -28,4 +34,30 @@ it("separates advice coverage from worker accuracy and drift", () => {
     change: "—",
     issued: 0,
   });
+});
+
+it("counts held requests separately and follows executed actions into peer history", () => {
+  const sample = structuredClone(run);
+  sample.frames = sample.frames.slice(0, 1);
+  for (const c of sample.frames[0].cases) {
+    c.routes = c.teams.map((team) =>
+      team.map((_, i) =>
+        i === 0
+          ? { route: "human", action: null, reason: "weak", approvalId: "pending" }
+          : { route: "evidence", action: c.truth, reason: "binding" }
+      )
+    );
+  }
+  expect(validOperations(sample, true)).toBe(true);
+  expect(outcome(sample.frames[0].cases[0], 0, 0)).toBe("pending review");
+  expect(authorityTotals(sample, 1, 0.25)[0]).toMatchObject({
+    agent: 0,
+    evidence: 18,
+    human: 2,
+    correct: 18,
+    wrong: 0,
+    loss: 0.5,
+  });
+  expect(authorityTotals(sample, 2, 0.25)[0].correct).toBe(0);
+  expect(validOperations(run, true)).toBe(false);
 });
