@@ -11,7 +11,8 @@ import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 import { stringifyDocument } from "@agent-workspace/utils";
 
-import { addRemote, listRemotes } from "./remote-registry.js";
+import { addRemote, listRemotes, removeRemote } from "./remote-registry.js";
+import { loadSyncState } from "./sync-state.js";
 import { SyncEngine } from "./sync-engine.js";
 import { LocalFsTransport } from "./transport/local-fs.js";
 import { GitRemoteTransport } from "./transport/git-remote.js";
@@ -222,6 +223,34 @@ describe("SyncEngine pull with non-slug artifact names (legacy workspaces)", () 
     // A second pull is not stuck: nothing new to import, the conflict is still pending.
     const again = await engine.pull("peer");
     expect(again.imported).toEqual([]);
+  });
+});
+
+describe("remote names registered before the name pattern existed", () => {
+  it("status, pull and remove keep working; adding a new such name is refused", async () => {
+    await writeArtifact(wsB, "shared", "remote body", artifactFm("shared", 1));
+    await mkdir(join(wsA, ".awp", "sync"), { recursive: true });
+    const entry = { url: wsB, transport: "local-fs", added: new Date().toISOString(), lastSync: null };
+    await writeFile(
+      join(wsA, ".awp", "sync", "remotes.json"),
+      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } }),
+    );
+
+    for (const name of ["team prod", "@eu"]) {
+      expect((await loadSyncState(wsA, name)).remote).toBe(name);
+    }
+    const result = await new SyncEngine(wsA).pull("team prod");
+    expect(result.imported).toEqual(["shared"]);
+    expect((await loadSyncState(wsA, "team prod")).artifacts.shared).toBeDefined();
+
+    await removeRemote(wsA, "@eu");
+    expect(Object.keys(await listRemotes(wsA))).toEqual(["team prod"]);
+
+    await expect(addRemote(wsA, "team staging", { url: wsB, transport: "local-fs" })).rejects.toThrow(
+      /Invalid remote name/,
+    );
+    // Containment still holds for names that are not a single path segment.
+    await expect(loadSyncState(wsA, "../escape")).rejects.toThrow(/Invalid remote name/);
   });
 });
 

@@ -220,7 +220,9 @@ async function assertExportNamesSafe(
   store: SocietyStore,
   targetDir: string,
   sections: ReadonlySet<SnapshotSection>
-): Promise<void> {
+): Promise<Map<string, string>> {
+  /** Project slug -> name of the directory under projects/ its tasks are written to */
+  const taskDirs = new Map<string, string>();
   const flat: [SnapshotSection, string, string, () => Promise<{ slug: string }[]>][] = [
     ["orgs", ORGANIZATIONS_DIR, "organization slug", () => store.orgs.list()],
     ["artifacts", ARTIFACTS_DIR, "artifact slug", () => store.artifacts.list({ includeRetracted: true })],
@@ -247,15 +249,55 @@ async function assertExportNamesSafe(
       assertPathSegment(task.taskSlug, "task slug");
       byProject.set(task.projectSlug, [...(byProject.get(task.projectSlug) ?? []), task.taskSlug]);
     }
-    await assertNoCaseCollision(join(targetDir, PROJECTS_DIR), [...byProject.keys()], "project slug");
+    // A project's tasks may already live in a directory whose name differs from the
+    // project slug only by case (projects/alpha.md + projects/Alpha/). That existing
+    // pairing is kept; only a directory that belongs to a different project collides.
+    const projectsDir = join(targetDir, PROJECTS_DIR);
+    const existingDirs = await listDirNames(projectsDir);
+    const knownSlugs = new Set([
+      ...byProject.keys(),
+      ...(await store.projects.list()).map((project) => project.slug),
+    ]);
+    for (const projectSlug of byProject.keys()) {
+      const paired = pairedName(projectSlug, existingDirs, knownSlugs);
+      taskDirs.set(projectSlug, paired ?? projectSlug);
+    }
+    await assertNoCaseCollision(projectsDir, [...taskDirs.values()], "project slug");
     for (const [projectSlug, taskSlugs] of byProject) {
       await assertNoCaseCollision(
-        join(targetDir, PROJECTS_DIR, projectSlug, "tasks"),
+        join(projectsDir, taskDirs.get(projectSlug) ?? projectSlug, "tasks"),
         taskSlugs.map((slug) => `${slug}.md`),
         "task slug"
       );
     }
   }
+  return taskDirs;
+}
+
+async function listDirNames(dir: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Find the one name in `candidates` that differs from `name` only by case and is not
+ * claimed by anything in `claimed`. Returns undefined when `name` is itself a
+ * candidate, or when there is no such single unclaimed counterpart.
+ */
+function pairedName(
+  name: string,
+  candidates: string[],
+  claimed: ReadonlySet<string>
+): string | undefined {
+  if (candidates.includes(name)) return undefined;
+  const variants = candidates.filter(
+    (candidate) => candidate.toLowerCase() === name.toLowerCase() && !claimed.has(candidate)
+  );
+  return variants.length === 1 ? variants[0] : undefined;
 }
 
 /**
@@ -266,6 +308,14 @@ function noteSkipped(summary: SnapshotSummary, path: string, err: unknown): void
   if (err instanceof UnsafeNameError) {
     summary.skipped.push({ path, reason: err.message });
   }
+}
+
+/**
+ * Load a sidecar metadata file as a null-prototype map, so a record named like an
+ * `Object.prototype` member ("__proto__", "constructor") is an ordinary key.
+ */
+async function loadMetaMap<T>(path: string): Promise<Record<string, T>> {
+  return Object.assign(Object.create(null), await loadJsonFile<Record<string, T>>(path));
 }
 
 function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<SnapshotSection> {
@@ -310,7 +360,7 @@ export async function exportMarkdown(
     skipped: [],
   };
 
-  await assertExportNamesSafe(store, targetDir, sections);
+  const taskDirs = await assertExportNamesSafe(store, targetDir, sections);
   await mkdir(targetDir, { recursive: true });
 
   // Manifest
@@ -339,7 +389,8 @@ export async function exportMarkdown(
   // Organizations (OGP)
   if (sectionEnabled(sections, "orgs")) {
     const orgs = await store.orgs.list();
-    const orgMeta: Record<string, { policy?: Record<string, unknown>; updatedAt: string }> = {};
+    const orgMeta: Record<string, { policy?: Record<string, unknown>; updatedAt: string }> =
+      Object.create(null);
     for (const org of orgs) {
       const outPath = slugFilePath(join(targetDir, ORGANIZATIONS_DIR), org.slug, "organization slug");
       await atomicWriteFile(
@@ -365,7 +416,7 @@ export async function exportMarkdown(
         ArtifactRecord,
         "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
       >
-    > = {};
+    > = Object.create(null);
     for (const art of artifacts) {
       const outPath = slugFilePath(join(targetDir, ARTIFACTS_DIR), art.slug, "artifact slug");
       await atomicWriteFile(
@@ -399,7 +450,7 @@ export async function exportMarkdown(
   // Contracts (RDP)
   if (sectionEnabled(sections, "contracts")) {
     const contracts = await store.contracts.list();
-    const contractMeta: Record<string, { societyId?: string }> = {};
+    const contractMeta: Record<string, { societyId?: string }> = Object.create(null);
     for (const contract of contracts) {
       const outPath = slugFilePath(join(targetDir, CONTRACTS_DIR), contract.slug, "contract slug");
       await atomicWriteFile(
@@ -419,7 +470,7 @@ export async function exportMarkdown(
   // Reputation profiles (RDP + optional Track B integrity)
   if (sectionEnabled(sections, "reputation")) {
     const profiles = await store.reputation.list();
-    const repMeta: Record<string, { integrity: ReporterIntegrityState }> = {};
+    const repMeta: Record<string, { integrity: ReporterIntegrityState }> = Object.create(null);
     for (const profile of profiles) {
       const outPath = slugFilePath(join(targetDir, REPUTATION_DIR), profile.slug, "reputation slug");
       await atomicWriteFile(
@@ -457,7 +508,7 @@ export async function exportMarkdown(
     for (const task of tasks) {
       assertPathSegment(task.projectSlug, "project slug");
       const taskPath = slugFilePath(
-        join(targetDir, PROJECTS_DIR, task.projectSlug, "tasks"),
+        join(targetDir, PROJECTS_DIR, taskDirs.get(task.projectSlug) ?? task.projectSlug, "tasks"),
         task.taskSlug,
         "task slug"
       );
@@ -652,10 +703,9 @@ export async function importMarkdown(
 
   // Organizations
   if (sectionEnabled(sections, "orgs")) {
-    const orgMeta =
-      (await loadJsonFile<Record<string, { policy?: Record<string, unknown>; updatedAt?: string }>>(
-        join(metaDir, "org-meta.json")
-      )) ?? {};
+    const orgMeta = await loadMetaMap<{ policy?: Record<string, unknown>; updatedAt?: string }>(
+      join(metaDir, "org-meta.json")
+    );
     const orgsDir = join(sourceDir, ORGANIZATIONS_DIR);
     for (const file of await listMdFiles(orgsDir)) {
       try {
@@ -682,16 +732,12 @@ export async function importMarkdown(
 
   // Artifacts
   if (sectionEnabled(sections, "artifacts")) {
-    const artMeta =
-      (await loadJsonFile<
-        Record<
-          string,
-          Pick<
-            ArtifactRecord,
-            "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
-          >
-        >
-      >(join(metaDir, "artifact-meta.json"))) ?? {};
+    const artMeta = await loadMetaMap<
+      Pick<
+        ArtifactRecord,
+        "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
+      >
+    >(join(metaDir, "artifact-meta.json"));
     const artDir = join(sourceDir, ARTIFACTS_DIR);
     for (const file of await listMdFiles(artDir)) {
       try {
@@ -724,10 +770,9 @@ export async function importMarkdown(
 
   // Contracts
   if (sectionEnabled(sections, "contracts")) {
-    const contractMeta =
-      (await loadJsonFile<Record<string, { societyId?: string }>>(
-        join(metaDir, "contract-meta.json")
-      )) ?? {};
+    const contractMeta = await loadMetaMap<{ societyId?: string }>(
+      join(metaDir, "contract-meta.json")
+    );
     const conDir = join(sourceDir, CONTRACTS_DIR);
     for (const file of await listMdFiles(conDir)) {
       try {
@@ -754,10 +799,9 @@ export async function importMarkdown(
 
   // Reputation profiles
   if (sectionEnabled(sections, "reputation")) {
-    const repMeta =
-      (await loadJsonFile<Record<string, { integrity?: ReporterIntegrityState }>>(
-        join(metaDir, "reputation-meta.json")
-      )) ?? {};
+    const repMeta = await loadMetaMap<{ integrity?: ReporterIntegrityState }>(
+      join(metaDir, "reputation-meta.json")
+    );
     const repDir = join(sourceDir, REPUTATION_DIR);
     for (const file of await listMdFiles(repDir)) {
       try {
@@ -815,18 +859,19 @@ export async function importMarkdown(
     }
 
     if (sectionEnabled(sections, "tasks")) {
-      // Also discover task directories even if parent project file wasn't listed
-      try {
-        const dirEntries = await readdir(projDir, { withFileTypes: true });
-        for (const entry of dirEntries) {
-          if (entry.isDirectory()) projectSlugs.add(entry.name);
-        }
-      } catch {
-        // No projects dir
-      }
+      // Task directories are discovered from the directory listing (also when the parent
+      // project file is missing). A directory that differs only by case from a project
+      // file's slug (projects/alpha.md + projects/Alpha/) belongs to that project, so
+      // its tasks are imported once, under the project's slug.
+      const taskDirNames = await listDirNames(projDir);
+      const dirNameSet = new Set(taskDirNames);
+      const fileSlugs = [...projectSlugs];
 
-      for (const projectSlug of projectSlugs) {
-        const taskDir = join(projDir, projectSlug, "tasks");
+      for (const dirName of taskDirNames) {
+        const projectSlug = projectSlugs.has(dirName)
+          ? dirName
+          : (pairedName(dirName, fileSlugs, dirNameSet) ?? dirName);
+        const taskDir = join(projDir, dirName, "tasks");
         for (const file of await listMdFiles(taskDir)) {
           try {
             const raw = await readFile(join(taskDir, file), "utf-8");
@@ -845,7 +890,7 @@ export async function importMarkdown(
             summary.tasks += 1;
           } catch (err) {
             // Skip unparseable task; an unsafe name is reported, not hidden
-            noteSkipped(summary, `${PROJECTS_DIR}/${projectSlug}/tasks/${file}`, err);
+            noteSkipped(summary, `${PROJECTS_DIR}/${dirName}/tasks/${file}`, err);
           }
         }
       }
@@ -894,9 +939,11 @@ export async function importMarkdown(
               await store.societies.upsert(config);
               summary.societies += 1;
             } catch (err) {
-              // One bad society must not hide the ones after it
-              if (!(err instanceof UnsafeNameError)) throw err;
-              noteSkipped(summary, `${relSocDir}/society.json`, err);
+              // One bad society must not hide the ones after it, whatever went wrong
+              summary.skipped.push({
+                path: `${relSocDir}/society.json`,
+                reason: err instanceof Error ? err.message : String(err),
+              });
             }
           }
         }
@@ -926,9 +973,11 @@ export async function importMarkdown(
               await store.experiments.upsert(record);
               summary.experiments += 1;
             } catch (err) {
-              // One bad metrics file must not hide the ones after it
-              if (!(err instanceof UnsafeNameError)) throw err;
-              noteSkipped(summary, `${relSocDir}/metrics/${mf}`, err);
+              // One bad metrics file must not hide the ones after it, whatever went wrong
+              summary.skipped.push({
+                path: `${relSocDir}/metrics/${mf}`,
+                reason: err instanceof Error ? err.message : String(err),
+              });
             }
           }
         }

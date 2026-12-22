@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, mkdir } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { addRemote, removeRemote, listRemotes, getRemote } from "./remote-registry.js";
@@ -133,7 +133,7 @@ describe("remote name validation", () => {
 });
 
 describe("remote names that shadow Object.prototype members", () => {
-  it("treats constructor / toString / __proto__ as ordinary, initially absent names", async () => {
+  it("treats constructor / toString / hasOwnProperty as ordinary, initially absent names", async () => {
     for (const name of ["constructor", "toString", "hasOwnProperty"]) {
       expect(await getRemote(testDir, name)).toBeUndefined();
       await expect(removeRemote(testDir, name)).rejects.toThrow(/not found/);
@@ -147,5 +147,25 @@ describe("remote names that shadow Object.prototype members", () => {
     ]);
     await removeRemote(testDir, "constructor");
     expect(await getRemote(testDir, "constructor")).toBeUndefined();
+  });
+
+  it("keeps a __proto__ entry from an existing registry as an ordinary remote", async () => {
+    expect(await getRemote(testDir, "__proto__")).toBeUndefined();
+    const entry = { url: "/tmp/proto-ws", transport: "local-fs", added: "2026-01-01T00:00:00.000Z", lastSync: null };
+    await writeFile(
+      join(testDir, ".awp", "sync", "remotes.json"),
+      `{"version":1,"remotes":{"__proto__":${JSON.stringify(entry)},"origin":${JSON.stringify(entry)}}}`
+    );
+
+    expect(Object.keys(await listRemotes(testDir)).sort()).toEqual(["__proto__", "origin"]);
+    expect((await getRemote(testDir, "__proto__"))?.url).toBe("/tmp/proto-ws");
+
+    // A write to another remote must not drop it.
+    await addRemote(testDir, "second", { url: "/tmp/other-workspace", transport: "local-fs" });
+    expect((await getRemote(testDir, "__proto__"))?.url).toBe("/tmp/proto-ws");
+
+    await removeRemote(testDir, "__proto__");
+    expect(await getRemote(testDir, "__proto__")).toBeUndefined();
+    expect(Object.keys(await listRemotes(testDir)).sort()).toEqual(["origin", "second"]);
   });
 });

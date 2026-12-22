@@ -98,6 +98,45 @@ describe("CLI E2E — workspace bootstrap", () => {
     expect(r.code).not.toBe(0);
   });
 
+  it("a case-colliding create prints a one-line error, not a stack trace", async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    await writeFile(
+      join(WS, "artifacts", "My-Caps.md"),
+      example.replace("artifact:example-research", "artifact:My-Caps"),
+    );
+    const r = await runCli(["artifact", "create", "my-caps"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/^Error: Cannot create "my-caps\.md".*differs only by case\.$/m);
+    expect(r.stderr).not.toMatch(/^\s+at /m);
+    expect(await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8")).toContain("artifact:My-Caps");
+  });
+
+  it("sync status and pull work for remote names registered before the name pattern", async () => {
+    await runCli(["init", "."], WS);
+    const remote = join(WS, "remote-ws");
+    await mkdir(remote, { recursive: true });
+    await runCli(["init", "."], remote);
+    await mkdir(join(WS, ".awp", "sync"), { recursive: true });
+    const entry = { url: remote, transport: "local-fs", added: new Date().toISOString(), lastSync: null };
+    await writeFile(
+      join(WS, ".awp", "sync", "remotes.json"),
+      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } }),
+    );
+
+    const all = await runCli(["sync", "status"], WS);
+    expect(all.code, all.stderr).toBe(0);
+    expect(all.stdout).toContain("Remote: team prod");
+    expect(all.stdout).toContain("Remote: @eu");
+    expect((await runCli(["sync", "status", "@eu"], WS)).code).toBe(0);
+    expect((await runCli(["sync", "pull", "team prod"], WS)).code).toBe(0);
+
+    const add = await runCli(["sync", "remote", "add", "team staging", remote], WS);
+    expect(add.code).toBe(1);
+    expect(add.stderr).toMatch(/^Error: Invalid remote name/m);
+    expect(add.stderr).not.toMatch(/^\s+at /m);
+  });
+
   it("inspect prints workspace summary", async () => {
     await runCli(["init", "."], WS);
     const r = await runCli(["inspect"], WS);

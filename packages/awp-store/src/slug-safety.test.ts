@@ -600,3 +600,147 @@ describe("creating a record whose name differs only by case from an existing fil
     expect(await readFile(join(ws, "artifacts", "My-Caps.md"), "utf-8")).toContain("EDITED");
   });
 });
+
+describe("a project file and its task directory that differ only by case (existing pairing)", () => {
+  async function pairedWorkspace(): Promise<string> {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "projects", "Alpha", "tasks"), { recursive: true });
+    await writeFile(
+      join(ws, "projects", "alpha.md"),
+      md({ type: "project", id: "project:alpha", title: "Alpha", status: "active" })
+    );
+    await writeFile(
+      join(ws, "projects", "Alpha", "tasks", "t1.md"),
+      md({ type: "task", id: "task:alpha/t1", title: "T1", status: "pending" })
+    );
+    return ws;
+  }
+
+  it("imports the tasks once, under the project's own slug", async () => {
+    const ws = await pairedWorkspace();
+    const tasks = await withWorkspaceStore(ws, (store) => store.tasks.list());
+    expect(tasks.map((t) => `${t.projectSlug}/${t.taskSlug}`)).toEqual(["alpha/t1"]);
+  });
+
+  it("task create and task update keep working and write into the existing directory", async () => {
+    const ws = await pairedWorkspace();
+    await withWorkspaceStore(
+      ws,
+      async (store) => {
+        const t1 = await store.tasks.get("alpha", "t1");
+        if (!t1) throw new Error("alpha/t1 was not imported");
+        await store.tasks.upsert({ ...t1, body: "\nUPDATED\n" });
+        await store.tasks.upsert(task("alpha", "t2"));
+      },
+      { mutate: true }
+    );
+    expect(await readFile(join(ws, "projects", "Alpha", "tasks", "t1.md"), "utf-8")).toContain("UPDATED");
+    expect((await readdir(join(ws, "projects", "Alpha", "tasks"))).sort()).toEqual(["t1.md", "t2.md"]);
+    // No second, case-variant directory is created next to the existing one.
+    expect((await readdir(join(ws, "projects"))).sort()).toEqual(["Alpha", "alpha.md"]);
+  });
+
+  it("still refuses a new project directory that collides with a different project's directory", async () => {
+    const ws = await pairedWorkspace();
+    await writeFile(
+      join(ws, "projects", "Alpha.md"),
+      md({ type: "project", id: "project:Alpha", title: "Other", status: "active" })
+    ).catch(() => undefined);
+    const names = await readdir(join(ws, "projects"));
+    // Only meaningful where both project files can coexist (case-sensitive filesystem).
+    if (!names.includes("Alpha.md") || !names.includes("alpha.md")) return;
+    await expect(
+      withWorkspaceStore(ws, (store) => store.tasks.upsert(task("alpha", "t9")), { mutate: true })
+    ).rejects.toThrow(/differs only by case/);
+  });
+});
+
+describe("society import isolates every failing entry (F2)", () => {
+  it("a society.json missing required fields is reported and does not hide the next", async () => {
+    const { ws } = await makeWorkspace();
+    for (const dir of ["a-odd", "b-good"]) {
+      await mkdir(join(ws, "societies", dir, "metrics"), { recursive: true });
+    }
+    await writeFile(join(ws, "societies", "a-odd", "society.json"), JSON.stringify({ id: "a-odd" }));
+    await writeFile(
+      join(ws, "societies", "b-good", "society.json"),
+      JSON.stringify({
+        id: "b-good",
+        manifestoId: "m",
+        createdAt: NOW,
+        status: "active",
+        agents: [],
+        currentCycle: 0,
+      })
+    );
+    await writeFile(
+      join(ws, "societies", "b-good", "metrics", "a-odd.json"),
+      JSON.stringify({ experimentId: "exp-odd", societyId: "b-good", startedAt: { not: "a string" }, manifestoId: null, totalCycles: "x", endedAt: 5, data: 1 })
+    );
+    await writeFile(
+      join(ws, "societies", "b-good", "metrics", "b-good.json"),
+      JSON.stringify({ experimentId: "exp-1", societyId: "b-good" })
+    );
+
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      const summary = await importMarkdown(ws, store);
+      expect((await store.societies.list()).map((s) => s.id)).toEqual(["b-good"]);
+      expect((await store.experiments.list()).map((e) => e.experimentId)).toContain("exp-1");
+      expect(summary.skipped.map((s) => s.path)).toContain("societies/a-odd/society.json");
+      expect(summary.skipped.every((s) => s.reason.length > 0)).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("sidecar metadata for names that shadow Object.prototype members", () => {
+  it("a retracted artifact named __proto__ stays retracted across export and reload", async () => {
+    const { ws } = await makeWorkspace();
+    await withWorkspaceStore(
+      ws,
+      async (store) => {
+        await store.artifacts.upsert({ ...artifact("__proto__"), retracted: true });
+        await store.artifacts.upsert({ ...artifact("constructor"), retracted: true });
+        await store.artifacts.upsert(artifact("plain"));
+      },
+      { mutate: true }
+    );
+    const reloaded = await withWorkspaceStore(ws, (store) =>
+      store.artifacts.list({ includeRetracted: true })
+    );
+    const bySlug = new Map(reloaded.map((a) => [a.slug, a.retracted]));
+    expect(bySlug.get("__proto__")).toBe(true);
+    expect(bySlug.get("constructor")).toBe(true);
+    expect(bySlug.get("plain")).toBeFalsy();
+
+    // An unrelated write must keep both flags.
+    await withWorkspaceStore(ws, (store) => store.artifacts.upsert(artifact("later")), { mutate: true });
+    const again = await withWorkspaceStore(ws, (store) => store.artifacts.get("__proto__"));
+    expect(again?.retracted).toBe(true);
+  });
+
+  it("org policy, contract society and reputation integrity survive for __proto__ too", async () => {
+    const { ws } = await makeWorkspace();
+    const integrity = { alpha: 5, beta: 1, falseReportCount: 0, totalReports: 4, score: 5 / 6, lastUpdated: NOW };
+    await withWorkspaceStore(
+      ws,
+      async (store) => {
+        await store.orgs.upsert({ ...org("__proto__"), policy: { maxSpawnDepth: 3 } });
+        await store.contracts.upsert({ ...contract("__proto__"), societyId: "soc-x" });
+        await store.reputation.upsert({ ...reputation("__proto__"), integrity });
+      },
+      { mutate: true }
+    );
+    const [o, c, r] = await withWorkspaceStore(ws, async (store) => [
+      await store.orgs.get("__proto__"),
+      await store.contracts.get("__proto__"),
+      await store.reputation.get("__proto__"),
+    ] as const);
+    expect(o?.policy).toEqual({ maxSpawnDepth: 3 });
+    expect(c?.societyId).toBe("soc-x");
+    expect(r?.integrity ?? r?.reporterIntegrity).toEqual(integrity);
+  });
+});
