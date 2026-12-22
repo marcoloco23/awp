@@ -43,3 +43,10 @@ it("decides as the designated approver, or the first escalation step that is not
   const { escalationPath: _path, ...legacy } = { ...request, approver: "a" };
   expect(approvalDecider(legacy as ApprovalRecord)).toBeNull();
 });
+it("skips null and blank escalation entries instead of failing", () => {
+  const path = (escalationPath: unknown[]) =>
+    approvalDecider({ ...request, approver: "a", escalationPath } as ApprovalRecord);
+  expect(path([null, "", "  ", "lead"])).toBe("lead");
+  expect(path([null, undefined, 7])).toBeNull();
+  expect(approvalDecider({ ...request, approver: null, escalationPath: [null] } as never)).toBeNull();
+});

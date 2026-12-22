@@ -2,6 +2,7 @@ import { Pool, type PoolConfig } from "pg";
 import type { OrgBudgetLine, ReputationSignal, WorkspaceManifest } from "@agent-workspace/core";
 import { applyReputationSignal, computeBudgetDebit } from "./budget-helpers.js";
 import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AddReputationSignalOptions,
   AgentFilter,
@@ -1090,7 +1091,7 @@ export class PostgresStore implements SocietyStore {
         const existing = await tx.approvals.get(id);
         if (!existing) return null;
         if (existing.status !== "pending") {
-          throw new Error(`Approval "${id}" is already ${existing.status}`);
+          throw new ApprovalAlreadyDecidedError(id, existing.status);
         }
         const updated: ApprovalRecord = {
           ...existing,
@@ -1108,7 +1109,7 @@ export class PostgresStore implements SocietyStore {
         );
         if ((res.rowCount ?? 0) === 0) {
           const current = await tx.approvals.get(id);
-          throw new Error(`Approval "${id}" is already ${current?.status ?? "decided"}`);
+          throw new ApprovalAlreadyDecidedError(id, current?.status ?? "decided");
         }
         return updated;
       });

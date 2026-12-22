@@ -18,6 +18,7 @@ import {
   type PgQueryResult,
 } from "./postgres-store.js";
 import { SqliteStore } from "./sqlite-store.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -541,6 +542,9 @@ function runSocietyStoreContractSuite(
         });
         expect(decided?.status).toBe("approved");
         expect(decided?.toolArgs).toEqual({ name: "SubAgent", orgCell: "org:research-cell" });
+        await expect(
+          h.store.approvals.decide("appr-1", { status: "denied", decisionBy: "did:awp:human-owner" })
+        ).rejects.toBeInstanceOf(ApprovalAlreadyDecidedError);
 
         // An approved record is consumed exactly once; anything else is not consumable
         await h.store.approvals.create({ ...approval, id: "appr-2" });
@@ -878,6 +882,9 @@ describe("approval decisions that lose a race", () => {
       let staleReads = 1;
       store.approvals.get = async (id) => (staleReads-- > 0 ? pending : realGet(id));
       await expect(store.approvals.decide(pending.id, late)).rejects.toThrow(/already consumed/);
+      await expect(store.approvals.decide(pending.id, late)).rejects.toBeInstanceOf(
+        ApprovalAlreadyDecidedError
+      );
       expect(await realGet(pending.id)).toMatchObject({
         status: "consumed",
         consumedBy: "did:awp:agent-a",

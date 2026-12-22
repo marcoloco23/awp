@@ -565,6 +565,17 @@ export interface ApprovalDecision {
 }
 
 /**
+ * Thrown by `approvals.decide` when the request is no longer pending, e.g.
+ * because another decision or a consumption won the race.
+ */
+export class ApprovalAlreadyDecidedError extends Error {
+  constructor(id: string, status: string) {
+    super(`Approval "${id}" is already ${status}`);
+    this.name = "ApprovalAlreadyDecidedError";
+  }
+}
+
+/**
  * Single-use consumption of an approved HitL approval.
  */
 export interface ApprovalConsumption {

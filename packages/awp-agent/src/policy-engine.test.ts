@@ -997,6 +997,49 @@ describe("PolicyEngine", () => {
       ).toBe("denied");
     });
 
+    it("ignores non-string escalation entries when routing and deciding", async () => {
+      await store.orgs.upsert({
+        slug: "ownerless",
+        frontmatter: makeOrg("ownerless", { humanOwner: undefined as unknown as string }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "drifter", { orgId: "org:ownerless" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const created = (
+        await engine.evaluateActionApproval({
+          actorDid: did,
+          orgId: "org:ownerless",
+          toolName: "wire_money",
+          toolArgs: { amount: 1 },
+        })
+      ).approval!;
+      expect(created.escalationPath).toEqual([created.approver]);
+
+      // Records written before the filter can hold null or blank entries
+      const legacy = {
+        ...created,
+        id: "approval:null-path",
+        escalationPath: [null, "", "user:backup"] as unknown as string[],
+      };
+      await store.approvals.create(legacy);
+      await expect(
+        engine.decideApproval(legacy.id, { status: "approved", decisionBy: "user:intruder" })
+      ).rejects.toThrow(/not a designated approver/);
+      expect(await store.events.list({ type: "APPROVAL_DECISION_REJECTED" })).toHaveLength(1);
+      expect(
+        (await engine.decideApproval(legacy.id, {
+          status: "approved",
+          decisionBy: legacy.approver,
+        }))?.status
+      ).toBe("approved");
+    });
+
     it("accepts decisions only from the designated approver or escalation path, never the requester", async () => {
       const now = currentTime.toISOString();
       await store.orgs.upsert({

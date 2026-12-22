@@ -34,7 +34,8 @@ export function approvalDecider(item: ApprovalRecord): string | null {
   const requester = item.actorDid.trim();
   return (
     [item.approver, ...(item.escalationPath ?? [])]
+      .filter((p): p is string => typeof p === "string" && p.trim() !== "")
       .map((principal) => principal.trim())
-      .find((principal) => principal && principal !== requester) ?? null
+      .find((principal) => principal !== requester) ?? null
   );
 }

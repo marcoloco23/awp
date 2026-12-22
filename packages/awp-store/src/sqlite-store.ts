@@ -5,6 +5,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { OrgBudgetLine, ReputationSignal, WorkspaceManifest } from "@agent-workspace/core";
 import { applyReputationSignal, computeBudgetDebit } from "./budget-helpers.js";
 import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AddReputationSignalOptions,
   AgentFilter,
@@ -1106,7 +1107,7 @@ export class SqliteStore implements SocietyStore {
         const existing = await this.approvals.get(id);
         if (!existing) return null;
         if (existing.status !== "pending") {
-          throw new Error(`Approval "${id}" is already ${existing.status}`);
+          throw new ApprovalAlreadyDecidedError(id, existing.status);
         }
         const updated: ApprovalRecord = {
           ...existing,
@@ -1124,7 +1125,7 @@ export class SqliteStore implements SocietyStore {
           .run(updated.status, JSON.stringify(updated), id);
         if (Number(res.changes) === 0) {
           const current = await this.approvals.get(id);
-          throw new Error(`Approval "${id}" is already ${current?.status ?? "decided"}`);
+          throw new ApprovalAlreadyDecidedError(id, current?.status ?? "decided");
         }
         return updated;
       });

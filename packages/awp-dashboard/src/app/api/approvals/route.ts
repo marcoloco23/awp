@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { ApprovalDecisionError } from "@agent-workspace/agent";
-import type { ApprovalStatus } from "@agent-workspace/store";
+import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
 import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 
 export const dynamic = "force-dynamic";
@@ -74,7 +74,14 @@ export async function POST(request: Request) {
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to record approval decision" },
-      { status: err instanceof ApprovalDecisionError ? 403 : 500 }
+      {
+        status:
+          err instanceof ApprovalDecisionError
+            ? 403
+            : err instanceof ApprovalAlreadyDecidedError
+              ? 409
+              : 500,
+      }
     );
   }
 }

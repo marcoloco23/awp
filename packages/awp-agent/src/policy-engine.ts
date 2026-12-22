@@ -401,6 +401,11 @@ function mapDeathActionToStatus(action: DeathTriggerAction): {
  * Deterministic runtime governance engine enforcing OGP + unified `GovernancePolicy`
  * rules over a `SocietyStore` with SHA-256 hash-chained `policy_decision` audit logging.
  */
+/** Stored org and approval data is not schema-checked: keep only usable principal IDs. */
+function isPrincipal(p: unknown): p is string {
+  return typeof p === "string" && p.trim() !== "";
+}
+
 /**
  * Thrown by `PolicyEngine.decideApproval` when the decision is refused because
  * of who is deciding, as opposed to a storage failure.
@@ -1933,7 +1938,9 @@ export class PolicyEngine {
 
     // Create a new pending HitL approval routed via OGP resolveEscalationPath()
     const steps = orgId && orgNode ? resolveEscalationPath(tree, orgId) : [];
-    const escalationTargets = steps.map((s) => s.escalateTo ?? s.humanOwner);
+    const escalationTargets = steps
+      .map((s) => s.escalateTo ?? s.humanOwner)
+      .filter(isPrincipal);
     const resolvedApprover =
       matchedCap?.approver ??
       (orgId && orgNode ? resolveApprover(tree, orgId) : undefined) ??
@@ -2046,7 +2053,11 @@ export class PolicyEngine {
     const existing = await this.store.approvals.get(approvalId);
     if (!existing) return null;
     const designated = [
-      ...new Set([existing.approver, ...(existing.escalationPath ?? [])].map((p) => p.trim())),
+      ...new Set(
+        [existing.approver, ...(existing.escalationPath ?? [])]
+          .filter(isPrincipal)
+          .map((p) => p.trim())
+      ),
     ];
     const refusal =
       decisionBy === existing.actorDid.trim()
