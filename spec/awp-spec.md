@@ -1,6 +1,6 @@
 # Agent Workspace Protocol (AWP) Specification
 
-**Version:** 0.1.0 (Draft)
+**Version:** 0.4.0 (Draft)
 **Status:** Working Draft
 **License:** Apache-2.0
 
@@ -45,7 +45,7 @@ Every workspace MUST contain a `.awp/workspace.json` manifest:
 ```json
 {
   "$schema": "https://awp.dev/schemas/workspace.schema.json",
-  "awp": "0.1.0",
+  "awp": "0.4.0",
   "id": "urn:awp:workspace:unique-id",
   "name": "My Agent Workspace",
   "created": "2026-01-30T00:00:00Z",
@@ -79,7 +79,7 @@ All `.md` workspace files use the dual-format convention:
 
 ```markdown
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "<file-type>"
 # ... structured fields ...
 ---
@@ -112,7 +112,7 @@ The identity file defines **factual attributes** of the agent — what it is, wh
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "identity"
 did: "did:web:example.com:agents:my-agent"
 name: "Clawd"
@@ -171,7 +171,7 @@ The soul file defines the agent's **personality, values, and behavioral constrai
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "soul"
 vibe: "sharp, warm, slightly chaotic"
 values:
@@ -236,7 +236,7 @@ Curated, persistent memory. The agent's distilled understanding.
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "memory-longterm"
 lastCompacted: "2026-01-30T00:00:00Z"
 entryCount: 12
@@ -249,7 +249,7 @@ Raw daily session logs.
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "memory-daily"
 date: "2026-01-30"
 entries:
@@ -273,7 +273,7 @@ entries:
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "user"
 name: "Marc"
 callSign: "Marc"
@@ -285,7 +285,7 @@ timezone: "Europe/Berlin"
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "operations"
 sessionStartup:
   - "Read SOUL.md"
@@ -323,7 +323,7 @@ memoryPolicy:
 
 ```yaml
 ---
-awp: "0.1.0"
+awp: "0.4.0"
 type: "tools"
 ---
 ```
@@ -421,6 +421,12 @@ A valid AWP workspace SHOULD:
 ## 13. Versioning
 
 This specification follows Semantic Versioning. Breaking changes increment the major version. The `awp` field in frontmatter indicates which spec version the file conforms to.
+
+Three version numbers are independent of each other:
+
+- **Format version** (`awp`, currently `0.4.0`): the version of this specification, written into `.awp/workspace.json` and the frontmatter of workspace files. The JSON Schemas check that it has the form `x.y.z`, not that it equals the current version. `awp --version` prints this number.
+- **Sub-protocol versions** (`smp`, `rdp`, `cdp`, `ogp`, `exp`, currently `1.0`): the version of the specification that defines a file type. The **AWP Version** line in each sub-protocol specification names the format version it builds on.
+- **Package version** (npm, `@agent-workspace/*`): the version of the software. All packages share one version. A new package version does not change the format version.
 
 ---
 

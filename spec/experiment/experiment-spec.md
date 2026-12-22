@@ -2,7 +2,7 @@
 
 **Version:** 1.0
 **Status:** Draft
-**AWP Version:** 0.6.0
+**AWP Version:** 0.4.0
 **License:** Apache-2.0
 
 ## Abstract

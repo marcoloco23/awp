@@ -2,7 +2,7 @@
 
 **Version:** 1.0
 **Status:** Draft
-**AWP Version:** 0.3.0
+**AWP Version:** 0.4.0
 **License:** Apache-2.0
 
 ## Abstract
@@ -42,7 +42,7 @@ Each file tracks one agent's reputation as observed by this workspace. Files are
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `awp` | string | YES | AWP version (`"0.3.0"`) |
+| `awp` | string | YES | AWP version (`"0.4.0"`) |
 | `rdp` | string | YES | RDP version (`"1.0"`) |
 | `type` | string | YES | Must be `"reputation-profile"` |
 | `id` | string | YES | `reputation:<slug>` |
@@ -306,7 +306,7 @@ The generated signals reference the contract as evidence.
 
 ```yaml
 ---
-awp: "0.3.0"
+awp: "0.4.0"
 rdp: "1.0"
 type: "reputation-profile"
 id: "reputation:research-bot"
