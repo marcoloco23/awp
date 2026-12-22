@@ -296,10 +296,12 @@ export class SqliteStore implements SocietyStore {
     }
 
     const db = new DatabaseSync(this.dbPath);
+    // Before anything that needs a lock: switching to WAL does, and without a
+    // busy timeout it fails at once with "database is locked" under concurrent opens
+    db.exec("PRAGMA busy_timeout = 5000;");
     if (this.dbPath !== ":memory:") {
       db.exec("PRAGMA journal_mode = WAL;");
     }
-    db.exec("PRAGMA busy_timeout = 5000;");
     db.exec("PRAGMA foreign_keys = ON;");
 
     db.exec(`
@@ -384,6 +386,14 @@ export class SqliteStore implements SocietyStore {
       ctx.depth = 0;
       releaseLock();
     }
+  }
+
+  /**
+   * `withTransaction` already opens with `BEGIN IMMEDIATE`, which takes SQLite's
+   * single write lock up front (waiting up to the busy timeout for other processes).
+   */
+  withWriteTransaction<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T> {
+    return this.withTransaction(fn);
   }
 
   async getManifest(): Promise<WorkspaceManifest | null> {

@@ -89,6 +89,13 @@ export interface PostgresStoreOptions {
 /** Advisory lock key serializing appends to the hash-chained `awp_events` log. */
 const EVENT_APPEND_LOCK_KEY = 4_157_001;
 
+/**
+ * Advisory lock key serializing write transactions (`withWriteTransaction`) on one
+ * database. Lock order: this key first, `EVENT_APPEND_LOCK_KEY` second. An event
+ * append never asks for this key, so the two cannot deadlock.
+ */
+const STORE_WRITE_LOCK_KEY = 4_157_002;
+
 const PG_MIGRATIONS: Array<{ version: number; statements: string[] }> = [
   {
     version: 1,
@@ -394,6 +401,20 @@ export class PostgresStore implements SocietyStore {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * READ COMMITTED lets two transactions read the same row and each write back its
+   * own copy. A transaction-scoped advisory lock taken before the first read makes
+   * write transactions take turns; it is released at commit or rollback.
+   */
+  withWriteTransaction<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T> {
+    return this.withTransaction(async (tx) => {
+      await (tx as PostgresStore).execQuery("SELECT pg_advisory_xact_lock($1)", [
+        STORE_WRITE_LOCK_KEY,
+      ]);
+      return fn(tx);
+    });
   }
 
   async getManifest(): Promise<WorkspaceManifest | null> {
