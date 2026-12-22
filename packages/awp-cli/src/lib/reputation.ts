@@ -68,28 +68,3 @@ export async function listProfiles(
     filePath: slugToProfilePath(workspaceRoot, rec.slug),
   }));
 }
-
-/**
- * Persist a reputation profile through `SocietyStore`.
- */
-export async function saveProfile(
-  workspaceRoot: string,
-  slug: string,
-  file: Pick<WorkspaceFile<ReputationProfileFrontmatter>, "frontmatter" | "body">
-): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      const existing = await store.reputation.get(slug);
-      await store.reputation.upsert({
-        slug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        integrity: existing?.integrity,
-        updatedAt: file.frontmatter.lastUpdated ?? now,
-      });
-    },
-    { mutate: true, sections: ["reputation"] }
-  );
-}

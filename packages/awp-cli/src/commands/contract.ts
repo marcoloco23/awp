@@ -1,18 +1,16 @@
 import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
 import type { DelegationContractFrontmatter } from "@agent-workspace/core";
-import {
-  listUnloadableFiles,
-  UnreadableFileError,
-  withWorkspaceStore,
-} from "@agent-workspace/store";
-import { requireWorkspaceRoot } from "../lib/cli-utils.js";
+import { listUnloadableFiles, UnreadableFileError } from "@agent-workspace/store";
+import { requireWorkspaceRoot, mutateWorkspace, fail } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToContractPath,
   loadContract,
   listContracts,
-  saveContract,
+  putContract,
   evaluateContract,
 } from "../lib/contract.js";
+import { isPathTaken } from "../lib/project.js";
 import { getAgentDid } from "../lib/artifact.js";
 
 /**
@@ -73,9 +71,18 @@ export async function contractCreateCommand(
     `Delegated to ${options.delegateSlug}: ${options.description}\n\n` +
     `## Status\nActive — awaiting completion.`;
 
-  await saveContract(root, slug, {
-    frontmatter: fm,
-    body,
+  await mutateWorkspace(root, ["contracts"], async (store) => {
+    // Check if contract already exists: creating it again would undo its evaluation
+    if (await store.contracts.get(slug)) {
+      fail(`Error: Contract "${slug}" already exists.`);
+    }
+    if (await isPathTaken(slugToContractPath(root, slug))) {
+      fail(`Error: contracts/${slug}.md already exists but is not a readable contract.`);
+    }
+    await putContract(store, slug, {
+      frontmatter: fm,
+      body,
+    });
   });
   console.log(`Created contracts/${slug}.md (status: active)`);
 }
@@ -188,82 +195,78 @@ export async function contractEvaluateCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let contract;
-  try {
-    contract = await loadContract(root, slug);
-  } catch {
-    console.error(`Contract not found: ${slug}`);
-    process.exit(1);
-  }
+  const { fm, weightedScore, signals, delegateSlug, repUpdated } = await mutateWorkspace(
+    root,
+    ["contracts", "reputation"],
+    async (store) => {
+      const contract = await store.contracts.get(slug);
+      if (!contract) {
+        fail(`Contract not found: ${slug}`);
+      }
 
-  const fm = contract.frontmatter;
+      const fm = contract.frontmatter as unknown as DelegationContractFrontmatter;
 
-  if (fm.status === "evaluated") {
-    console.error("Contract has already been evaluated.");
-    process.exit(1);
-  }
+      if (fm.status === "evaluated") {
+        fail("Contract has already been evaluated.");
+      }
 
-  // Build scores from options and criteria
-  const scores: Record<string, number> = {};
-  const criteriaNames = Object.keys(fm.evaluation.criteria);
+      // Build scores from options and criteria
+      const scores: Record<string, number> = {};
+      const criteriaNames = Object.keys(fm.evaluation.criteria);
 
-  // Map known CLI options
-  const optionMap: Record<string, string | undefined> = {
-    completeness: options.completeness,
-    accuracy: options.accuracy,
-    clarity: options.clarity,
-    timeliness: options.timeliness,
-  };
+      // Map known CLI options
+      const optionMap: Record<string, string | undefined> = {
+        completeness: options.completeness,
+        accuracy: options.accuracy,
+        clarity: options.clarity,
+        timeliness: options.timeliness,
+      };
 
-  for (const name of criteriaNames) {
-    const val = optionMap[name];
-    if (val === undefined) {
-      console.error(`Missing score for criterion: ${name}. Use --${name} <0-1>`);
-      process.exit(1);
+      for (const name of criteriaNames) {
+        const val = optionMap[name];
+        if (val === undefined) {
+          fail(`Missing score for criterion: ${name}. Use --${name} <0-1>`);
+        }
+        const num = parseFloat(val);
+        if (isNaN(num) || num < 0 || num > 1) {
+          fail(`Invalid score for ${name}: must be 0.0-1.0`);
+        }
+        scores[name] = num;
+      }
+
+      const evaluatorDid = await getAgentDid(root);
+      const now = new Date();
+      const { weightedScore, signals } = evaluateContract(fm, scores, evaluatorDid, now);
+
+      // A delegate profile that exists but cannot be read must not be mistaken for a
+      // missing one: stop before the contract is marked evaluated and the signals are lost.
+      const profilePath = `${REPUTATION_DIR}/${fm.delegateSlug}.md`;
+      const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
+        (file) => file.path === profilePath
+      );
+      if (unreadable) throw new UnreadableFileError(unreadable.path, unreadable.reason);
+
+      // Update contract
+      fm.status = "evaluated";
+      fm.evaluation.result = scores;
+
+      await putContract(store, slug, { frontmatter: fm, body: contract.body });
+
+      // Apply signals to delegate's reputation profile, in the session that marks the contract
+      // evaluated: one evaluation, one signal
+      const delegateSlug = fm.delegateSlug;
+      const existing = await store.reputation.get(delegateSlug);
+      if (existing) {
+        for (const signal of signals) {
+          await store.reputation.addSignal(delegateSlug, signal, { now });
+        }
+      }
+      return { fm, weightedScore, signals, delegateSlug, repUpdated: Boolean(existing) };
     }
-    const num = parseFloat(val);
-    if (isNaN(num) || num < 0 || num > 1) {
-      console.error(`Invalid score for ${name}: must be 0.0-1.0`);
-      process.exit(1);
-    }
-    scores[name] = num;
-  }
-
-  const evaluatorDid = await getAgentDid(root);
-  const now = new Date();
-  const { weightedScore, signals } = evaluateContract(fm, scores, evaluatorDid, now);
-
-  // A delegate profile that exists but cannot be read must not be mistaken for a
-  // missing one: stop before the contract is marked evaluated and the signals are lost.
-  const profilePath = `${REPUTATION_DIR}/${fm.delegateSlug}.md`;
-  const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
-    (file) => file.path === profilePath
   );
-  if (unreadable) throw new UnreadableFileError(unreadable.path, unreadable.reason);
-
-  // Update contract
-  fm.status = "evaluated";
-  fm.evaluation.result = scores;
-
-  await saveContract(root, slug, contract);
 
   console.log(`Evaluated contracts/${slug}.md — weighted score: ${weightedScore}`);
   console.log("");
-
-  // Apply signals to delegate's reputation profile through SocietyStore
-  const delegateSlug = fm.delegateSlug;
-  const repUpdated = await withWorkspaceStore(
-    root,
-    async (store) => {
-      const existing = await store.reputation.get(delegateSlug);
-      if (!existing) return false;
-      for (const signal of signals) {
-        await store.reputation.addSignal(delegateSlug, signal, { now });
-      }
-      return true;
-    },
-    { mutate: true, sections: ["reputation"] }
-  );
 
   if (repUpdated) {
     console.log(`Updated reputation/${delegateSlug}.md — reliability: ${weightedScore}`);

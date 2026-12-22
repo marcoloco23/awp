@@ -458,6 +458,56 @@ describe("CLI E2E — contract", () => {
     expect(s.code).toBe(0);
     expect(s.stdout).toContain("research");
   });
+
+  it("create refuses an existing contract, so one contract is evaluated once", async () => {
+    const signal = [
+      "reputation", "signal", "bot",
+      "--dimension", "reliability", "--score", "0.5",
+      "--agent-did", "did:awp:bot", "--agent-name", "Bot",
+    ];
+    const create = (description: string) => [
+      "contract", "create", "job",
+      "--delegate", "did:awp:bot", "--delegate-slug", "bot", "--description", description,
+    ];
+    const evaluate = [
+      "contract", "evaluate", "job",
+      "--completeness", "1", "--accuracy", "1", "--clarity", "1", "--timeliness", "1",
+    ];
+    expect((await runCli(signal, WS)).code).toBe(0);
+    expect((await runCli(create("first"), WS)).code).toBe(0);
+    expect((await runCli(evaluate, WS)).code).toBe(0);
+
+    const again = await runCli(create("second"), WS);
+    expect(again.code).toBe(1);
+    expect(errorLines(again.stderr)).toEqual(['Error: Contract "job" already exists.']);
+    expect(again.stdout).not.toContain("Created");
+
+    const contract = parseDocument(await readFile(join(WS, "contracts", "job.md"), "utf-8")).data;
+    expect(contract.status).toBe("evaluated");
+    expect((contract.task as { description: string }).description).toBe("first");
+    expect((await runCli(evaluate, WS)).code).toBe(1);
+    const profile = parseDocument(await readFile(join(WS, "reputation", "bot.md"), "utf-8")).data;
+    expect(profile.signals).toHaveLength(2);
+  });
+
+  it("create refuses a contract file that cannot be read", async () => {
+    await mkdir(join(WS, "contracts"), { recursive: true });
+    const broken = "---\nawp: [unclosed\n---\nmine\n";
+    await writeFile(join(WS, "contracts", "job.md"), broken);
+
+    const r = await runCli(
+      [
+        "contract", "create", "job",
+        "--delegate", "did:awp:bot", "--delegate-slug", "bot", "--description", "x",
+      ],
+      WS,
+    );
+    expect(r.code).toBe(1);
+    expect(errorLines(r.stderr)).toEqual([
+      "Error: contracts/job.md already exists but is not a readable contract.",
+    ]);
+    expect(await readFile(join(WS, "contracts", "job.md"), "utf-8")).toBe(broken);
+  });
 });
 
 describe("CLI E2E — project + task", () => {
@@ -602,6 +652,21 @@ describe("CLI E2E — swarm", () => {
 describe("CLI E2E — org", () => {
   beforeEach(async () => {
     await runCli(["init", "."], WS);
+  });
+
+  it("org create adds the child to a parent whose file has no children field", async () => {
+    expect((await runCli(["org", "create", "acme", "--kind", "org"], WS)).code).toBe(0);
+    const parentPath = join(WS, "organizations", "acme.md");
+    const raw = await readFile(parentPath, "utf-8");
+    expect(raw).toContain("children: []\n");
+    await writeFile(parentPath, raw.replace("children: []\n", ""));
+
+    const r = await runCli(["org", "create", "eng", "--parent", "acme"], WS);
+    expect(errorLines(r.stderr)).toEqual([]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("Created organizations/eng.md");
+    await access(join(WS, "organizations", "eng.md"));
+    expect(parseDocument(await readFile(parentPath, "utf-8")).data.children).toEqual(["org:eng"]);
   });
 
   it("org create + show + tree + validate", async () => {

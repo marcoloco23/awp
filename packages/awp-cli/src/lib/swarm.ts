@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { SWARMS_DIR } from "@agent-workspace/core";
 import type { SwarmFrontmatter, WorkspaceFile } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -61,26 +61,19 @@ export async function listSwarms(
 }
 
 /**
- * Persist a swarm through `SocietyStore`.
+ * Save a swarm in an open store session (see `mutateWorkspace`).
  */
-export async function saveSwarm(
-  workspaceRoot: string,
+export async function putSwarm(
+  store: SocietyStore,
   slug: string,
   file: Pick<WorkspaceFile<SwarmFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      await store.swarms.upsert({
-        slug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        updatedAt: now,
-      });
-    },
-    { mutate: true, sections: ["swarms"] }
-  );
+  await store.swarms.upsert({
+    slug,
+    frontmatter: file.frontmatter,
+    body: file.body,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /**
