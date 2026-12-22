@@ -18,6 +18,7 @@ import {
   type PgQueryResult,
 } from "./postgres-store.js";
 import { SqliteStore } from "./sqlite-store.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -41,6 +42,9 @@ import type {
 class InMemoryPgPool implements PgPoolLike {
   readonly db: DatabaseSync;
   readonly executedSql: string[] = [];
+
+  /** Test hook invoked before each statement, to interleave a concurrent writer. */
+  onQuery?: (sql: string) => void;
 
   constructor() {
     this.db = new DatabaseSync(":memory:");
@@ -82,8 +86,12 @@ class InMemoryPgPool implements PgPoolLike {
     text: string,
     values?: unknown[]
   ): PgQueryResult<T> {
+    this.onQuery?.(text.trim());
     this.executedSql.push(text.trim());
     const translated = this.translateSql(text).trim();
+
+    // One SQLite connection needs no cross-connection append lock
+    if (/pg_advisory_xact_lock/i.test(translated)) return { rows: [], rowCount: 0 };
 
     if (/^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(translated)) {
       this.db.exec(translated);
@@ -534,6 +542,34 @@ function runSocietyStoreContractSuite(
         });
         expect(decided?.status).toBe("approved");
         expect(decided?.toolArgs).toEqual({ name: "SubAgent", orgCell: "org:research-cell" });
+        await expect(
+          h.store.approvals.decide("appr-1", { status: "denied", decisionBy: "did:awp:human-owner" })
+        ).rejects.toBeInstanceOf(ApprovalAlreadyDecidedError);
+
+        // An approved record is consumed exactly once; anything else is not consumable
+        await h.store.approvals.create({ ...approval, id: "appr-2" });
+        expect(
+          await h.store.approvals.consume("appr-2", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        expect(
+          await h.store.approvals.consume("appr-missing", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        const consumed = await h.store.approvals.consume("appr-1", {
+          consumedBy: "did:awp:agent-a",
+          consumedAt: "2026-06-01T00:06:00.000Z",
+        });
+        expect(consumed).toMatchObject({
+          status: "consumed",
+          decisionBy: "did:awp:human-owner",
+          consumedBy: "did:awp:agent-a",
+          consumedAt: "2026-06-01T00:06:00.000Z",
+        });
+        expect(await h.store.approvals.get("appr-1")).toEqual(consumed);
+        expect(
+          await h.store.approvals.consume("appr-1", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        expect(await h.store.approvals.list({ status: "approved" })).toHaveLength(0);
+        expect(await h.store.approvals.list({ status: "consumed" })).toHaveLength(1);
 
         // Projects, tasks, swarms, societies, experiments
         const project: ProjectRecord = {
@@ -975,6 +1011,109 @@ runSocietyStoreContractSuite("PostgresStore (pg SQL + tx)", async () => {
       await store.close();
     },
   };
+});
+
+describe("SqliteStore approval consumption under concurrency", () => {
+  it("lets exactly one of many concurrent consumers use an approved record", async () => {
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      await store.approvals.create({
+        id: "appr-race",
+        actorDid: "did:awp:agent-a",
+        capability: "payments.wire",
+        toolName: "wire_money",
+        toolArgs: { amount: 100 },
+        irreversible: true,
+        approver: "did:awp:human-owner",
+        escalationPath: ["did:awp:human-owner"],
+        status: "pending",
+        createdAt: "2026-06-01T00:00:00.000Z",
+      });
+      await store.approvals.decide("appr-race", {
+        status: "approved",
+        decisionBy: "did:awp:human-owner",
+      });
+
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          store.approvals.consume("appr-race", { consumedBy: "did:awp:agent-a" })
+        )
+      );
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect((await store.approvals.get("appr-race"))?.status).toBe("consumed");
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("approval decisions that lose a race", () => {
+  const pending: ApprovalRecord = {
+    id: "appr-late",
+    actorDid: "did:awp:agent-a",
+    capability: "payments.wire",
+    toolName: "wire_money",
+    toolArgs: { amount: 100 },
+    irreversible: true,
+    approver: "did:awp:human-owner",
+    escalationPath: ["did:awp:human-owner"],
+    status: "pending",
+    createdAt: "2026-06-01T00:00:00.000Z",
+  };
+  const consumedJson = JSON.stringify({
+    ...pending,
+    status: "consumed",
+    decisionBy: "did:awp:human-owner",
+    consumedBy: "did:awp:agent-a",
+  });
+  const late = { status: "approved", decisionBy: "did:awp:human-owner" } as const;
+
+  it("SqliteStore: a decision based on a stale pending read cannot overwrite a consumed record", async () => {
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      await store.approvals.create(pending);
+      await store.approvals.decide(pending.id, late);
+      await store.approvals.consume(pending.id, { consumedBy: "did:awp:agent-a" });
+      const realGet = store.approvals.get;
+      let staleReads = 1;
+      store.approvals.get = async (id) => (staleReads-- > 0 ? pending : realGet(id));
+      await expect(store.approvals.decide(pending.id, late)).rejects.toThrow(/already consumed/);
+      await expect(store.approvals.decide(pending.id, late)).rejects.toBeInstanceOf(
+        ApprovalAlreadyDecidedError
+      );
+      expect(await realGet(pending.id)).toMatchObject({
+        status: "consumed",
+        consumedBy: "did:awp:agent-a",
+      });
+      expect(await store.approvals.list({ status: "approved" })).toHaveLength(0);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("PostgresStore: a decision whose record was consumed after its read cannot overwrite it", async () => {
+    const pool = new InMemoryPgPool();
+    const store = new PostgresStore({ pool });
+    await store.initialize();
+    try {
+      await store.approvals.create(pending);
+      // Another writer approves and consumes between this decision's read and its UPDATE
+      pool.onQuery = (sql) => {
+        if (!sql.startsWith("UPDATE awp_approvals")) return;
+        pool.onQuery = undefined;
+        pool.db
+          .prepare("UPDATE awp_approvals SET status = 'consumed', record_json = ? WHERE id = ?")
+          .run(consumedJson, pending.id);
+      };
+      // The single-connection adapter rolls the other writer back with the decision, so
+      // only the refusal is checked here; postgres.integration.test.ts checks the record.
+      await expect(store.approvals.decide(pending.id, late)).rejects.toThrow(/already consumed/);
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 describe("PostgresStore-specific SQL & batch flush guarantees", () => {

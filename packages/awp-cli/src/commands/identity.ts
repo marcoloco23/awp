@@ -1,12 +1,13 @@
-import { writeFile } from "node:fs/promises";
+import { chmod, lstat, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { generateKeyPairSync } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync } from "node:crypto";
 import bs58 from "bs58";
 import { MANIFEST_PATH, type AgentCard } from "@agent-workspace/core";
+import { atomicWriteFile, keyPairFromPrivatePem, type AgentKeyPair } from "@agent-workspace/utils";
 import { loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile, writeWorkspaceFile } from "../lib/frontmatter.js";
-import type { IdentityFrontmatter, SoulFrontmatter } from "@agent-workspace/core";
+import type { IdentityFrontmatter, SoulFrontmatter, WorkspaceFile } from "@agent-workspace/core";
 
 /**
  * Generate a did:key identifier from an Ed25519 public key
@@ -34,41 +35,106 @@ function generateDidKey(): { did: string; publicKeyMultibase: string; privateKey
   return { did, publicKeyMultibase, privateKeyPem };
 }
 
+/**
+ * Derive the did:key of an existing Ed25519 private key
+ */
+async function readExistingKey(keyPath: string): Promise<AgentKeyPair> {
+  const pem = await readFile(keyPath, "utf-8");
+  if (createPrivateKey(pem).asymmetricKeyType !== "ed25519") {
+    throw new Error("Not an Ed25519 key");
+  }
+  return keyPairFromPrivatePem(pem);
+}
+
 export async function identityGenerateCommand(): Promise<void> {
   const root = await requireWorkspaceRoot();
 
   const manifest = await loadManifest(root);
+  const keyPath = join(root, ".awp", "private-key.pem");
+  // lstat, so that a symlink never leads to a file outside the workspace
+  const keyStat = await lstat(keyPath).catch(() => null);
+
+  if (keyStat?.isFile()) {
+    // Older versions wrote the key world-readable
+    try {
+      await chmod(keyPath, 0o600);
+    } catch {
+      // Ignore chmod failures on filesystems that do not support POSIX permissions
+    }
+  }
 
   if (manifest.agent.did) {
     console.log(`Agent already has a DID: ${manifest.agent.did}`);
-    console.log("To regenerate, remove the 'did' field from .awp/workspace.json first.");
+    console.log(
+      "To regenerate, remove the 'did' field from .awp/workspace.json and IDENTITY.md and move .awp/private-key.pem away first."
+    );
     return;
   }
 
-  console.log("Generating Ed25519 key pair...");
-  const { did, publicKeyMultibase, privateKeyPem } = generateDidKey();
+  if (keyStat && !keyStat.isFile()) {
+    console.error("Error: .awp/private-key.pem is a symbolic link or not a regular file.");
+    process.exit(1);
+  }
 
-  // Update manifest
+  let keyPair: Pick<AgentKeyPair, "did" | "publicKeyMultibase" | "privateKeyPem">;
+  if (keyStat) {
+    try {
+      keyPair = await readExistingKey(keyPath);
+    } catch {
+      console.error("Error: .awp/private-key.pem is not a readable Ed25519 private key.");
+      console.error("To generate a new identity, move it away first.");
+      process.exit(1);
+    }
+  } else {
+    console.log("Generating Ed25519 key pair...");
+    keyPair = generateDidKey();
+  }
+  const { did, publicKeyMultibase, privateKeyPem } = keyPair;
+
+  let identityFile: WorkspaceFile<IdentityFrontmatter> | null = null;
+  try {
+    identityFile = await parseWorkspaceFile<IdentityFrontmatter>(join(root, "IDENTITY.md"));
+  } catch {
+    // Reported below, when IDENTITY.md cannot be updated
+  }
+  const identityDid = identityFile?.frontmatter.did;
+  if (identityDid && identityDid !== did) {
+    console.error(`Error: IDENTITY.md already has a different DID: ${identityDid}`);
+    console.error(
+      "Restore its private key to .awp/private-key.pem, or remove the 'did' field from IDENTITY.md first."
+    );
+    process.exit(1);
+  }
+
+  if (keyStat) {
+    console.log("  Kept existing private key .awp/private-key.pem and restored its DID");
+  } else {
+    // Save private key first, so the workspace never records a DID without its key
+    try {
+      await writeFile(keyPath, privateKeyPem, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      console.error("Error: Private key .awp/private-key.pem already exists.");
+      process.exit(1);
+    }
+    console.log(`  Saved private key to .awp/private-key.pem`);
+  }
+
+  // Update manifest (atomically, so a parallel run never reads a half-written one)
   manifest.agent.did = did;
-  await writeFile(join(root, MANIFEST_PATH), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
+  await atomicWriteFile(join(root, MANIFEST_PATH), JSON.stringify(manifest, null, 2) + "\n");
   console.log(`  Updated ${MANIFEST_PATH}`);
 
   // Update IDENTITY.md frontmatter
   try {
-    const identityPath = join(root, "IDENTITY.md");
-    const file = await parseWorkspaceFile<IdentityFrontmatter>(identityPath);
-    file.frontmatter.did = did;
-    file.frontmatter.lastModified = new Date().toISOString();
-    await writeWorkspaceFile(file);
+    if (!identityFile) throw new Error("IDENTITY.md is not readable");
+    identityFile.frontmatter.did = did;
+    identityFile.frontmatter.lastModified = new Date().toISOString();
+    await writeWorkspaceFile(identityFile);
     console.log("  Updated IDENTITY.md");
   } catch {
     console.log("  (Could not update IDENTITY.md — update manually)");
   }
-
-  // Save private key
-  const keyPath = join(root, ".awp", "private-key.pem");
-  await writeFile(keyPath, privateKeyPem, "utf-8");
-  console.log(`  Saved private key to .awp/private-key.pem`);
 
   console.log("");
   console.log(`DID: ${did}`);

@@ -3,11 +3,13 @@ import type { OrgBudgetLine, ReputationSignal, WorkspaceManifest } from "@agent-
 import { assertPathSegment, assertRelativeKey } from "@agent-workspace/utils";
 import { applyReputationSignal, computeBudgetDebit } from "./budget-helpers.js";
 import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AddReputationSignalOptions,
   AgentFilter,
   AgentRecord,
   AgentStatus,
+  ApprovalConsumption,
   ApprovalDecision,
   ApprovalFilter,
   ApprovalRecord,
@@ -83,6 +85,9 @@ export interface PostgresStoreOptions {
   /** Maximum rows per multi-row batch `INSERT` during bulk event flush (default: 500) */
   eventBatchChunkSize?: number;
 }
+
+/** Advisory lock key serializing appends to the hash-chained `awp_events` log. */
+const EVENT_APPEND_LOCK_KEY = 4_157_001;
 
 const PG_MIGRATIONS: Array<{ version: number; statements: string[] }> = [
   {
@@ -1092,7 +1097,7 @@ export class PostgresStore implements SocietyStore {
         const existing = await tx.approvals.get(id);
         if (!existing) return null;
         if (existing.status !== "pending") {
-          throw new Error(`Approval "${id}" is already ${existing.status}`);
+          throw new ApprovalAlreadyDecidedError(id, existing.status);
         }
         const updated: ApprovalRecord = {
           ...existing,
@@ -1100,12 +1105,41 @@ export class PostgresStore implements SocietyStore {
           decisionBy: decision.decisionBy,
           decisionNote: decision.decisionNote,
           decidedAt: decision.decidedAt ?? new Date().toISOString(),
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         };
-        await pgTx.execQuery(
-          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3",
+        // The status guard keeps a concurrent decision that read `pending` before
+        // another one committed from overwriting an approved or consumed record.
+        const res = await pgTx.execQuery(
+          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3 AND status = 'pending'",
           [updated.status, JSON.stringify(updated), id]
         );
+        if ((res.rowCount ?? 0) === 0) {
+          const current = await tx.approvals.get(id);
+          throw new ApprovalAlreadyDecidedError(id, current?.status ?? "decided");
+        }
         return updated;
+      });
+    },
+    consume: async (
+      id: string,
+      consumption: ApprovalConsumption
+    ): Promise<ApprovalRecord | null> => {
+      return this.withTransaction(async (tx) => {
+        const pgTx = tx as PostgresStore;
+        const existing = await tx.approvals.get(id);
+        if (!existing || existing.status !== "approved") return null;
+        const updated: ApprovalRecord = {
+          ...existing,
+          status: "consumed",
+          consumedBy: consumption.consumedBy,
+          consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+        };
+        // The status guard makes a concurrent second consumer update zero rows.
+        const res = await pgTx.execQuery(
+          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3 AND status = 'approved'",
+          [updated.status, JSON.stringify(updated), id]
+        );
+        return (res.rowCount ?? 0) > 0 ? updated : null;
       });
     },
   };
@@ -1394,6 +1428,9 @@ export class PostgresStore implements SocietyStore {
       if (inputs.length === 0) return [];
       return this.withTransaction(async (tx) => {
         const pgTx = tx as PostgresStore;
+        // Serialize appenders until commit. The row lock below is not enough: a
+        // waiting appender would lock the same, by then outdated, latest row.
+        await pgTx.execQuery("SELECT pg_advisory_xact_lock($1)", [EVENT_APPEND_LOCK_KEY]);
         const latestRes = await pgTx.execQuery(
           "SELECT seq, event_hash FROM awp_events ORDER BY seq DESC LIMIT 1 FOR UPDATE"
         );

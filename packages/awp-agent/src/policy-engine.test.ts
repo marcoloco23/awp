@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AWP_VERSION, OGP_VERSION } from "@agent-workspace/core";
 import type { OrganizationFrontmatter } from "@agent-workspace/core";
-import { SqliteStore } from "@agent-workspace/store";
+import { SqliteStore, type ApprovalRecord } from "@agent-workspace/store";
 import { stringifyDocument } from "@agent-workspace/utils";
 import { PolicyEngine } from "./policy-engine.js";
 import { executeToolCall } from "./tools.js";
@@ -806,6 +806,318 @@ describe("PolicyEngine", () => {
       });
       expect(resumed.allowed).toBe(true);
       expect(resumed.outcome).toBe("allow");
+    });
+
+    it("authorizes exactly one execution per approval and records who consumed it", async () => {
+      const did = await seedAgent(store, "treasurer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+
+      const paused = await engine.authorizeToolCall(call);
+      expect(paused.outcome).toBe("require_approval");
+      const approvalId = paused.approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:owner" });
+
+      const first = await engine.authorizeToolCall({ ...call, approvalId });
+      expect(first.allowed).toBe(true);
+      expect(first.approval).toMatchObject({ id: approvalId, status: "consumed" });
+      expect(await store.approvals.get(approvalId)).toMatchObject({
+        status: "consumed",
+        decisionBy: "user:owner",
+        consumedBy: did,
+        consumedAt: currentTime.toISOString(),
+      });
+      const consumedEvents = (await store.events.list()).filter(
+        (e) => e.type === "APPROVAL_CONSUMED"
+      );
+      expect(consumedEvents).toHaveLength(1);
+      expect(consumedEvents[0]).toMatchObject({
+        actorDid: did,
+        timestamp: currentTime.toISOString(),
+        payload: { approvalId, toolName: "wire_money", decisionBy: "user:owner" },
+      });
+
+      // A consumed approval is no approval: the same call needs a new request
+      for (let i = 0; i < 2; i++) {
+        const again = await engine.authorizeToolCall({ ...call, approvalId });
+        expect(again.allowed).toBe(false);
+        expect(again.outcome).toBe("require_approval");
+        expect(again.approval?.status).toBe("pending");
+        expect(again.approval?.id).not.toBe(approvalId);
+      }
+      expect(
+        (await store.events.list()).filter((e) => e.type === "APPROVAL_CONSUMED")
+      ).toHaveLength(1);
+    });
+
+    it("lets only one of two concurrent identical calls pass on a single approval", async () => {
+      const did = await seedAgent(store, "treasurer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:owner" });
+
+      const results = await Promise.all([
+        engine.authorizeToolCall({ ...call, approvalId }),
+        engine.authorizeToolCall({ ...call, approvalId }),
+      ]);
+      expect(results.filter((r) => r.allowed)).toHaveLength(1);
+      expect(results.filter((r) => r.outcome === "require_approval")).toHaveLength(1);
+    });
+
+    it("keeps the approval when its consumption event cannot be written", async () => {
+      const did = await seedAgent(store, "treasurer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:owner" });
+
+      const realAppend = store.events.append;
+      store.events.append = async (input) => {
+        if (input.type === "APPROVAL_CONSUMED") throw new Error("event log unavailable");
+        return realAppend(input);
+      };
+      await expect(engine.authorizeToolCall({ ...call, approvalId })).rejects.toThrow(
+        "event log unavailable"
+      );
+      store.events.append = realAppend;
+      expect((await store.approvals.get(approvalId))?.status).toBe("approved");
+
+      expect((await engine.authorizeToolCall({ ...call, approvalId })).allowed).toBe(true);
+      expect((await store.approvals.get(approvalId))?.status).toBe("consumed");
+      expect(await store.events.list({ type: "APPROVAL_CONSUMED" })).toHaveLength(1);
+    });
+
+    it("does not spend an approval on a call the tool budget refuses", async () => {
+      await store.orgs.upsert({
+        slug: "treasury",
+        frontmatter: makeOrg("treasury", {
+          humanOwner: "user:cfo",
+          budget: { currency: "USD", allocation: { toolCalls: 2 }, consumption: {} },
+        }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "treasurer", { orgId: "org:treasury" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const approved = async (amount: number) => {
+        const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount } };
+        const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+        await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:cfo" });
+        return { ...call, approvalId };
+      };
+
+      const first = await approved(100);
+      expect((await engine.authorizeToolCall(first)).allowed).toBe(true);
+      expect((await store.approvals.get(first.approvalId))?.status).toBe("consumed");
+
+      const second = await approved(200);
+      expect(
+        (await engine.authorizeToolCall({ actorDid: did, toolName: "read_file", toolArgs: {} }))
+          .allowed
+      ).toBe(true);
+      const refused = await engine.authorizeToolCall(second);
+      expect(refused).toMatchObject({ allowed: false, rule: "budget" });
+      expect((await store.approvals.get(second.approvalId))?.status).toBe("approved");
+      expect(await store.events.list({ type: "APPROVAL_CONSUMED" })).toHaveLength(1);
+    });
+
+    it("validates the decider and tolerates records without an escalation path", async () => {
+      const did = await seedAgent(store, "treasurer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const request = async (amount: number) =>
+        (
+          await engine.authorizeToolCall({
+            actorDid: did,
+            toolName: "wire_money",
+            toolArgs: { amount },
+          })
+        ).approval!;
+
+      const first = await request(1);
+      for (const decisionBy of [undefined, "", "   ", 7]) {
+        await expect(
+          engine.decideApproval(first.id, {
+            status: "approved",
+            decisionBy: decisionBy as unknown as string,
+          })
+        ).rejects.toThrow(/decisionBy must be a non-empty string/);
+      }
+      expect((await store.approvals.get(first.id))?.status).toBe("pending");
+      expect(await store.events.list({ type: "APPROVAL_DECISION_REJECTED" })).toHaveLength(0);
+
+      // Surrounding whitespace is ignored on both sides, including for the requester
+      await expect(
+        engine.decideApproval(first.id, { status: "approved", decisionBy: ` ${did} ` })
+      ).rejects.toThrow(/requester cannot decide its own request/);
+      const decided = await engine.decideApproval(first.id, {
+        status: "approved",
+        decisionBy: " user:owner ",
+        decidedVia: "dashboard",
+      });
+      expect(decided).toMatchObject({ decisionBy: "user:owner", decidedVia: "dashboard" });
+      const [event] = await store.events.list({ type: "APPROVAL_DECIDED" });
+      expect(event).toMatchObject({ actorDid: "user:owner", payload: { decidedVia: "dashboard" } });
+
+      // A legacy record without an escalation path refuses outsiders with an event
+      const { escalationPath: _path, ...legacy } = { ...(await request(2)), id: "approval:legacy" };
+      await store.approvals.create(legacy as ApprovalRecord);
+      await expect(
+        engine.decideApproval(legacy.id, { status: "approved", decisionBy: "user:intruder" })
+      ).rejects.toThrow(/not a designated approver/);
+      expect(await store.events.list({ type: "APPROVAL_DECISION_REJECTED" })).toHaveLength(2);
+      expect(
+        (await engine.decideApproval(legacy.id, { status: "denied", decisionBy: "user:owner" }))
+          ?.status
+      ).toBe("denied");
+    });
+
+    it("ignores non-string escalation entries when routing and deciding", async () => {
+      await store.orgs.upsert({
+        slug: "ownerless",
+        frontmatter: makeOrg("ownerless", { humanOwner: undefined as unknown as string }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "drifter", { orgId: "org:ownerless" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const created = (
+        await engine.evaluateActionApproval({
+          actorDid: did,
+          orgId: "org:ownerless",
+          toolName: "wire_money",
+          toolArgs: { amount: 1 },
+        })
+      ).approval!;
+      expect(created.escalationPath).toEqual([created.approver]);
+
+      // Records written before the filter can hold null or blank entries
+      const legacy = {
+        ...created,
+        id: "approval:null-path",
+        escalationPath: [null, "", "user:backup"] as unknown as string[],
+      };
+      await store.approvals.create(legacy);
+      await expect(
+        engine.decideApproval(legacy.id, { status: "approved", decisionBy: "user:intruder" })
+      ).rejects.toThrow(/not a designated approver/);
+      expect(await store.events.list({ type: "APPROVAL_DECISION_REJECTED" })).toHaveLength(1);
+      expect(
+        (await engine.decideApproval(legacy.id, {
+          status: "approved",
+          decisionBy: legacy.approver,
+        }))?.status
+      ).toBe("approved");
+    });
+
+    it("accepts decisions only from the designated approver or escalation path, never the requester", async () => {
+      const now = currentTime.toISOString();
+      await store.orgs.upsert({
+        slug: "acme",
+        frontmatter: makeOrg("acme", {
+          kind: "org",
+          children: ["org:deploy-team"],
+          humanOwner: "user:vp-eng",
+        }),
+        body: "",
+        updatedAt: now,
+      });
+      await store.orgs.upsert({
+        slug: "deploy-team",
+        frontmatter: makeOrg("deploy-team", {
+          kind: "team",
+          parent: "org:acme",
+          humanOwner: "user:team-lead",
+        }),
+        body: "",
+        updatedAt: now,
+      });
+      const did = await seedAgent(store, "deployer", { orgId: "org:deploy-team" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["deploy_service"] } },
+        now: () => currentTime,
+      });
+      const request = (service: string) =>
+        engine.evaluateActionApproval({
+          actorDid: did,
+          orgId: "org:deploy-team",
+          toolName: "deploy_service",
+          toolArgs: { service },
+        });
+
+      const first = (await request("billing-api")).approval!;
+      expect(first.approver).toBe("user:team-lead");
+      expect(first.escalationPath).toEqual(["user:team-lead", "user:vp-eng"]);
+
+      await expect(
+        engine.decideApproval(first.id, { status: "approved", decisionBy: "user:intruder" })
+      ).rejects.toThrow(/not a designated approver/);
+      await expect(
+        engine.decideApproval(first.id, { status: "approved", decisionBy: did })
+      ).rejects.toThrow(/requester cannot decide its own request/);
+      expect((await store.approvals.get(first.id))?.status).toBe("pending");
+      const rejected = (await store.events.list()).filter(
+        (e) => e.type === "APPROVAL_DECISION_REJECTED"
+      );
+      expect(rejected.map((e) => e.actorDid)).toEqual(["user:intruder", did]);
+      expect(rejected[0].payload).toMatchObject({ approvalId: first.id, status: "approved" });
+      expect((await store.events.list()).some((e) => e.type === "APPROVAL_DECIDED")).toBe(false);
+
+      // The designated approver and a later escalation step may both decide
+      expect(
+        (await engine.decideApproval(first.id, {
+          status: "approved",
+          decisionBy: "user:team-lead",
+        }))?.status
+      ).toBe("approved");
+      const second = (await request("auth-core")).approval!;
+      expect(
+        (await engine.decideApproval(second.id, { status: "denied", decisionBy: "user:vp-eng" }))
+          ?.status
+      ).toBe("denied");
+
+      // A requester routed to itself still cannot decide
+      const self = { ...second, id: "approval:self", status: "pending" as const, approver: did };
+      await store.approvals.create({ ...self, escalationPath: [did] });
+      await expect(
+        engine.decideApproval(self.id, { status: "approved", decisionBy: did })
+      ).rejects.toThrow(/requester cannot decide its own request/);
+      expect(await engine.decideApproval("approval:missing", {
+        status: "approved",
+        decisionBy: "user:owner",
+      })).toBeNull();
     });
   });
 

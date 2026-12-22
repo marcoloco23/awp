@@ -3,10 +3,13 @@ import type { ProjectFrontmatter } from "@agent-workspace/core";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToProjectPath,
+  isPathTaken,
   loadProject,
   listProjects,
   saveProject,
   listTasks,
+  describeTask,
   computeProjectCounts,
 } from "../lib/project.js";
 import { getAgentDid } from "../lib/artifact.js";
@@ -26,6 +29,19 @@ export async function projectCreateCommand(
 
   if (!validateSlug(slug)) {
     console.error(`Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens)`);
+    process.exit(1);
+  }
+
+  // Check if project already exists
+  try {
+    await loadProject(root, slug);
+    console.error(`Error: Project "${slug}" already exists.`);
+    process.exit(1);
+  } catch {
+    // Good — doesn't exist yet
+  }
+  if (await isPathTaken(slugToProjectPath(root, slug))) {
+    console.error(`Error: projects/${slug}.md already exists but is not a readable project.`);
     process.exit(1);
   }
 
@@ -143,15 +159,20 @@ export async function projectShowCommand(slug: string): Promise<void> {
     console.log("");
     console.log("Tasks");
     console.log("-----");
+    const warnings: string[] = [];
     for (const t of tasks) {
       const tfm = t.frontmatter;
-      const taskSlug = tfm.id.split("/")[1];
+      const { slug: taskSlug, warning } = describeTask(t);
+      if (warning) warnings.push(warning);
       const assignee = tfm.assigneeSlug ? `@${tfm.assigneeSlug}` : "unassigned";
       const priority =
         tfm.priority === "critical" || tfm.priority === "high"
           ? ` [${tfm.priority.toUpperCase()}]`
           : "";
       console.log(`  ${taskSlug.padEnd(24)} ${tfm.status.padEnd(14)} ${assignee}${priority}`);
+    }
+    for (const w of warnings) {
+      console.log(`  [WARN] ${w}`);
     }
   }
 }

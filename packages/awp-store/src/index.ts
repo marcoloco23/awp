@@ -9,6 +9,7 @@
  * - `MarkdownSnapshotIO` for lossless canonical AWP Markdown+YAML import/export
  */
 
+export { ApprovalAlreadyDecidedError } from "./types.js";
 export type {
   WorkspaceDocRecord,
   OrgRecord,
@@ -44,6 +45,7 @@ export type {
   ApprovalRecord,
   ApprovalFilter,
   ApprovalDecision,
+  ApprovalConsumption,
   ProjectRecord,
   TaskRecord,
   TaskFilter,

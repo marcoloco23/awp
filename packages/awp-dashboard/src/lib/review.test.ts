@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { ApprovalRecord } from "@agent-workspace/store";
-import { reviewGroups } from "./review";
+import { approvalDecider, reviewGroups } from "./review";
 const request: ApprovalRecord = {
   id: "1",
   actorDid: "a",
@@ -33,4 +33,20 @@ it("isolates irreversible requests and different approval contexts", () => {
   ])
     expect(reviewGroups([request, { ...other, ...change }])).toHaveLength(2);
   expect(reviewGroups([request, other].map((r) => ({ ...r, irreversible: true })))).toHaveLength(2);
+});
+it("decides as the designated approver, or the first escalation step that is not the requester", () => {
+  expect(approvalDecider(request)).toBe("owner");
+  expect(approvalDecider({ ...request, approver: "a", escalationPath: ["a", "lead", "owner"] })).toBe(
+    "lead"
+  );
+  expect(approvalDecider({ ...request, approver: " a ", escalationPath: ["a"] })).toBeNull();
+  const { escalationPath: _path, ...legacy } = { ...request, approver: "a" };
+  expect(approvalDecider(legacy as ApprovalRecord)).toBeNull();
+});
+it("skips null and blank escalation entries instead of failing", () => {
+  const path = (escalationPath: unknown[]) =>
+    approvalDecider({ ...request, approver: "a", escalationPath } as ApprovalRecord);
+  expect(path([null, "", "  ", "lead"])).toBe("lead");
+  expect(path([null, undefined, 7])).toBeNull();
+  expect(approvalDecider({ ...request, approver: null, escalationPath: [null] } as never)).toBeNull();
 });

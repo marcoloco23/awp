@@ -6,7 +6,7 @@
  * preserving the existing file-based workspace path when unset.
  */
 
-import { PolicyEngine } from "@agent-workspace/agent";
+import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import {
   withWorkspaceStore,
   type AgentRecord,
@@ -16,6 +16,7 @@ import {
   type ProposalRecord,
   type SocietyStore,
 } from "@agent-workspace/store";
+import { approvalDecider } from "./review";
 
 /** Active persistence backing mode detected by the dashboard. */
 export interface DashboardStoreMode {
@@ -40,6 +41,7 @@ export interface LiveGovernanceOverview {
     approved: number;
     denied: number;
     expired: number;
+    consumed: number;
     items: ApprovalRecord[];
   };
   proposals: {
@@ -89,28 +91,56 @@ export async function readLiveApprovals(
  * Record a human operator's HitL approval decision (`approved` or `denied`)
  * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
  * the SHA-256 hash-chained `EventLog`.
+ *
+ * The dashboard has no login, so it decides on behalf of the request's
+ * designated approver (see `approvalDecider`) unless `decisionBy` names another
+ * member of the approver set, and marks the decision `decidedVia: "dashboard"`.
+ * Throws `ApprovalDecisionError` when the engine refuses the decider or the
+ * request is routed only to its requester.
  */
 export async function decideLiveApproval(
   params: {
     approvalId: string;
     status: "approved" | "denied";
-    decisionBy: string;
+    decisionBy?: string;
     decisionNote?: string;
   },
   storeOverride?: SocietyStore
 ): Promise<ApprovalRecord | null> {
-  return withWorkspaceStore(
+  const outcome = await withWorkspaceStore(
     getWorkspaceRoot(),
     async (store) => {
       const engine = new PolicyEngine({ store });
-      return engine.decideApproval(params.approvalId, {
-        status: params.status,
-        decisionBy: params.decisionBy,
-        decisionNote: params.decisionNote,
-      });
+      try {
+        let decisionBy = params.decisionBy;
+        if (decisionBy === undefined) {
+          const pending = await store.approvals.get(params.approvalId);
+          if (!pending) return { approval: null };
+          const decider = approvalDecider(pending);
+          if (!decider) {
+            throw new ApprovalDecisionError(
+              `Approval "${pending.id}" cannot be decided here: it is routed only to the requesting agent ${pending.actorDid}`
+            );
+          }
+          decisionBy = decider;
+        }
+        const approval = await engine.decideApproval(params.approvalId, {
+          status: params.status,
+          decisionBy,
+          decisionNote: params.decisionNote,
+          decidedVia: "dashboard",
+        });
+        return { approval };
+      } catch (error) {
+        // Rethrown below, after a file-backed session has persisted the refusal event
+        return { error };
+      }
     },
-    { store: storeOverride }
+    // File-backed workspaces only persist sessions opened with `mutate`
+    { store: storeOverride, mutate: true, sections: ["approvals", "events"] }
   );
+  if ("error" in outcome) throw outcome.error;
+  return outcome.approval;
 }
 
 /**
@@ -149,6 +179,7 @@ export async function readLiveGovernanceOverview(
           approved: approvals.filter((a) => a.status === "approved").length,
           denied: approvals.filter((a) => a.status === "denied").length,
           expired: approvals.filter((a) => a.status === "expired").length,
+          consumed: approvals.filter((a) => a.status === "consumed").length,
           items: approvals,
         },
         proposals: {
