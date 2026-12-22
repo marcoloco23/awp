@@ -1114,10 +1114,18 @@ export class SqliteStore implements SocietyStore {
           decisionBy: decision.decisionBy,
           decisionNote: decision.decisionNote,
           decidedAt: decision.decidedAt ?? new Date().toISOString(),
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         };
-        this.requireDb()
-          .prepare("UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ?")
+        // The status guard keeps a decision based on a stale read from overwriting the record.
+        const res = this.requireDb()
+          .prepare(
+            "UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ? AND status = 'pending'"
+          )
           .run(updated.status, JSON.stringify(updated), id);
+        if (Number(res.changes) === 0) {
+          const current = await this.approvals.get(id);
+          throw new Error(`Approval "${id}" is already ${current?.status ?? "decided"}`);
+        }
         return updated;
       });
     },

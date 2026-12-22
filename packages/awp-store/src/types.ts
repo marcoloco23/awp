@@ -534,6 +534,8 @@ export interface ApprovalRecord {
   expiresAt?: string;
   /** ISO 8601 decision timestamp */
   decidedAt?: string;
+  /** Channel the decision arrived through (e.g. `"dashboard"`), when the caller states one */
+  decidedVia?: string;
   /** DID of the agent whose execution used up the approval */
   consumedBy?: string;
   /** ISO 8601 timestamp of the single authorized execution */
@@ -558,6 +560,8 @@ export interface ApprovalDecision {
   decisionBy: string;
   decisionNote?: string;
   decidedAt?: string;
+  /** Channel the decision arrived through (e.g. `"dashboard"`) */
+  decidedVia?: string;
 }
 
 /**

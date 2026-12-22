@@ -84,6 +84,9 @@ export interface PostgresStoreOptions {
   eventBatchChunkSize?: number;
 }
 
+/** Advisory lock key serializing appends to the hash-chained `awp_events` log. */
+const EVENT_APPEND_LOCK_KEY = 4_157_001;
+
 const PG_MIGRATIONS: Array<{ version: number; statements: string[] }> = [
   {
     version: 1,
@@ -1095,11 +1098,18 @@ export class PostgresStore implements SocietyStore {
           decisionBy: decision.decisionBy,
           decisionNote: decision.decisionNote,
           decidedAt: decision.decidedAt ?? new Date().toISOString(),
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         };
-        await pgTx.execQuery(
-          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3",
+        // The status guard keeps a concurrent decision that read `pending` before
+        // another one committed from overwriting an approved or consumed record.
+        const res = await pgTx.execQuery(
+          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3 AND status = 'pending'",
           [updated.status, JSON.stringify(updated), id]
         );
+        if ((res.rowCount ?? 0) === 0) {
+          const current = await tx.approvals.get(id);
+          throw new Error(`Approval "${id}" is already ${current?.status ?? "decided"}`);
+        }
         return updated;
       });
     },
@@ -1404,6 +1414,9 @@ export class PostgresStore implements SocietyStore {
       if (inputs.length === 0) return [];
       return this.withTransaction(async (tx) => {
         const pgTx = tx as PostgresStore;
+        // Serialize appenders until commit. The row lock below is not enough: a
+        // waiting appender would lock the same, by then outdated, latest row.
+        await pgTx.execQuery("SELECT pg_advisory_xact_lock($1)", [EVENT_APPEND_LOCK_KEY]);
         const latestRes = await pgTx.execQuery(
           "SELECT seq, event_hash FROM awp_events ORDER BY seq DESC LIMIT 1 FOR UPDATE"
         );
