@@ -1,0 +1,92 @@
+# Changelog
+
+All notable changes to the `@agent-workspace/*` packages. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions here are package versions; the format version in workspace files is separate ([Versioning](spec/awp-spec.md#13-versioning)).
+
+## 0.11.0 — unreleased
+
+### Upgrade notes
+
+- Node.js 22 or later is required; the packages on npm at 0.9.0 accepted Node.js 18.
+- Upgrade all `@agent-workspace/*` packages together. They now depend on each other as `^0.11.0`, no longer on any version.
+- The format version stays `0.4.0`. Existing workspace files need no migration.
+- `awp init` no longer overwrites. In an existing workspace it adds what is missing and keeps every file that is there.
+- `awp task create`, `awp project create` and `awp contract create` refuse a name that already exists, and a file that exists but cannot be read. `awp contract create` used to replace the contract.
+- New names must match `^[a-z0-9][a-z0-9-]*$` in the MCP tools and agent tools too, not only in the CLI. Existing records with other names can still be read and updated. New sync remote names must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`.
+- `awp validate` exits 1 when a workspace file cannot be loaded: broken YAML, missing required fields, a duplicate id, an unsafe name, a NUL byte or invalid UTF-8. It also checks `swarms/` now. Files without any frontmatter in a record directory only give a warning.
+- A file with a NUL byte or invalid UTF-8 is refused: it is not loaded, and no command writes over it until it is fixed.
+- `awp sync push-signals` needs an existing AWP workspace as its target.
+- An approval allows one execution of the exact call. The same call needs a new approval afterwards.
+- Only the designated approver or a member of the escalation path may decide an approval, never the requesting agent. Code that calls `decideApproval` must pass such a principal in `decisionBy`.
+- Custom `SocietyStore` implementations must add `approvals.consume`.
+
+### Added
+
+- `@agent-workspace/store`: one store interface for all workspace records, backed by SQLite, PostgreSQL or the Markdown workspace files, with a hash-chained event log. The CLI, MCP server, agent runtime and dashboard all use it; set `AWP_STORE_URL` to work on a live database. (#6)
+- A governance policy schema and a policy engine that enforces budgets, message limits, spawn limits, protected files and human approval of irreversible actions. (#8)
+- Shared blackboard channels, Ed25519-signed provenance for artifacts and messages, reporter integrity in reputation, and sampled peer juries for group decisions. (#9)
+- An agent runtime for large fleets: a common provider interface for OpenAI, Anthropic and OpenAI-compatible endpoints, model routing by role, exact cost tracking, a rate-limited scheduler with resumable checkpoints, batch adapters, a replay cache and a simulator that makes no model calls. (#10)
+- `awp run-experiment` runs a YAML experiment config without a UI and writes a manifest, results, events and traces. It comes with verifiable task suites, a red-team attack pack and a Dockerfile. (#11)
+- The MCP server can run over Streamable HTTP and offer a reduced tool set per role (`worker`, `arbiter`, `accountable`, `admin`). (#11)
+- OpenTelemetry traces for workflows, agents, tools and policy decisions, enabled by the `OTEL_*` environment variables. (#11)
+- An approvals page in the dashboard, connected to the policy engine. (#11) Matching requests are grouped, and each decision still applies to one request. (#22)
+- Red-team runs against live models, with a required spend limit in USD that is checked before every call. (#13)
+- A fleet observatory in the dashboard for following a fleet from team to single worker, over recorded or live studies. (#17, #18, #19)
+- `aggregateEvidence` in `@agent-workspace/utils`: combines reports from several sources, counts relayed reports once, drops stale ones and abstains when evidence is weak or conflicting. (#20)
+- An opt-in routing API that keeps an agent's proposal, binds a deterministic choice or waits for a person. (#21)
+- Source weights that are learned from delayed, verified outcomes. (#22)
+- Reproducible fleet studies with recorded data and audit scripts under `examples/experiments/`. (#14, #15, #16, #18, #19, #20, #21, #22)
+
+### Changed
+
+- Experiment checkpoints are stored per task and per cycle, so long runs no longer slow down with every completed task. (#12)
+- A manifesto controls the fleet size: a 100-worker run is no longer capped at 30 workers in enforced mode. (#14)
+- The OpenAI and Anthropic SDKs were upgraded to version 7 and version 1. (#10)
+- Atomic file writes no longer leave a backup copy by default. (#5)
+- `awp init`, `awp identity generate` and the create commands say which files they kept or refused, in one line without a stack trace. (#23, #25)
+- `awp validate`, `awp status` and the MCP status tool list files that could not be loaded, with path and reason. (#25, #26)
+- A swarm without roles is valid. (#26)
+- The dashboard records its decisions on behalf of the designated approver, marks them `decidedVia: "dashboard"` and shows requests it cannot decide. (#24)
+- Published packages no longer contain compiled test files.
+
+### Fixed
+
+- Experiment contracts are written to the agent they are assigned to, and accepting or completing one updates the real file. (#5)
+- Frontmatter is parsed without a shared cache that could carry data from one file into another. (#5)
+- Parallel writers in one process no longer enter the same file lock together. (#5)
+- `awp init` in an existing workspace no longer resets the identity, soul, user and manifest files. `awp identity generate` never replaces a private key and restores the DID of an existing one. (#23)
+- `awp task create` and `awp project create` no longer reset existing items. (#23)
+- `awp task list`, `awp project show` and `awp status` no longer crash on malformed task ids. (#23)
+- Approval decisions made in the dashboard are saved in workspaces without a database. (#24)
+- A late decision can no longer overwrite an approval that is already decided or used, and parallel event writes on PostgreSQL no longer fail. (#24)
+- On a case-insensitive filesystem, a new record no longer replaces one whose name differs only in case. (#25)
+- A file that cannot be read is no longer treated as missing and overwritten by the next write, agent document write or sync pull. (#26)
+- Frontmatter after a byte order mark or blank lines is recognised, and text between two rules that is not a YAML mapping is kept as text. (#26)
+- CLI commands that change a Markdown workspace load, check and save under one lock, so parallel `awp` processes no longer overwrite each other's changes silently. (#28)
+- A contract is evaluated once, even when several processes try at the same time. (#28)
+
+### Security
+
+- Slugs, ids and remote names can no longer point outside their folder. Before, MCP tools, agent tools and sync could write files outside the workspace or replace `IDENTITY.md`. (#25)
+- An approval can no longer be reused, and an agent can no longer approve its own request. (#24)
+- `.awp/private-key.pem` is created with mode 0600, and the mode of an existing key is corrected when `awp identity generate` runs. (#23)
+- Agent document tools can no longer write under `.awp/` or `.git/`. (#26)
+
+<!-- Remove this block if PR #27 is not part of the release; otherwise move its items into the groups above. -->
+
+### Pending PR #27
+
+- Changed: a changing session on a live database (`AWP_STORE_URL`) is one transaction, so parallel sessions no longer lose updates and a failed session leaves nothing behind.
+- Changed: a changing session on a Markdown workspace writes only the files of records it changed. If one of those files was edited on disk in the meantime, the session fails and writes nothing.
+- Changed: `awp sync` takes the workspace lock while it writes.
+- Fixed: waiting processes get the workspace lock in order of arrival. The lock of a running process on the same machine is never broken because of its age.
+- Fixed: opening a SQLite store while another process writes no longer fails with `database is locked`.
+- Upgrade note: stop all processes of older versions before upgrading, because old and new versions do not share the lock safely.
+- Upgrade note: the lock identifies the machine by a random id stored in `~/.config/awp/machine-id` (`%APPDATA%\awp\machine-id` on Windows).
+
+## 0.10.0
+
+Version set on 2026-02-01. Only `@agent-workspace/sync` was published to npm as 0.10.0; the other packages stayed at 0.9.0.
+
+- Added statistical comparison of experiments (Welch's t-test, Mann-Whitney U) and detection of artifact spam, self-promotion and coalition capture.
+- Added MCP tools to pull and push reputation signals, and a dashboard page for sync remotes and conflicts.
+- Added the Organization Protocol (OGP): nested organizations with an accountable agent, capabilities, budgets and escalation paths, in the CLI, the MCP server and the dashboard. (#3)
