@@ -5,7 +5,7 @@ import { inspectWorkspace } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
 import { listContracts } from "../lib/contract.js";
-import { listProjects, listTasks } from "../lib/project.js";
+import { listProjects, listTasks, describeTask } from "../lib/project.js";
 
 /** Structured status data for JSON output */
 interface StatusData {
@@ -96,15 +96,18 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
   }
 
   // --- Collect Active Tasks ---
+  const taskIdWarnings: string[] = [];
   for (const p of activeProjects) {
     const pSlug = p.frontmatter.id.replace("project:", "");
     const tasks = await listTasks(root, pSlug);
     for (const t of tasks) {
       const tfm = t.frontmatter;
+      const { slug: taskSlug, warning } = describeTask(t);
+      if (warning) taskIdWarnings.push(warning);
       if (tfm.status === "in-progress" || tfm.status === "blocked" || tfm.status === "review") {
         statusData.activeTasks.push({
           projectSlug: pSlug,
-          taskSlug: tfm.id.split("/")[1],
+          taskSlug,
           status: tfm.status,
           assigneeSlug: tfm.assigneeSlug,
           deadline: tfm.deadline,
@@ -202,6 +205,8 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
       warnings.push(`Task "${t.taskSlug}" is past deadline`);
     }
   }
+
+  warnings.push(...taskIdWarnings);
 
   statusData.health.warnings = warnings;
   statusData.health.status = warnings.length === 0 ? "healthy" : "warnings";

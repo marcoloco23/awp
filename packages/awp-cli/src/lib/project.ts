@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PROJECTS_DIR } from "@agent-workspace/core";
 import type {
   ProjectFrontmatter,
@@ -9,9 +9,11 @@ import type {
   WorkspaceFile,
 } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
+import { fileExists } from "./workspace.js";
 import { computeDecayedScore } from "./reputation.js";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const TASK_ID_PATTERN = /^task:[a-z0-9][a-z0-9-]*\/([a-z0-9][a-z0-9-]*)$/;
 
 /**
  * Validate a slug.
@@ -43,6 +45,15 @@ export function slugToTaskPath(
   taskSlug: string
 ): string {
   return join(workspaceRoot, PROJECTS_DIR, projectSlug, "tasks", `${taskSlug}.md`);
+}
+
+/**
+ * Check for a file that saving a new item would replace, although the store does not list it:
+ * one its import skips (unreadable frontmatter, plain Markdown) or, on a case-insensitive
+ * filesystem, one whose name differs only in case. With AWP_STORE_URL, items are not files.
+ */
+export async function isPathTaken(path: string): Promise<boolean> {
+  return !process.env.AWP_STORE_URL && (await fileExists(path));
 }
 
 /**
@@ -148,6 +159,20 @@ export async function listTasks(
     body: rec.body,
     filePath: slugToTaskPath(workspaceRoot, projectSlug, rec.taskSlug),
   }));
+}
+
+/**
+ * Get a task's slug from its id, or from its file name (with a warning) if the id is malformed.
+ */
+export function describeTask(task: WorkspaceFile<TaskFrontmatter>): {
+  slug: string;
+  warning?: string;
+} {
+  const { id } = task.frontmatter;
+  const match = TASK_ID_PATTERN.exec(id);
+  if (match) return { slug: match[1] };
+  const slug = basename(task.filePath, ".md");
+  return { slug, warning: `Task "${slug}" has invalid id "${id}"` };
 }
 
 /**

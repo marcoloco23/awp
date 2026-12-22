@@ -11,10 +11,13 @@ import {
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToTaskPath,
+  isPathTaken,
   loadProject,
   saveProject,
   loadTask,
   listTasks,
+  describeTask,
   saveTask,
   computeProjectCounts,
   checkReputationGates,
@@ -51,6 +54,21 @@ export async function taskCreateCommand(
     project = await loadProject(root, projectSlug);
   } catch {
     console.error(`Project not found: ${projectSlug}`);
+    process.exit(1);
+  }
+
+  // Check if task already exists
+  try {
+    await loadTask(root, projectSlug, taskSlug);
+    console.error(`Error: Task "${taskSlug}" already exists in project "${projectSlug}".`);
+    process.exit(1);
+  } catch {
+    // Good — doesn't exist yet
+  }
+  if (await isPathTaken(slugToTaskPath(root, projectSlug, taskSlug))) {
+    console.error(
+      `Error: projects/${projectSlug}/tasks/${taskSlug}.md already exists but is not a readable task.`
+    );
     process.exit(1);
   }
 
@@ -154,14 +172,20 @@ export async function taskListCommand(
   console.log(header);
   console.log("-".repeat(header.length));
 
+  const warnings: string[] = [];
   for (const t of tasks) {
     const tfm = t.frontmatter;
-    const taskSlug = tfm.id.split("/")[1];
+    const { slug: taskSlug, warning } = describeTask(t);
+    if (warning) warnings.push(warning);
     const assignee = tfm.assigneeSlug || "—";
     const deadline = tfm.deadline ? tfm.deadline.split("T")[0] : "—";
     console.log(
       `${taskSlug.padEnd(24)} ${tfm.status.padEnd(14)} ${tfm.priority.padEnd(10)} ${assignee.padEnd(20)} ${deadline}`
     );
+  }
+
+  for (const w of warnings) {
+    console.log(`  [WARN] ${w}`);
   }
 }
 
