@@ -199,6 +199,78 @@ describe("SyncEngine pull/push (local-fs)", () => {
   });
 });
 
+describe("SyncEngine pull with non-slug artifact names (legacy workspaces)", () => {
+  it("imports new files and stashes the conflict instead of aborting midway", async () => {
+    await writeArtifact(wsB, "Remote_Notes", "remote notes", artifactFm("Remote_Notes", 1));
+    await writeArtifact(wsB, "Shared_Doc", "remote shared", artifactFm("Shared_Doc", 3));
+    await writeArtifact(wsB, "zz-last", "remote last", artifactFm("zz-last", 1));
+    await writeArtifact(wsA, "Shared_Doc", "local shared", artifactFm("Shared_Doc", 1));
+
+    await addRemote(wsA, "peer", { url: wsB, transport: "local-fs" });
+    const engine = new SyncEngine(wsA);
+    const result = await engine.pull("peer");
+
+    expect(result.imported.sort()).toEqual(["Remote_Notes", "zz-last"]);
+    expect(result.conflicts).toEqual(["Shared_Doc"]);
+    await access(join(wsA, "artifacts", "Remote_Notes.md"));
+    await access(join(wsA, "artifacts", "zz-last.md"));
+    expect(await readFile(join(wsA, "artifacts", "Shared_Doc.md"), "utf-8")).toContain("local shared");
+    expect(
+      await readFile(join(wsA, ".awp", "sync", "conflicts", "Shared_Doc.remote.md"), "utf-8"),
+    ).toContain("remote shared");
+
+    // A second pull is not stuck: nothing new to import, the conflict is still pending.
+    const again = await engine.pull("peer");
+    expect(again.imported).toEqual([]);
+  });
+});
+
+describe("SyncEngine.pushSignals target check", () => {
+  it("refuses a remote that is not an AWP workspace and creates nothing there", async () => {
+    const now = new Date().toISOString();
+    await writeFile(
+      join(wsA, "reputation", "subj.md"),
+      stringifyDocument("\n# Profile\n", {
+        awp: "1.0.0",
+        rdp: "1.0.0",
+        type: "reputation-profile",
+        id: "reputation:subj",
+        agentDid: "did:awp:subj",
+        agentName: "subj",
+        lastUpdated: now,
+        dimensions: {},
+        signals: [{ source: "did:awp:a", dimension: "reliability", score: 0.9, timestamp: now }],
+      }),
+    );
+    const victim = join(wsB, "not", "a", "workspace");
+    await addRemote(wsA, "vic", { url: victim, transport: "local-fs" });
+
+    await expect(new SyncEngine(wsA).pushSignals("vic")).rejects.toThrow(/Not a valid AWP workspace/);
+    await expect(access(join(wsB, "not"))).rejects.toThrow();
+  });
+
+  it("still pushes signals into a real workspace", async () => {
+    const now = new Date().toISOString();
+    await writeFile(
+      join(wsA, "reputation", "subj.md"),
+      stringifyDocument("\n# Profile\n", {
+        awp: "1.0.0",
+        rdp: "1.0.0",
+        type: "reputation-profile",
+        id: "reputation:subj",
+        agentDid: "did:awp:subj",
+        agentName: "subj",
+        lastUpdated: now,
+        dimensions: {},
+        signals: [{ source: "did:awp:a", dimension: "reliability", score: 0.9, timestamp: now }],
+      }),
+    );
+    await addRemote(wsA, "peer", { url: wsB, transport: "local-fs" });
+    expect(await new SyncEngine(wsA).pushSignals("peer")).toBeGreaterThan(0);
+    expect((await readdir(join(wsB, "reputation"))).some((f) => f.endsWith(".md"))).toBe(true);
+  });
+});
+
 describe("pullArtifacts helper (direct)", () => {
   it("pulls full content via the transport into local workspace", async () => {
     await writeArtifact(wsB, "alpha", "alpha body", artifactFm("alpha"));

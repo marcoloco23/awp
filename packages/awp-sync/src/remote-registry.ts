@@ -30,7 +30,12 @@ export function assertRemoteName(name: string): void {
 async function loadRegistry(workspace: string): Promise<RemoteRegistry> {
   const filePath = join(workspace, SYNC_REMOTES_FILE);
   const data = await loadJsonFile<RemoteRegistry>(filePath);
-  return data ?? { version: 1, remotes: {} };
+  // Null-prototype map: a remote named "constructor" or "toString" must not
+  // resolve to an inherited Object.prototype member.
+  return {
+    version: data?.version ?? 1,
+    remotes: Object.assign(Object.create(null), data?.remotes),
+  };
 }
 
 /** Save the remote registry to a workspace */

@@ -232,6 +232,15 @@ export class SyncEngine {
       throw new Error("Signal push is currently only supported for local-fs transport");
     }
 
+    // Same check artifact push does: the target must be an existing AWP workspace,
+    // otherwise importSignals would create reputation files at an arbitrary path.
+    const transport = createTransport(remote);
+    try {
+      await transport.connect(remote);
+    } finally {
+      await transport.disconnect();
+    }
+
     const syncState = await loadSyncState(this.workspace, remoteName);
     const batch = await exportSignals(this.workspace, syncState.signals.lastSyncedTimestamp);
 

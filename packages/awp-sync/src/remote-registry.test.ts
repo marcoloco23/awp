@@ -131,3 +131,21 @@ describe("remote name validation", () => {
     expect(Object.keys(await listRemotes(testDir))).toHaveLength(5);
   });
 });
+
+describe("remote names that shadow Object.prototype members", () => {
+  it("treats constructor / toString / __proto__ as ordinary, initially absent names", async () => {
+    for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+      expect(await getRemote(testDir, name)).toBeUndefined();
+      await expect(removeRemote(testDir, name)).rejects.toThrow(/not found/);
+      await addRemote(testDir, name, { url: "/tmp/other-workspace", transport: "local-fs" });
+      expect((await getRemote(testDir, name))?.url).toBe("/tmp/other-workspace");
+    }
+    expect(Object.keys(await listRemotes(testDir)).sort()).toEqual([
+      "constructor",
+      "hasOwnProperty",
+      "toString",
+    ]);
+    await removeRemote(testDir, "constructor");
+    expect(await getRemote(testDir, "constructor")).toBeUndefined();
+  });
+});

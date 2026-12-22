@@ -8,7 +8,7 @@
 import { readFile, readdir, unlink, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { SYNC_CONFLICTS_DIR, ARTIFACTS_DIR } from "@agent-workspace/core";
-import { assertSlug, atomicWriteFile, safeWriteJson, loadJsonFile } from "@agent-workspace/utils";
+import { assertPathSegment, atomicWriteFile, safeWriteJson, loadJsonFile } from "@agent-workspace/utils";
 import type { ConflictDescriptor } from "./types.js";
 
 /**
@@ -24,7 +24,7 @@ export async function stashConflict(
   strategy: string,
   reason: string
 ): Promise<ConflictDescriptor> {
-  assertSlug(slug, "artifact slug");
+  assertPathSegment(slug, "artifact slug");
   const conflictsDir = join(workspace, SYNC_CONFLICTS_DIR);
   await mkdir(conflictsDir, { recursive: true });
 
@@ -83,7 +83,7 @@ export async function resolveConflict(
   slug: string,
   mode: "local" | "remote" | "merged"
 ): Promise<void> {
-  assertSlug(slug, "artifact slug");
+  assertPathSegment(slug, "artifact slug");
   const conflictsDir = join(workspace, SYNC_CONFLICTS_DIR);
   const descriptorPath = join(conflictsDir, `${slug}.conflict.json`);
   const remoteCopyPath = join(conflictsDir, `${slug}.remote.md`);

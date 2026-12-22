@@ -106,7 +106,7 @@ describe("resolveConflict", () => {
 });
 
 describe("conflict slug validation", () => {
-  const unsafeSlugs = ["../escape", "/abs", "a/b", "..", "", "Upper"];
+  const unsafeSlugs = ["../escape", "/abs", "a/b", "a\\b", "..", ".", ""];
 
   it("resolveConflict rejects unsafe slugs without reading or writing outside", async () => {
     // Nest the workspace so the traversal target stays inside testDir, then plant a
@@ -138,5 +138,16 @@ describe("conflict slug validation", () => {
     }
     expect(await listConflicts(testDir)).toEqual([]);
     expect(existsSync(join(testDir, ".awp", "escape.remote.md"))).toBe(false);
+  });
+});
+
+describe("conflicts for non-slug artifact names", () => {
+  it("stashes and resolves a legacy name that is a safe path segment", async () => {
+    await writeFile(join(testDir, "artifacts", "Shared_Doc.md"), "LOCAL");
+    await stashConflict(testDir, "Shared_Doc", "origin", 1, 3, "REMOTE", "additive", "r");
+    expect((await listConflicts(testDir)).map((c) => c.artifact)).toEqual(["Shared_Doc"]);
+    await resolveConflict(testDir, "Shared_Doc", "remote");
+    expect(await readFile(join(testDir, "artifacts", "Shared_Doc.md"), "utf-8")).toBe("REMOTE");
+    expect(await listConflicts(testDir)).toEqual([]);
   });
 });
