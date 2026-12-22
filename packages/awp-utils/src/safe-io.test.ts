@@ -1,9 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, readFile, writeFile, readdir, rm, mkdir } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, writeFile, readdir, rm, mkdir, utimes } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { atomicWriteFile, withFileLock, safeWriteJson, loadJsonFile } from "./safe-io.js";
+import { hostname, tmpdir } from "node:os";
+import { createInterface } from "node:readline";
+import {
+  atomicWriteFile,
+  withFileLock,
+  withStoreLock,
+  safeWriteJson,
+  loadJsonFile,
+} from "./safe-io.js";
 
 let testDir: string;
 
@@ -248,24 +257,307 @@ describe("withFileLock", () => {
     expect(result).toBe("recovered");
   });
 
-  it("detects stale locks by age", async () => {
+  it("does not run the callback again when it fails with EEXIST", async () => {
+    const filePath = join(testDir, "data.md");
+    let runs = 0;
+    await expect(
+      withFileLock(filePath, async () => {
+        runs++;
+        throw Object.assign(new Error("file exists"), { code: "EEXIST" });
+      })
+    ).rejects.toThrow("file exists");
+    expect(runs).toBe(1);
+    expect(existsSync(`${filePath}.lock`)).toBe(false);
+  });
+
+  it("never breaks a live holder on this host, however old its lock is", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const old = new Date(Date.now() - 2_000_000).toISOString();
+
+    for (const host of [hostname(), undefined]) {
+      await writeFile(
+        lockPath,
+        JSON.stringify({ pid: process.pid, host, createdAt: old }),
+        "utf-8"
+      );
+      await expect(
+        withFileLock(filePath, async () => {}, { timeout: 200, staleThreshold: 1 })
+      ).rejects.toThrow(/timeout/i);
+      expect(existsSync(lockPath)).toBe(true);
+    }
+    await rm(lockPath, { force: true });
+  });
+
+  it("waits for a live holder in another process and takes over once it is dead", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+    try {
+      await writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: holder.pid,
+          host: hostname(),
+          createdAt: new Date(Date.now() - 2_000_000).toISOString(),
+        }),
+        "utf-8"
+      );
+      await expect(withFileLock(filePath, async () => {}, { timeout: 300 })).rejects.toThrow(
+        new RegExp(`pid=${holder.pid}`)
+      );
+    } finally {
+      holder.kill("SIGKILL");
+      await once(holder, "exit");
+    }
+    expect(await withFileLock(filePath, async () => "recovered")).toBe("recovered");
+  });
+
+  // Signal 0 to pid 1 is refused with EPERM unless we are root or share its user
+  const mayNotSignalPid1 = ((): boolean => {
+    try {
+      process.kill(1, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "EPERM";
+    }
+  })();
+
+  it.skipIf(!mayNotSignalPid1)("treats a process it may not signal (EPERM) as alive", async () => {
     const filePath = join(testDir, "data.md");
     const lockPath = `${filePath}.lock`;
 
-    // Create a lock from our own PID but with an old timestamp
-    await mkdir(testDir, { recursive: true });
     await writeFile(
       lockPath,
+      JSON.stringify({ pid: 1, host: hostname(), createdAt: new Date().toISOString() }),
+      "utf-8"
+    );
+    await expect(withFileLock(filePath, async () => {}, { timeout: 200 })).rejects.toThrow(
+      /timeout.*pid=1 /i
+    );
+    expect(existsSync(lockPath)).toBe(true);
+    await rm(lockPath, { force: true });
+  });
+
+  it("judges a lock from another host by its age, not by its pid", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const foreign = (ageMs: number) =>
       JSON.stringify({
-        pid: process.pid,
-        createdAt: new Date(Date.now() - 2_000_000).toISOString(),
-      }),
+        pid: 999999999,
+        host: "some-other-host.invalid",
+        createdAt: new Date(Date.now() - ageMs).toISOString(),
+      });
+
+    await writeFile(lockPath, foreign(5_000), "utf-8");
+    await expect(withFileLock(filePath, async () => {}, { timeout: 200 })).rejects.toThrow(
+      /timeout/i
+    );
+
+    await writeFile(lockPath, foreign(31_000), "utf-8");
+    expect(await withFileLock(filePath, async () => "recovered")).toBe("recovered");
+  });
+
+  it("breaks an unreadable lock only once it is old", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+
+    await writeFile(lockPath, "{ not json", "utf-8");
+    await expect(withFileLock(filePath, async () => {}, { timeout: 400 })).rejects.toThrow(
+      /timeout/i
+    );
+
+    const past = new Date(Date.now() - 31_000);
+    await utimes(lockPath, past, past);
+    expect(await withFileLock(filePath, async () => "recovered")).toBe("recovered");
+  });
+
+  it("leaves the stale lock alone while another breaker holds the guard", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const dead = JSON.stringify({ pid: 999999999, createdAt: new Date().toISOString() });
+
+    await writeFile(lockPath, dead, "utf-8");
+    await writeFile(`${lockPath}.break`, "{}", "utf-8");
+    await expect(withFileLock(filePath, async () => {}, { timeout: 200 })).rejects.toThrow(
+      /timeout/i
+    );
+    expect(await readFile(lockPath, "utf-8")).toBe(dead);
+
+    // A guard left behind by a breaker that crashed long ago is cleared
+    const past = new Date(Date.now() - 31_000);
+    await utimes(`${lockPath}.break`, past, past);
+    expect(await withFileLock(filePath, async () => "recovered")).toBe("recovered");
+    expect(existsSync(`${lockPath}.break`)).toBe(false);
+  });
+
+  it("takes a lock soon after it is released, however long it has waited", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    await writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, host: hostname(), createdAt: new Date().toISOString() }),
       "utf-8"
     );
 
-    // Should succeed because the lock is stale (older than 30min default)
-    const result = await withFileLock(filePath, async () => "recovered");
-    expect(result).toBe("recovered");
+    let releasedAt = 0;
+    setTimeout(() => {
+      releasedAt = Date.now();
+      void rm(lockPath);
+    }, 5300);
+    const acquiredAt = await withFileLock(filePath, async () => Date.now());
+
+    // The wait between two tries never grows past ~200 ms
+    expect(acquiredAt - releasedAt).toBeLessThan(400);
+  });
+
+  it("writes a lock file that names pid, host, token and creation time", async () => {
+    const filePath = join(testDir, "data.md");
+    await withFileLock(filePath, async () => {
+      const payload = JSON.parse(await readFile(`${filePath}.lock`, "utf-8"));
+      expect(payload).toEqual({
+        pid: process.pid,
+        host: hostname(),
+        token: expect.any(String),
+        createdAt: expect.any(String),
+      });
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// withFileLock across processes (workers load the built package)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("withFileLock across processes", () => {
+  const distUrl = new URL("../dist/index.js", import.meta.url).href;
+
+  /**
+   * A worker reads one job per stdin line (`<lock target> <start at, epoch ms>`), waits
+   * for the start time, then enters the lock, holds it for `holdMs` and answers with
+   * one line: "ok", "violation" (it met another holder inside) or "refused" (timeout).
+   */
+  const workerSource = `
+    import { createInterface } from "node:readline";
+    import { openSync, closeSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+    const { withFileLock } = await import(${JSON.stringify(distUrl)});
+    const holdMs = Number(process.argv[2]);
+    console.log("ready");
+    for await (const line of createInterface({ input: process.stdin })) {
+      const [target, startAt] = line.split(" ");
+      await new Promise((r) => setTimeout(r, Math.max(0, Number(startAt) - Date.now())));
+      let answer = "ok";
+      try {
+        await withFileLock(target, async () => {
+          try {
+            closeSync(openSync(target + ".inside", "wx"));
+          } catch {
+            answer = "violation";
+            return;
+          }
+          const value = Number(readFileSync(target, "utf-8"));
+          await new Promise((r) => setTimeout(r, holdMs));
+          writeFileSync(target, String(value + 1));
+          rmSync(target + ".inside");
+        });
+      } catch (err) {
+        if (!/File lock timeout/.test(err.message)) throw err;
+        answer = "refused";
+      }
+      console.log(answer);
+    }
+  `;
+
+  interface Worker {
+    ask(job: string): Promise<string>;
+    stop(): void;
+  }
+
+  async function startWorkers(count: number, holdMs: number): Promise<Worker[]> {
+    const script = join(testDir, "lock-worker.mjs");
+    await writeFile(script, workerSource, "utf-8");
+    const workers = Array.from({ length: count }, () => {
+      const child = spawn(process.execPath, [script, String(holdMs)], {
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const nextLine = async (): Promise<string> => {
+        const { value, done } = await lines.next();
+        if (done) throw new Error("lock worker exited early");
+        return value;
+      };
+      return {
+        ready: nextLine(),
+        ask(job: string) {
+          child.stdin.write(`${job}\n`);
+          return nextLine();
+        },
+        stop() {
+          child.kill("SIGKILL");
+        },
+      };
+    });
+    // Jobs start once every worker is up, so start-up time is not time spent waiting for the lock
+    try {
+      await Promise.all(workers.map((w) => w.ready));
+    } catch (err) {
+      workers.forEach((w) => w.stop());
+      throw err;
+    }
+    return workers;
+  }
+
+  it("never yields two holders when 8 processes race to break one dead lock", async () => {
+    const workers = await startWorkers(8, 15);
+    try {
+      for (let round = 0; round < 40; round++) {
+        const target = join(testDir, `race-${round}`);
+        await writeFile(target, "0", "utf-8");
+        await writeFile(
+          `${target}.lock`,
+          JSON.stringify({ pid: 999999999, host: hostname(), createdAt: new Date().toISOString() }),
+          "utf-8"
+        );
+        const job = `${target} ${Date.now() + 30}`;
+        const answers = await Promise.all(workers.map((w) => w.ask(job)));
+        expect(answers, `round ${round}`).toEqual(Array(8).fill("ok"));
+        expect(await readFile(target, "utf-8"), `round ${round}`).toBe("8");
+      }
+    } finally {
+      workers.forEach((w) => w.stop());
+    }
+  });
+
+  it("refuses no writer when 25 processes take the lock 4 times each for 60 ms", async () => {
+    const target = join(testDir, "counter");
+    await writeFile(target, "0", "utf-8");
+    const workers = await startWorkers(25, 60);
+    try {
+      const answers = await Promise.all(
+        workers.map(async (w) => {
+          const mine: string[] = [];
+          for (let i = 0; i < 4; i++) mine.push(await w.ask(`${target} 0`));
+          return mine;
+        })
+      );
+      expect(answers.flat().filter((a) => a !== "ok")).toEqual([]);
+      expect(await readFile(target, "utf-8")).toBe("100");
+    } finally {
+      workers.forEach((w) => w.stop());
+    }
+  });
+});
+
+describe("withStoreLock", () => {
+  it("holds the workspace's .awp/store.sync lock and re-enters in the same chain", async () => {
+    const result = await withStoreLock(testDir, async () => {
+      expect(existsSync(join(testDir, ".awp", "store.sync.lock"))).toBe(true);
+      return withStoreLock(testDir, async () =>
+        withFileLock(join(testDir, ".awp", "store.sync"), async () => "re-entered")
+      );
+    });
+    expect(result).toBe("re-entered");
+    expect(existsSync(join(testDir, ".awp", "store.sync.lock"))).toBe(false);
   });
 });
 

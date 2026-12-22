@@ -21,6 +21,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,7 +38,11 @@ export interface AtomicWriteOptions {
 export interface FileLockOptions {
   /** Lock acquisition timeout in milliseconds (default: 10_000) */
   timeout?: number;
-  /** Age in milliseconds after which a lock is considered stale (default: 1_800_000 = 30min) */
+  /**
+   * Age in milliseconds after which a lock that cannot be tied to a process on this
+   * host (written on another host, or unreadable) is considered stale (default: 30_000).
+   * A lock held by a live process on this host is never stale, however old it is.
+   */
   staleThreshold?: number;
 }
 
@@ -45,6 +50,8 @@ interface LockPayload {
   pid: number;
   createdAt: string;
   token?: string;
+  /** Host the holder runs on; absent in lock files written by older builds */
+  host?: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -64,23 +71,27 @@ const PROCESS_MUTEXES = new Map<string, Promise<void>>();
  */
 const LOCK_CONTEXT = new AsyncLocalStorage<Set<string>>();
 
-/** Grace period (ms) before treating an unreadable lock file as corrupt */
-const CORRUPT_LOCK_GRACE_MS = 250;
+/** Default age (ms) after which a lock from another host, or an unreadable one, is stale */
+const FOREIGN_LOCK_STALE_MS = 30_000;
+
+/** Subdirectory of the workspace root whose `store.sync` lock serializes workspace writes */
+const STORE_LOCK_TARGET = [".awp", "store.sync"] as const;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Check if a process is still alive via signal 0.
+ * Check if a process is still alive via signal 0. A process we may not signal
+ * (EPERM: it belongs to another user) exists, so it counts as alive.
  */
 function isProcessAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -96,6 +107,7 @@ async function readLockPayload(lockPath: string): Promise<LockPayload | null> {
       pid: parsed.pid,
       createdAt: parsed.createdAt,
       token: typeof parsed.token === "string" ? parsed.token : undefined,
+      host: typeof parsed.host === "string" ? parsed.host : undefined,
     };
   } catch {
     return null;
@@ -134,6 +146,97 @@ async function createLockFileAtomically(
     throw err;
   } finally {
     await unlink(tmpPath).catch(() => {});
+  }
+}
+
+/**
+ * Is the lock at `lockPath` stale? On this host only a dead holder makes it stale:
+ * a live holder is never broken, however long it holds. A lock without a host was
+ * written by an older build, which only ever judged by pid, so it is judged the
+ * same way. A lock from another host, or one that cannot be read, is judged by age.
+ */
+async function isLockStale(lockPath: string, staleThreshold: number): Promise<boolean> {
+  let mtimeMs: number;
+  try {
+    mtimeMs = (await stat(lockPath)).mtimeMs;
+  } catch {
+    return false; // Gone already: the next creation attempt decides
+  }
+  const payload = await readLockPayload(lockPath);
+  if (payload && (payload.host === undefined || payload.host === hostname())) {
+    return !isProcessAlive(payload.pid);
+  }
+  const at = payload ? Date.parse(payload.createdAt) : mtimeMs;
+  return !Number.isFinite(at) || Date.now() - at > staleThreshold;
+}
+
+/**
+ * Remove a stale lock. Breakers take turns through a `.break` guard file and judge
+ * the lock again under it, so a lock that a faster breaker already replaced with a
+ * live one is never removed. Returns true when this call removed the lock.
+ */
+async function breakStaleLock(lockPath: string, staleThreshold: number): Promise<boolean> {
+  const guardPath = `${lockPath}.break`;
+  const payload = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() });
+  try {
+    await createLockFileAtomically(guardPath, payload, randomUUID());
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    // Another breaker is at work; clear its guard only if it crashed long ago
+    const info = await stat(guardPath).catch(() => null);
+    if (info && Date.now() - info.mtimeMs > staleThreshold) {
+      await unlink(guardPath).catch(() => {});
+    }
+    return false;
+  }
+  try {
+    if (!(await isLockStale(lockPath, staleThreshold))) return false;
+    await unlink(lockPath).catch(() => {});
+    return true;
+  } finally {
+    await unlink(guardPath).catch(() => {});
+  }
+}
+
+/**
+ * Wait until the lock file can be created for `token`, breaking it only when stale.
+ */
+async function acquireLockFile(
+  lockPath: string,
+  token: string,
+  timeout: number,
+  staleThreshold: number
+): Promise<void> {
+  const startedAt = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    // A fresh payload per attempt: `createdAt` is when the lock was taken, not when the wait began
+    const payload = JSON.stringify(
+      { pid: process.pid, host: hostname(), token, createdAt: new Date().toISOString() },
+      null,
+      2
+    );
+    try {
+      await createLockFileAtomically(lockPath, payload, token);
+      return;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+
+    if (
+      (await isLockStale(lockPath, staleThreshold)) &&
+      (await breakStaleLock(lockPath, staleThreshold))
+    ) {
+      continue;
+    }
+
+    if (Date.now() - startedAt >= timeout) {
+      const lockPayload = await readLockPayload(lockPath);
+      const owner = lockPayload?.pid ? `pid=${lockPayload.pid}` : "unknown";
+      throw new Error(`File lock timeout (${timeout}ms): ${owner} holds ${lockPath}`);
+    }
+
+    // Short, jittered back-off so many waiting processes do not retry in step
+    await new Promise((r) => setTimeout(r, Math.min(200, 5 * attempt) + Math.random() * 5));
   }
 }
 
@@ -236,7 +339,9 @@ export async function atomicWriteFile(
  * - Serializes concurrent same-process coroutines via a per-path Promise mutex queue
  * - Allows genuine nested re-entrant calls within the same async execution chain
  * - Creates the OS lock file atomically with a unique owner token (no empty-file TOCTOU)
- * - Detects stale locks via timestamp age and PID liveness
+ * - Breaks a lock only when its holder is dead (same host), or when a lock from
+ *   another host or an unreadable lock is older than `staleThreshold`
+ * - Breakers take turns and re-check, so racing breakers never yield two holders
  * - Verifies lock ownership before unlinking on release
  */
 export async function withFileLock<T>(
@@ -245,7 +350,7 @@ export async function withFileLock<T>(
   options?: FileLockOptions
 ): Promise<T> {
   const timeout = options?.timeout ?? 10_000;
-  const staleThreshold = options?.staleThreshold ?? 30 * 60 * 1000;
+  const staleThreshold = options?.staleThreshold ?? FOREIGN_LOCK_STALE_MS;
 
   const normalizedPath = resolve(filePath);
   const lockPath = `${normalizedPath}.lock`;
@@ -269,75 +374,38 @@ export async function withFileLock<T>(
 
   try {
     const token = randomUUID();
-    const startedAt = Date.now();
-    let attempt = 0;
+    await acquireLockFile(lockPath, token, timeout, staleThreshold);
 
-    while (Date.now() - startedAt < timeout) {
-      attempt++;
+    const nextContext = new Set(heldInChain);
+    nextContext.add(normalizedPath);
 
-      const payload = JSON.stringify(
-        { pid: process.pid, token, createdAt: new Date().toISOString() },
-        null,
-        2
-      );
-
-      try {
-        await createLockFileAtomically(lockPath, payload, token);
-
-        const nextContext = new Set(heldInChain);
-        nextContext.add(normalizedPath);
-
-        try {
-          return await LOCK_CONTEXT.run(nextContext, fn);
-        } finally {
-          await releaseLockFile(lockPath, token);
-        }
-      } catch (err: unknown) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw err;
-
-        // Lock file exists — check if stale or owned by a dead process
-        const lockPayload = await readLockPayload(lockPath);
-        if (lockPayload) {
-          const createdAt = Date.parse(lockPayload.createdAt);
-          const isStale =
-            !Number.isFinite(createdAt) || Date.now() - createdAt > staleThreshold;
-          const isAlive = isProcessAlive(lockPayload.pid);
-
-          if (isStale || !isAlive) {
-            await rm(lockPath, { force: true }).catch(() => {});
-            continue;
-          }
-        } else {
-          // Only remove an unreadable/corrupt lock file after a brief grace window
-          try {
-            const info = await stat(lockPath);
-            if (Date.now() - info.mtimeMs >= CORRUPT_LOCK_GRACE_MS) {
-              await rm(lockPath, { force: true }).catch(() => {});
-              continue;
-            }
-          } catch {
-            // Lock disappeared between EEXIST and stat — retry immediately
-            continue;
-          }
-        }
-
-        // Lock is held by a live process — wait with backoff
-        const delay = Math.min(1000, 50 * attempt);
-        await new Promise((r) => setTimeout(r, delay));
-      }
+    try {
+      return await LOCK_CONTEXT.run(nextContext, fn);
+    } finally {
+      await releaseLockFile(lockPath, token);
     }
-
-    // Timeout
-    const lockPayload = await readLockPayload(lockPath);
-    const owner = lockPayload?.pid ? `pid=${lockPayload.pid}` : "unknown";
-    throw new Error(`File lock timeout (${timeout}ms): ${owner} holds ${lockPath}`);
   } finally {
     releaseQueue();
     if (PROCESS_MUTEXES.get(normalizedPath) === chained) {
       PROCESS_MUTEXES.delete(normalizedPath);
     }
   }
+}
+
+/**
+ * Execute a function while holding the workspace store lock (`.awp/store.sync`).
+ *
+ * Every writer of workspace state takes this one lock: store sessions
+ * (`withWorkspaceStore` with `mutate`) and `awp sync` pulls, conflict resolutions
+ * and signal imports. Nested calls in the same async chain re-enter. Take it
+ * before any per-file lock, never after.
+ */
+export function withStoreLock<T>(
+  workspaceRoot: string,
+  fn: () => Promise<T>,
+  options?: FileLockOptions
+): Promise<T> {
+  return withFileLock(join(workspaceRoot, ...STORE_LOCK_TARGET), fn, options);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
