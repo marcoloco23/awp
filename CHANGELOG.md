@@ -8,6 +8,11 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 
 - Node.js 22.13 or later is required, because the store uses the built-in `node:sqlite` module. The packages on npm at 0.9.0 accepted Node.js 18.
 - Upgrade all `@agent-workspace/*` packages together. They now depend on each other as `^0.11.0`, no longer on any version.
+- Upgrade everything that writes to a workspace at the same time. Mixing 0.11 and older versions on one workspace is not safe: in a test with both, two processes sometimes held the lock at once. (#27)
+- AWP stores a random machine id at `~/.config/awp/machine-id` (`$XDG_CONFIG_HOME/awp/machine-id`, or `%APPDATA%\awp\machine-id` on Windows) to recognise lock holders on the same machine. `AWP_MACHINE_ID_FILE` sets another path. Never share this file between containers or machines. (#27)
+- `<lock>.queue/` and `<lock>.break` can appear next to a lock file. If the workspace is in git, add `*.queue/` and `*.break` to its ignore rules. (#27)
+- If two OS users share a workspace, each treats the other's lock as coming from another machine and breaks it after 30 seconds, even if its process is still running. (#27)
+- A command or tool call can now fail with `Cannot update <file>: …` when a file it has to write was edited, removed or created on disk in the meantime. Nothing is written; run it again. (#27)
 - The default models of `@agent-workspace/agent` and `awp experiment` changed, which changes cost and behaviour: OpenAI from `gpt-4o-mini` to `gpt-6-luna`, Anthropic from `claude-sonnet-4-20250514` to `claude-3-5-haiku-latest`. Pass a model to keep the old one. (#10, #14)
 - `@agent-workspace/agent` no longer exports `PRICING`, the price table per provider. Use `MODEL_PRICING`, which is keyed by model. (#10)
 - The format version stays `0.4.0`. Existing workspace files need no migration.
@@ -19,7 +24,7 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `awp sync push-signals` needs an existing AWP workspace as its target.
 - An approval allows one execution of the exact call. The same call needs a new approval afterwards.
 - Only the designated approver or a member of the escalation path may decide an approval, never the requesting agent. Code that calls `decideApproval` must pass such a principal in `decisionBy`.
-- Custom `SocietyStore` implementations must add `approvals.consume`.
+- Custom `SocietyStore` implementations must add `approvals.consume`. Without the optional `withWriteTransaction`, write sessions run in `withTransaction`, which has to prevent lost updates between processes itself. (#24, #27)
 
 ### Added
 
@@ -41,6 +46,8 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 ### Changed
 
 - Experiment checkpoints are stored per task and per cycle, so long runs no longer slow down with every completed task. (#12)
+- Writing commands and tool calls on a Markdown workspace change only the files of the records they changed. Other files keep their content, including YAML comments. (#27)
+- Processes that wait for the workspace lock get it in order of arrival, and a waiter that has died or stopped responding is passed. (#27)
 - A manifesto controls the fleet size: a 100-worker run is no longer capped at 30 workers in enforced mode. (#14)
 - The OpenAI and Anthropic SDKs were upgraded to version 7 and version 1. (#10)
 - Atomic file writes no longer leave a backup copy by default. (#5)
@@ -64,6 +71,11 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - A file that cannot be read is no longer treated as missing and overwritten by the next write, agent document write or sync pull. (#26)
 - Frontmatter after a byte order mark or blank lines is recognised, and text between two rules that is not a YAML mapping is kept as text. (#26)
 - CLI commands that change a Markdown workspace load, check and save under one lock, so parallel `awp` processes no longer overwrite each other's changes silently. (#28)
+- With `AWP_STORE_URL`, a write session, including what it reads first, is one database transaction. Parallel writers no longer lose each other's updates, and a failed session leaves nothing behind. (#27)
+- Edits made on disk while a command runs are much safer: files the command does not change are left alone, and a conflict in a file it has to write is reported as an error. Only an edit in the milliseconds between that check and the write, or to a document outside the root files and `memory/` before the command first uses it, can still be overwritten. (#27)
+- The lock of a running process on the same machine is no longer broken because of its age, and several processes can no longer take over the same abandoned lock. (#27)
+- `awp sync` takes the workspace lock for each write, so it no longer writes while another command or tool call holds the lock. (#27)
+- Opening a SQLite store while another process writes no longer fails right away with `database is locked`. (#27)
 - A contract is evaluated once, even when several processes try at the same time. (#28)
 
 ### Security
@@ -72,18 +84,6 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - An approval can no longer be reused, and an agent can no longer approve its own request. (#24)
 - `.awp/private-key.pem` is created with mode 0600, and the mode of an existing key is corrected when `awp identity generate` runs. (#23)
 - Agent document tools can no longer write under `.awp/` or `.git/`. (#26)
-
-<!-- Remove this block if PR #27 is not part of the release; otherwise move its items into the groups above. -->
-
-### Pending PR #27
-
-- Changed: a changing session on a live database (`AWP_STORE_URL`) is one transaction, so parallel sessions no longer lose updates and a failed session leaves nothing behind.
-- Changed: a changing session on a Markdown workspace writes only the files of records it changed. If one of those files was edited on disk in the meantime, the session fails and writes nothing.
-- Changed: `awp sync` takes the workspace lock while it writes.
-- Fixed: waiting processes get the workspace lock in order of arrival. The lock of a running process on the same machine is never broken because of its age.
-- Fixed: opening a SQLite store while another process writes no longer fails with `database is locked`.
-- Upgrade note: stop all processes of older versions before upgrading, because old and new versions do not share the lock safely.
-- Upgrade note: the lock identifies the machine by a random id stored in `~/.config/awp/machine-id` (`%APPDATA%\awp\machine-id` on Windows).
 
 ## 0.10.0
 
