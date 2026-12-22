@@ -3,6 +3,8 @@ import type { ProjectFrontmatter } from "@agent-workspace/core";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToProjectPath,
+  isPathTaken,
   loadProject,
   listProjects,
   saveProject,
@@ -37,6 +39,10 @@ export async function projectCreateCommand(
     process.exit(1);
   } catch {
     // Good — doesn't exist yet
+  }
+  if (await isPathTaken(slugToProjectPath(root, slug))) {
+    console.error(`Error: projects/${slug}.md already exists but is not a readable project.`);
+    process.exit(1);
   }
 
   const ownerDid = await getAgentDid(root);

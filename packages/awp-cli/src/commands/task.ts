@@ -11,6 +11,8 @@ import {
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToTaskPath,
+  isPathTaken,
   loadProject,
   saveProject,
   loadTask,
@@ -62,6 +64,12 @@ export async function taskCreateCommand(
     process.exit(1);
   } catch {
     // Good — doesn't exist yet
+  }
+  if (await isPathTaken(slugToTaskPath(root, projectSlug, taskSlug))) {
+    console.error(
+      `Error: projects/${projectSlug}/tasks/${taskSlug}.md already exists but is not a readable task.`
+    );
+    process.exit(1);
   }
 
   const now = new Date().toISOString();

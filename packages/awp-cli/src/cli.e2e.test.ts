@@ -438,6 +438,47 @@ describe("CLI E2E — project + task", () => {
     expect(await readFile(projectPath, "utf-8")).toBe(project);
   }, 20_000);
 
+  it("project create and task create refuse to overwrite a file that is not a readable item", async () => {
+    await runCli(["project", "create", "p1"], WS);
+    await runCli(["task", "create", "p1", "t1"], WS);
+    const project = await readFile(join(WS, "projects", "p1.md"), "utf-8");
+    const task = await readFile(join(WS, "projects", "p1", "tasks", "t1.md"), "utf-8");
+    const noStatus = (raw: string) => raw.replace(/^status:.*\n/m, "") + "precious\n";
+    const brokenYaml = '---\ntype: "task"\ntitle: "bad: "x"\n---\nprecious\n';
+
+    const cases: [string, string, string, string[]][] = [
+      ["project", "projects/plan.md", "# My plan\nprecious\n", ["project", "create", "plan"]],
+      ["project", "projects/p2.md", noStatus(project), ["project", "create", "p2"]],
+      ["task", "projects/p1/tasks/t2.md", noStatus(task), ["task", "create", "p1", "t2"]],
+      ["task", "projects/p1/tasks/t3.md", brokenYaml, ["task", "create", "p1", "t3"]],
+    ];
+    for (const [kind, path, content, args] of cases) {
+      await writeFile(join(WS, path), content);
+      const r = await runCli(args, WS);
+      expect(await readFile(join(WS, path), "utf-8")).toBe(content);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(`Error: ${path} already exists but is not a readable ${kind}.`);
+    }
+  }, 20_000);
+
+  it("project create and task create refuse a slug that differs from a file only in case", async (ctx) => {
+    await runCli(["project", "create", "p1"], WS);
+    await runCli(["task", "create", "p1", "t1"], WS);
+    ctx.skip(!existsSync(join(WS, "projects", "P1.md")), "case-sensitive filesystem");
+
+    const projects = join(WS, "projects");
+    const tasks = join(projects, "p1", "tasks");
+    await cp(join(tasks, "t1.md"), join(tasks, "T2.md"));
+    await cp(join(projects, "p1.md"), join(projects, "Research.md"));
+    const task = await readFile(join(tasks, "T2.md"), "utf-8");
+    const project = await readFile(join(projects, "Research.md"), "utf-8");
+
+    expect((await runCli(["task", "create", "p1", "t2"], WS)).code).toBe(1);
+    expect((await runCli(["project", "create", "research"], WS)).code).toBe(1);
+    expect(await readFile(join(tasks, "T2.md"), "utf-8")).toBe(task);
+    expect(await readFile(join(projects, "Research.md"), "utf-8")).toBe(project);
+  }, 20_000);
+
   it("task list, project show and status show a task with a malformed id and flag it", async () => {
     await runCli(["project", "create", "p1", "--title", "P1"], WS);
     await runCli(["task", "create", "p1", "t1"], WS);
