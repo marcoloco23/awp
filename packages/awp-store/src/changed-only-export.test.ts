@@ -1,4 +1,13 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -198,7 +207,9 @@ describe("a mutating Markdown session writes only what it changed", () => {
     // A session that creates a record of that name is refused, not allowed to replace them
     for (const slug of ["broken", "note"]) {
       await expect(mutate((store) => store.artifacts.upsert(artifact(slug)))).rejects.toThrow(
-        new RegExp(`Refusing to overwrite artifacts/${slug}\\.md: the file exists but could not be read`)
+        new RegExp(
+          `Refusing to overwrite artifacts/${slug}\\.md: the file exists but could not be read`
+        )
       );
     }
     expect(await read("artifacts", "broken.md")).toBe(unreadable);
@@ -223,7 +234,9 @@ describe("a mutating Markdown session writes only what it changed", () => {
           }),
         ["societies"]
       )
-    ).rejects.toThrow(/Refusing to overwrite societies\/odd\/society\.json: the file exists but could not be read \(/);
+    ).rejects.toThrow(
+      /Refusing to overwrite societies\/odd\/society\.json: the file exists but could not be read \(/
+    );
     expect(await read("societies", "odd", "society.json")).toBe(incomplete);
   });
 
@@ -292,7 +305,9 @@ describe("sidecar metadata under .awp/store", () => {
         const alpha = await loaded(store, "alpha");
         await store.artifacts.upsert({ ...alpha, scope: "team" });
       })
-    ).rejects.toThrow(/artifact-meta\.json: the file exists but could not be read \(it is not a JSON object/);
+    ).rejects.toThrow(
+      /artifact-meta\.json: the file exists but could not be read \(it is not a JSON object/
+    );
     expect(await readFile(metaPath(), "utf-8")).toBe("{ not json");
     expect(await read("artifacts", "alpha.md")).toBe(handWritten("alpha"));
   });
@@ -323,7 +338,9 @@ describe("collections kept as one file under .awp/store", () => {
     await writeFile(approvalsPath(), "[ not json", "utf-8");
     await expect(
       mutate((store) => store.approvals.create(approval("appr-2")), ["approvals"])
-    ).rejects.toThrow(/approvals\.json: the file exists but could not be read \(it could not be loaded\)/);
+    ).rejects.toThrow(
+      /approvals\.json: the file exists but could not be read \(it could not be loaded\)/
+    );
     expect(await readFile(approvalsPath(), "utf-8")).toBe("[ not json");
   });
 });
@@ -419,10 +436,13 @@ describe("documents the import does not load", () => {
   it("an edit to docs/plan.md during a session that writes it is a conflict", async () => {
     await mutate(document("docs/plan.md", "first"), ["documents"]);
     const onDisk = await read("docs", "plan.md");
-    const session = mutate(async (store) => {
-      await document("docs/plan.md", "second")(store);
-      await writeFile(at("docs", "plan.md"), `${onDisk}edited by hand\n`, "utf-8");
-    }, ["documents"]);
+    const session = mutate(
+      async (store) => {
+        await document("docs/plan.md", "second")(store);
+        await writeFile(at("docs", "plan.md"), `${onDisk}edited by hand\n`, "utf-8");
+      },
+      ["documents"]
+    );
     await expect(session).rejects.toThrow(MarkdownConflictError);
     await expect(session).rejects.toThrow(/docs[\\/]plan\.md: the file was changed on disk/);
     expect(await read("docs", "plan.md")).toBe(`${onDisk}edited by hand\n`);

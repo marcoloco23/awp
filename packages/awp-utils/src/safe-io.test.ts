@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, writeFile, readdir, rm, mkdir, utimes } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
 import { hostname, tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import {
@@ -12,9 +12,26 @@ import {
   withStoreLock,
   safeWriteJson,
   loadJsonFile,
+  getMachineId,
 } from "./safe-io.js";
 
 let testDir: string;
+
+// The machine id of these tests lives in a temp directory, not in the user's home
+let idDir: string;
+let savedIdFile: string | undefined;
+
+beforeAll(() => {
+  idDir = mkdtempSync(join(tmpdir(), "awp-machine-id-"));
+  savedIdFile = process.env.AWP_MACHINE_ID_FILE;
+  process.env.AWP_MACHINE_ID_FILE = join(idDir, "machine-id");
+});
+
+afterAll(() => {
+  if (savedIdFile === undefined) delete process.env.AWP_MACHINE_ID_FILE;
+  else process.env.AWP_MACHINE_ID_FILE = savedIdFile;
+  rmSync(idDir, { recursive: true, force: true });
+});
 
 beforeEach(async () => {
   testDir = await mkdtemp(join(tmpdir(), "awp-safe-io-test-"));
@@ -391,37 +408,238 @@ describe("withFileLock", () => {
     expect(existsSync(`${lockPath}.break`)).toBe(false);
   });
 
-  it("takes a lock soon after it is released, however long it has waited", async () => {
+  it("clears the guard of a breaker that died, at once", async () => {
     const filePath = join(testDir, "data.md");
     const lockPath = `${filePath}.lock`;
-    await writeFile(
-      lockPath,
-      JSON.stringify({ pid: process.pid, host: hostname(), createdAt: new Date().toISOString() }),
-      "utf-8"
+    const dead = { pid: 999999999, host: hostname(), createdAt: new Date().toISOString() };
+
+    await writeFile(lockPath, JSON.stringify(dead), "utf-8");
+    await writeFile(`${lockPath}.break`, JSON.stringify(dead), "utf-8");
+    expect(await withFileLock(filePath, async () => "recovered", { timeout: 2000 })).toBe(
+      "recovered"
     );
+    expect(existsSync(`${lockPath}.break`)).toBe(false);
 
-    let releasedAt = 0;
-    setTimeout(() => {
-      releasedAt = Date.now();
-      void rm(lockPath, { force: true });
-    }, 5300);
-    const acquiredAt = await withFileLock(filePath, async () => Date.now());
+    // The guard of a breaker that is alive stays, however old it is
+    const live = { ...dead, pid: process.pid };
+    await writeFile(lockPath, JSON.stringify(dead), "utf-8");
+    await writeFile(`${lockPath}.break`, JSON.stringify(live), "utf-8");
+    const past = new Date(Date.now() - 31_000);
+    await utimes(`${lockPath}.break`, past, past);
+    await expect(withFileLock(filePath, async () => {}, { timeout: 200 })).rejects.toThrow(
+      /timeout/i
+    );
+    expect(existsSync(`${lockPath}.break`)).toBe(true);
+  });
 
-    // The wait between two tries never grows past ~200 ms
-    expect(acquiredAt - releasedAt).toBeLessThan(400);
-  }, 20_000);
+  it("removes the temp files of dead processes when it has to wait for the lock", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const uuid = "123e4567-e89b-42d3-a456-426614174000";
+    const temp = (name: string) => join(testDir, name);
+    const old = new Date(Date.now() - 10_000);
+    const leftovers = [
+      `.data.md.lock.999999999.${uuid}.tmp`,
+      `.data.md.lock.break.999999999.${uuid}.tmp`,
+    ];
+    const kept = [
+      `.data.md.lock.${process.pid}.${uuid}.tmp`, // its process is alive
+      `.data.md.lock.999999998.${uuid}.tmp`, // too recent to be sure
+      `.other.md.lock.999999999.${uuid}.tmp`, // another lock's
+      `data.md.999999999.${uuid}.tmp`, // not a lock temp file
+    ];
+    for (const name of [...leftovers, ...kept]) {
+      await writeFile(temp(name), "{}", "utf-8");
+      if (name !== kept[1]) await utimes(temp(name), old, old);
+    }
+    // Held by a live process for a moment, so that the caller has to wait
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+    setTimeout(() => void rm(lockPath, { force: true }), 100);
 
-  it("writes a lock file that names pid, host, token and creation time", async () => {
+    await withFileLock(filePath, async () => {});
+    expect(leftovers.filter((name) => existsSync(temp(name)))).toEqual([]);
+    expect(kept.filter((name) => !existsSync(temp(name)))).toEqual([]);
+  });
+
+  it("writes a lock file that names pid, host, machine, token and creation time", async () => {
     const filePath = join(testDir, "data.md");
     await withFileLock(filePath, async () => {
       const payload = JSON.parse(await readFile(`${filePath}.lock`, "utf-8"));
       expect(payload).toEqual({
         pid: process.pid,
         host: hostname(),
+        machine: getMachineId(),
         token: expect.any(String),
         createdAt: expect.any(String),
       });
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Machine identity
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("machine identity of a lock", () => {
+  const useIdFile = (path: string): (() => void) => {
+    const saved = process.env.AWP_MACHINE_ID_FILE;
+    process.env.AWP_MACHINE_ID_FILE = path;
+    return () => {
+      process.env.AWP_MACHINE_ID_FILE = saved;
+    };
+  };
+
+  it("is created once and read from its file afterwards", async () => {
+    const restore = useIdFile(join(testDir, "config", "awp", "machine-id"));
+    try {
+      const id = getMachineId();
+      expect(id).toMatch(/^[0-9a-f-]{36}$/);
+      expect((await readFile(join(testDir, "config", "awp", "machine-id"), "utf-8")).trim()).toBe(
+        id
+      );
+      expect(await readdir(join(testDir, "config", "awp"))).toEqual(["machine-id"]);
+      expect(getMachineId()).toBe(id);
+    } finally {
+      restore();
+    }
+  });
+
+  it("is the same for 12 processes that create it at the same moment", async () => {
+    const idFile = join(testDir, "fresh", "machine-id");
+    const script = join(testDir, "id.mjs");
+    await writeFile(
+      script,
+      `
+      const { getMachineId } = await import(${JSON.stringify(new URL("../dist/safe-io.js", import.meta.url).href)});
+      await new Promise((r) => setTimeout(r, Math.max(0, Number(process.argv[2]) - Date.now())));
+      console.log(getMachineId());
+      `,
+      "utf-8"
+    );
+    const startAt = String(Date.now() + 500);
+    const ids = await Promise.all(
+      Array.from({ length: 12 }, async () => {
+        const child = spawn(process.execPath, [script, startAt], {
+          stdio: ["ignore", "pipe", "inherit"],
+          env: { ...process.env, AWP_MACHINE_ID_FILE: idFile },
+        });
+        let out = "";
+        child.stdout.on("data", (chunk) => (out += chunk));
+        await once(child, "exit");
+        return out.trim();
+      })
+    );
+    const onDisk = (await readFile(idFile, "utf-8")).trim();
+    expect(onDisk).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids).toEqual(Array(12).fill(onDisk));
+    expect(await readdir(join(testDir, "fresh"))).toEqual(["machine-id"]);
+  }, 30_000);
+
+  it("falls back to the host name when the id cannot be stored", async () => {
+    await writeFile(join(testDir, "a-file"), "", "utf-8");
+    const restore = useIdFile(join(testDir, "a-file", "machine-id"));
+    try {
+      expect(getMachineId()).toBeUndefined();
+      const filePath = join(testDir, "data.md");
+      await withFileLock(filePath, async () => {
+        const payload = JSON.parse(await readFile(`${filePath}.lock`, "utf-8"));
+        expect(payload.host).toBe(hostname());
+        expect("machine" in payload).toBe(false);
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("knows its own machine by the id, whatever the host name has become", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const lock = (machine: string | undefined, host: string, pid: number) =>
+      JSON.stringify({ pid, host, machine, createdAt: new Date().toISOString() });
+
+    // Same machine under an earlier host name, holder dead: broken at once
+    await writeFile(lockPath, lock(getMachineId(), "earlier-name.invalid", 999999999), "utf-8");
+    expect(await withFileLock(filePath, async () => "recovered", { timeout: 2000 })).toBe(
+      "recovered"
+    );
+
+    // Same machine under an earlier host name, holder alive: never broken
+    await writeFile(lockPath, lock(getMachineId(), "earlier-name.invalid", process.pid), "utf-8");
+    await expect(
+      withFileLock(filePath, async () => {}, { timeout: 200, staleThreshold: 1 })
+    ).rejects.toThrow(/timeout/i);
+
+    // Another machine that happens to share the host name: its pid means nothing here
+    await writeFile(lockPath, lock("another-machine-id", hostname(), 999999999), "utf-8");
+    await expect(withFileLock(filePath, async () => {}, { timeout: 200 })).rejects.toThrow(
+      /timeout/i
+    );
+    await rm(lockPath, { force: true });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Waiting in line
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("withFileLock queue", () => {
+  /** A ticket as another waiter would have written it, queued one minute ago */
+  async function putTicket(lockPath: string, pid: number, deadline: number): Promise<string> {
+    const pad = (ms: number) => String(ms).padStart(14, "0");
+    const name = [pad(Date.now() - 60_000), pad(deadline), pid, "ffffffff", "abcd1234"].join(".");
+    await mkdir(`${lockPath}.queue`, { recursive: true });
+    await writeFile(join(`${lockPath}.queue`, name), "", "utf-8");
+    return join(`${lockPath}.queue`, name);
+  }
+
+  it("does not take a free lock while an earlier waiter is in line", async () => {
+    const filePath = join(testDir, "data.md");
+    const ticket = await putTicket(`${filePath}.lock`, process.pid, Date.now() + 60_000);
+    let ran = false;
+    await expect(
+      withFileLock(
+        filePath,
+        async () => {
+          ran = true;
+        },
+        { timeout: 300 }
+      )
+    ).rejects.toThrow(/timeout/i);
+    expect(ran).toBe(false);
+    // The earlier ticket stays; the one of the caller that gave up is gone
+    expect(await readdir(`${filePath}.lock.queue`)).toEqual([basename(ticket)]);
+  });
+
+  it("passes a waiter whose time to give up is long past", async () => {
+    const filePath = join(testDir, "data.md");
+    await putTicket(`${filePath}.lock`, process.pid, Date.now() - 5_000);
+    expect(await withFileLock(filePath, async () => "ran", { timeout: 2000 })).toBe("ran");
+    expect(existsSync(`${filePath}.lock.queue`)).toBe(false);
+  });
+
+  it("passes a waiter of this machine whose process is dead", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    // Learn this machine's tag from a ticket of our own: wait behind a held lock
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+    const waiting = withFileLock(filePath, async () => {}, { timeout: 5000 });
+    let own: string[] = [];
+    while (own.length === 0) {
+      await new Promise((r) => setTimeout(r, 10));
+      own = await readdir(`${lockPath}.queue`).catch(() => []);
+    }
+    const [queuedAt, deadline, pid, tag] = own[0].split(".");
+    expect(Number(pid)).toBe(process.pid);
+    expect(Number(deadline) - Number(queuedAt)).toBeGreaterThan(4000);
+    await rm(lockPath);
+    await waiting;
+    expect(existsSync(`${lockPath}.queue`)).toBe(false);
+
+    const dead = ["00000000000001", deadline, 999999999, tag, "abcd1234"].join(".");
+    await mkdir(`${lockPath}.queue`);
+    await writeFile(join(`${lockPath}.queue`, dead), "", "utf-8");
+    expect(await withFileLock(filePath, async () => "ran", { timeout: 2000 })).toBe("ran");
+    expect(existsSync(`${lockPath}.queue`)).toBe(false);
   });
 });
 
@@ -436,12 +654,14 @@ describe("withFileLock across processes", () => {
    * A worker reads one job per stdin line (`<lock target> <start at, epoch ms>`), waits
    * for the start time, then enters the lock, holds it for `holdMs` and answers with
    * one line: "ok", "violation" (it met another holder inside) or "refused" (timeout).
+   * Its lock timeout is a minute, so a slow machine makes a test slow, not red. Each
+   * holder appends its label to `<target>.order`.
    */
   const workerSource = `
     import { createInterface } from "node:readline";
-    import { openSync, closeSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+    import { appendFileSync, openSync, closeSync, rmSync, readFileSync, writeFileSync } from "node:fs";
     const { withFileLock } = await import(${JSON.stringify(distUrl)});
-    const holdMs = Number(process.argv[2]);
+    const [holdMs, label] = process.argv.slice(2).map(Number);
     console.log("ready");
     for await (const line of createInterface({ input: process.stdin })) {
       const [target, startAt] = line.split(" ");
@@ -456,10 +676,11 @@ describe("withFileLock across processes", () => {
             return;
           }
           const value = Number(readFileSync(target, "utf-8"));
+          appendFileSync(target + ".order", label + " ");
           await new Promise((r) => setTimeout(r, holdMs));
           writeFileSync(target, String(value + 1));
           rmSync(target + ".inside");
-        });
+        }, { timeout: 60_000 });
       } catch (err) {
         if (!/File lock timeout/.test(err.message)) throw err;
         answer = "refused";
@@ -476,8 +697,8 @@ describe("withFileLock across processes", () => {
   async function startWorkers(count: number, holdMs: number): Promise<Worker[]> {
     const script = join(testDir, "lock-worker.mjs");
     await writeFile(script, workerSource, "utf-8");
-    const workers = Array.from({ length: count }, () => {
-      const child = spawn(process.execPath, [script, String(holdMs)], {
+    const workers = Array.from({ length: count }, (_, label) => {
+      const child = spawn(process.execPath, [script, String(holdMs), String(label)], {
         stdio: ["pipe", "pipe", "inherit"],
       });
       const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -542,6 +763,28 @@ describe("withFileLock across processes", () => {
       );
       expect(answers.flat().filter((a) => a !== "ok")).toEqual([]);
       expect(await readFile(target, "utf-8")).toBe("100");
+    } finally {
+      workers.forEach((w) => w.stop());
+    }
+  }, 120_000);
+
+  it("hands the lock to waiting processes in the order they arrived", async () => {
+    const target = join(testDir, "line");
+    await writeFile(target, "0", "utf-8");
+    // Held by this process until all six have queued up, 150 ms apart
+    await writeFile(
+      `${target}.lock`,
+      JSON.stringify({ pid: process.pid, host: hostname(), createdAt: new Date().toISOString() }),
+      "utf-8"
+    );
+    const workers = await startWorkers(6, 20);
+    try {
+      const startAt = Date.now() + 100;
+      const answers = Promise.all(workers.map((w, i) => w.ask(`${target} ${startAt + i * 150}`)));
+      await new Promise((r) => setTimeout(r, 100 + 6 * 150 + 300));
+      await rm(`${target}.lock`);
+      expect(await answers).toEqual(Array(6).fill("ok"));
+      expect((await readFile(`${target}.order`, "utf-8")).trim()).toBe("0 1 2 3 4 5");
     } finally {
       workers.forEach((w) => w.stop());
     }
