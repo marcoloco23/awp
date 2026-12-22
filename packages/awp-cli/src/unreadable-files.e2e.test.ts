@@ -1,0 +1,206 @@
+/**
+ * CLI behaviour around files the store cannot read: writes refuse instead of
+ * replacing them, and `validate` / `status` say so.
+ */
+
+import { beforeAll, beforeEach, afterEach, describe, expect, it } from "vitest";
+import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { runCli, CLI_PATH } from "./helpers/cli.js";
+
+const TEMPLATES_DIR = resolve(import.meta.dirname, "..", "..", "..", "templates");
+const BROKEN = '---\ntype: [unclosed\nid: "no end quote\n---\n\nHand-written notes that must survive.\n';
+
+let WS: string;
+
+beforeAll(() => {
+  if (!existsSync(CLI_PATH)) {
+    throw new Error(`CLI not built at ${CLI_PATH}.`);
+  }
+});
+
+beforeEach(async () => {
+  WS = join(await realpath(tmpdir()), `awp-unreadable-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  await mkdir(WS, { recursive: true });
+});
+
+afterEach(async () => {
+  await rm(WS, { recursive: true, force: true });
+});
+
+async function put(rel: string, content: string): Promise<void> {
+  await mkdir(dirname(join(WS, rel)), { recursive: true });
+  await writeFile(join(WS, rel), content);
+}
+
+const today = () => new Date().toISOString().split("T")[0];
+
+describe("CLI — writes never replace a file that could not be read", () => {
+  beforeEach(async () => {
+    await runCli(["init", "."], WS);
+  });
+
+  it("memory log refuses when today's file has broken YAML", async () => {
+    const rel = `memory/${today()}.md`;
+    await put(rel, BROKEN);
+
+    const r = await runCli(["memory", "log", "new entry"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(new RegExp(`^Error: .*${rel}.*could not be read`, "m"));
+    expect(r.stderr).not.toMatch(/^\s+at /m);
+    expect(await readFile(join(WS, rel), "utf-8")).toBe(BROKEN);
+  });
+
+  it("artifact create refuses over an unreadable artifact, and still creates another one", async () => {
+    await put("artifacts/foo.md", BROKEN);
+
+    const r = await runCli(["artifact", "create", "foo", "-t", "Foo"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/^Error: .*artifacts\/foo\.md.*could not be read/m);
+    expect(await readFile(join(WS, "artifacts/foo.md"), "utf-8")).toBe(BROKEN);
+
+    const other = await runCli(["artifact", "create", "bar", "-t", "Bar"], WS);
+    expect(other.code).toBe(0);
+    expect(existsSync(join(WS, "artifacts/bar.md"))).toBe(true);
+    expect(await readFile(join(WS, "artifacts/foo.md"), "utf-8")).toBe(BROKEN);
+  });
+
+  it("task create and project create keep refusing over an unreadable file", async () => {
+    await runCli(["project", "create", "p1", "-t", "P1"], WS);
+    await put("projects/p1/tasks/t1.md", BROKEN);
+    await put("projects/p2.md", BROKEN);
+
+    const task = await runCli(["task", "create", "p1", "t1", "-t", "T1"], WS);
+    expect(task.code).toBe(1);
+    expect(task.stderr).toContain("projects/p1/tasks/t1.md");
+    expect(await readFile(join(WS, "projects/p1/tasks/t1.md"), "utf-8")).toBe(BROKEN);
+
+    const project = await runCli(["project", "create", "p2", "-t", "P2"], WS);
+    expect(project.code).toBe(1);
+    expect(project.stderr).toContain("projects/p2.md");
+    expect(await readFile(join(WS, "projects/p2.md"), "utf-8")).toBe(BROKEN);
+  });
+
+  it("memory log appends to a day file whose frontmatter follows a blank line", async () => {
+    const rel = `memory/${today()}.md`;
+    await put(
+      rel,
+      `\n---\nawp: "1.0.0"\ntype: memory-daily\ndate: ${today()}\nentries:\n  - time: "09:00"\n    content: first entry\n---\n\n# ${today()}\n\n- **09:00** — first entry\n`
+    );
+
+    const r = await runCli(["memory", "log", "second entry"], WS);
+    expect(r.code).toBe(0);
+    const raw = await readFile(join(WS, rel), "utf-8");
+    expect(raw.match(/^---$/gm)).toHaveLength(2);
+    expect(raw).toContain("content: first entry");
+    expect(raw).toContain("content: second entry");
+    expect(raw).toContain("- **09:00** — first entry");
+  });
+});
+
+describe("CLI — validate and status report files that could not be read", () => {
+  beforeEach(async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+  });
+
+  for (const rel of [
+    "artifacts/foo.md",
+    "swarms/hive.md",
+    "contracts/deal.md",
+    "reputation/bob.md",
+    "organizations/acme.md",
+    "projects/p9.md",
+    "projects/p9/tasks/t1.md",
+    "memory/2026-01-01.md",
+    "MEMORY.md",
+  ]) {
+    it(`validate fails with a reason for an unparseable ${rel}`, async () => {
+      await put(rel, BROKEN);
+      const r = await runCli(["validate"], WS);
+      expect(r.stdout).toMatch(new RegExp(`\\[FAIL\\] ${rel.replace(/[.]/g, "\\.")} — .+`));
+      expect(r.stdout).toContain("Validation FAILED");
+      expect(r.stdout).not.toContain("Validation PASSED");
+      expect(r.code).toBe(1);
+
+      const quick = await runCli(["validate", "--quick"], WS);
+      expect(quick.stdout).toMatch(new RegExp(`\\[FAIL\\] ${rel.replace(/[.]/g, "\\.")} — .+`));
+      expect(quick.code).toBe(1);
+    });
+  }
+
+  it("validate fails for a file without frontmatter in a record directory, once", async () => {
+    await put("artifacts/notes.md", "Just notes.\n");
+    const r = await runCli(["validate"], WS);
+    expect(r.stdout.match(/artifacts\/notes\.md/g)).toHaveLength(1);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/notes\.md — not loaded: .*knowledge-artifact/);
+    expect(r.code).toBe(1);
+  });
+
+  it("validate fails for the second of two artifacts with the same id", async () => {
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    await put("artifacts/zzz-copy.md", example);
+    const r = await runCli(["validate"], WS);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/zzz-copy\.md — not loaded: duplicate id/);
+    expect(r.code).toBe(1);
+  });
+
+  it("validate checks swarms/ against the swarm schema", async () => {
+    const created = await runCli(["swarm", "create", "hive", "-n", "Hive", "-g", "Goal"], WS);
+    expect(created.code).toBe(0);
+    const ok = await runCli(["validate"], WS);
+    expect(ok.stdout).toContain("[PASS] swarms/hive.md");
+    expect(ok.code).toBe(0);
+
+    const raw = await readFile(join(WS, "swarms/hive.md"), "utf-8");
+    await put("swarms/hive.md", raw.replace(/^status: .*$/m, "status: not-a-status"));
+    const bad = await runCli(["validate"], WS);
+    expect(bad.stdout).toContain("[FAIL] swarms/hive.md");
+    expect(bad.code).toBe(1);
+  });
+
+  it("an artifact whose frontmatter follows a blank line validates and is listed", async () => {
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    await put("artifacts/example-research.md", `\n${example}`);
+    const r = await runCli(["validate"], WS);
+    expect(r.stdout).toContain("[PASS] artifacts/example-research.md");
+    expect(r.code).toBe(0);
+    expect((await runCli(["artifact", "list"], WS)).stdout).toContain("example-research");
+  });
+
+  it("status health warns with the number of unreadable files", async () => {
+    const healthy = await runCli(["status"], WS);
+    expect(healthy.stdout).not.toMatch(/could not be read/);
+
+    await put("artifacts/foo.md", BROKEN);
+    await put("swarms/hive.md", BROKEN);
+    const r = await runCli(["status"], WS);
+    expect(r.code).toBe(0);
+    expect(r.stdout).not.toContain("All systems nominal");
+    expect(r.stdout).toMatch(/\[WARN\] 2 files could not be read/);
+
+    const json = JSON.parse((await runCli(["status", "--json"], WS)).stdout);
+    expect(json.health.status).toBe("warnings");
+    expect(json.health.warnings.join("\n")).toMatch(/2 files could not be read/);
+  });
+});
+
+describe("CLI — healthy workspaces stay clean", () => {
+  it("init, init --with-examples and templates/clawd validate with nothing skipped", async () => {
+    for (const setup of ["init", "examples", "clawd"]) {
+      const dir = join(WS, setup);
+      await mkdir(dir, { recursive: true });
+      if (setup === "clawd") {
+        await cp(join(TEMPLATES_DIR, "clawd"), dir, { recursive: true });
+      } else {
+        await runCli(["init", ".", ...(setup === "examples" ? ["--with-examples"] : [])], dir);
+      }
+      const r = await runCli(["validate"], dir);
+      expect(r.stdout, setup).not.toMatch(/not loaded|\[FAIL\]/);
+      expect(r.stdout, setup).toContain("Validation PASSED");
+      expect(r.code, setup).toBe(0);
+      expect((await runCli(["status"], dir)).stdout, setup).not.toMatch(/could not be read/);
+    }
+  });
+});

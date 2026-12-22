@@ -6,6 +6,7 @@ import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
 import { listContracts } from "../lib/contract.js";
 import { listProjects, listTasks, describeTask } from "../lib/project.js";
+import { findUnloadableFiles } from "./validate.js";
 
 /** Structured status data for JSON output */
 interface StatusData {
@@ -207,6 +208,16 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
   }
 
   warnings.push(...taskIdWarnings);
+
+  // Files that exist but could not be loaded are missing from everything above
+  const unreadable = await findUnloadableFiles(root);
+  if (unreadable.length > 0) {
+    const count = unreadable.length === 1 ? "1 file" : `${unreadable.length} files`;
+    const paths = unreadable.map((f) => f.path).join(", ");
+    warnings.push(
+      `${count} could not be read and will not be overwritten (${paths}) — run "awp validate" for details`
+    );
+  }
 
   statusData.health.warnings = warnings;
   statusData.health.status = warnings.length === 0 ? "healthy" : "warnings";

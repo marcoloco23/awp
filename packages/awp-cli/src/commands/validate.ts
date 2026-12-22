@@ -8,6 +8,7 @@ import {
   CONTRACTS_DIR,
   PROJECTS_DIR,
   ORGANIZATIONS_DIR,
+  SWARMS_DIR,
 } from "@agent-workspace/core";
 import { SqliteStore, importMarkdown } from "@agent-workspace/store";
 import { loadManifest } from "../lib/workspace.js";
@@ -17,12 +18,14 @@ import { validateFrontmatter, validateManifest } from "../lib/schema.js";
 
 /**
  * Scan a directory for .md files and validate each against its schema.
- * Returns the number of errors found.
+ * Returns the number of errors found. Every path that got a [FAIL] line is added to
+ * `failed`; a file without a frontmatter type is left to the unloadable-files report.
  */
 async function validateDirectory(
   root: string,
   relativeDir: string,
-  _label: string
+  _label: string,
+  failed: Set<string>
 ): Promise<{ errors: number; checked: number }> {
   const dir = join(root, relativeDir);
   let files: string[];
@@ -43,10 +46,7 @@ async function validateDirectory(
       const parsed = await parseWorkspaceFile(join(dir, f));
       const fm = parsed.frontmatter;
 
-      if (!fm.awp || !fm.type) {
-        console.log(`  [SKIP] ${relPath} — no AWP frontmatter`);
-        continue;
-      }
+      if (!fm.type) continue;
 
       checked++;
       const result = await validateFrontmatter(fm.type, fm as unknown as Record<string, unknown>);
@@ -56,9 +56,12 @@ async function validateDirectory(
         console.log(`  [FAIL] ${relPath}`);
         result.errors.forEach((e) => console.log(`         ${e}`));
         errors++;
+        failed.add(relPath);
       }
-    } catch {
-      // Unparseable file — skip
+    } catch (err) {
+      console.log(`  [FAIL] ${relPath} — unreadable: ${firstLine(err)}`);
+      errors++;
+      failed.add(relPath);
     }
   }
 
@@ -69,7 +72,10 @@ async function validateDirectory(
  * Scan nested task directories under projects/.
  * Structure: projects/<slug>/tasks/<task>.md
  */
-async function validateProjectTasks(root: string): Promise<{ errors: number; checked: number }> {
+async function validateProjectTasks(
+  root: string,
+  failed: Set<string>
+): Promise<{ errors: number; checked: number }> {
   const projectsDir = join(root, PROJECTS_DIR);
   let projectDirs: string[];
   try {
@@ -85,7 +91,7 @@ async function validateProjectTasks(root: string): Promise<{ errors: number; che
 
   for (const pDir of projectDirs) {
     const tasksRel = `${PROJECTS_DIR}/${pDir}/tasks`;
-    const result = await validateDirectory(root, tasksRel, "task");
+    const result = await validateDirectory(root, tasksRel, "task", failed);
     totalErrors += result.errors;
     totalChecked += result.checked;
   }
@@ -93,16 +99,24 @@ async function validateProjectTasks(root: string): Promise<{ errors: number; che
   return { errors: totalErrors, checked: totalChecked };
 }
 
+function firstLine(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).split("\n")[0].replace(/:$/, "");
+}
+
 /**
- * Load the workspace the way every command does and return the files that were
- * left out because their name is not a safe path segment.
+ * Load the workspace the way every command does and return the files that exist but
+ * were left out: unparseable frontmatter, a missing or unexpected type, a duplicate
+ * id, a name that is not a safe path segment.
  */
-async function findUnloadableFiles(root: string): Promise<{ path: string; reason: string }[]> {
+export async function findUnloadableFiles(
+  root: string
+): Promise<{ path: string; reason: string }[]> {
   const store = new SqliteStore({ path: ":memory:" });
   await store.initialize();
   try {
     const summary = await importMarkdown(root, store, {
       sections: [
+        "documents",
         "memory",
         "orgs",
         "artifacts",
@@ -126,6 +140,8 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
 
   console.log(`Validating workspace at ${root}...\n`);
   let hasErrors = false;
+  /** Paths that already have a [FAIL] line, so the unloadable-files report adds no second one */
+  const failed = new Set<string>();
 
   // 1. Validate manifest
   try {
@@ -169,9 +185,12 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
         result.errors.forEach((e) => console.log(`         ${e}`));
         hasErrors = true;
       }
-    } catch {
-      console.log(`  [FAIL] ${file} — file not found or unreadable`);
+    } catch (err) {
+      const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+      const why = missing ? "file not found" : `unreadable: ${firstLine(err)}`;
+      console.log(`  [FAIL] ${file} — ${why}`);
       hasErrors = true;
+      failed.add(file);
     }
   }
 
@@ -202,28 +221,32 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
   // 4. Scan content directories (unless --quick)
   if (!options?.quick) {
     // Artifacts
-    const artResult = await validateDirectory(root, ARTIFACTS_DIR, "artifact");
+    const artResult = await validateDirectory(root, ARTIFACTS_DIR, "artifact", failed);
     if (artResult.errors > 0) hasErrors = true;
 
     // Reputation profiles
-    const repResult = await validateDirectory(root, REPUTATION_DIR, "reputation");
+    const repResult = await validateDirectory(root, REPUTATION_DIR, "reputation", failed);
     if (repResult.errors > 0) hasErrors = true;
 
     // Contracts
-    const conResult = await validateDirectory(root, CONTRACTS_DIR, "contract");
+    const conResult = await validateDirectory(root, CONTRACTS_DIR, "contract", failed);
     if (conResult.errors > 0) hasErrors = true;
 
     // Projects
-    const projResult = await validateDirectory(root, PROJECTS_DIR, "project");
+    const projResult = await validateDirectory(root, PROJECTS_DIR, "project", failed);
     if (projResult.errors > 0) hasErrors = true;
 
     // Tasks (nested under project dirs)
-    const taskResult = await validateProjectTasks(root);
+    const taskResult = await validateProjectTasks(root, failed);
     if (taskResult.errors > 0) hasErrors = true;
 
     // Organizations (OGP)
-    const orgResult = await validateDirectory(root, ORGANIZATIONS_DIR, "organization");
+    const orgResult = await validateDirectory(root, ORGANIZATIONS_DIR, "organization", failed);
     if (orgResult.errors > 0) hasErrors = true;
+
+    // Swarms
+    const swarmResult = await validateDirectory(root, SWARMS_DIR, "swarm", failed);
+    if (swarmResult.errors > 0) hasErrors = true;
 
     const totalScanned =
       artResult.checked +
@@ -231,18 +254,21 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
       conResult.checked +
       projResult.checked +
       taskResult.checked +
-      orgResult.checked;
+      orgResult.checked +
+      swarmResult.checked;
     if (totalScanned > 0) {
       console.log(`\n  Scanned ${totalScanned} content file(s).`);
     }
-
-    // Files the store cannot load because of their name would otherwise be invisible
-    const skipped = await findUnloadableFiles(root);
-    for (const { path, reason } of skipped) {
-      console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
-    }
-    if (skipped.length > 0) hasErrors = true;
   }
+
+  // Files the store cannot load would otherwise be invisible. Also with --quick: the
+  // files are only parsed here, not checked against their schemas.
+  const skipped = await findUnloadableFiles(root);
+  for (const { path, reason } of skipped) {
+    if (failed.has(path)) continue;
+    console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
+  }
+  if (skipped.length > 0) hasErrors = true;
 
   console.log("");
   if (hasErrors) {
