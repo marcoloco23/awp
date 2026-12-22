@@ -714,6 +714,21 @@ describe("CLI E2E — templates", () => {
         expect(status.code).toBe(0);
         expect(status.stdout).not.toContain("invalid id");
 
+        const taskFiles = (await readdir(join(WS, "projects"), { recursive: true })).filter((f) =>
+          /tasks[\\/][^\\/]+\.md$/.test(f)
+        );
+        const tasks = await Promise.all(
+          taskFiles.map(async (f) =>
+            parseDocument(await readFile(join(WS, "projects", f), "utf-8")).data
+          )
+        );
+        const taskIds = tasks.map((t) => t.id);
+        for (const t of tasks) {
+          for (const ref of [...(t.blockedBy as string[]), ...(t.blocks as string[])]) {
+            expect(taskIds, `reference in ${t.id}`).toContain(ref);
+          }
+        }
+
         const projects = (await readdir(join(WS, "projects"))).filter((f) => f.endsWith(".md"));
         for (const project of projects) {
           const list = await runCli(["task", "list", project.replace(/\.md$/, "")], WS);
