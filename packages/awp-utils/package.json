@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/utils",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Shared utilities for AWP packages — validation, reputation calculations, and frontmatter parsing",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,7 +13,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "repository": {
     "type": "git",
@@ -41,7 +42,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@agent-workspace/core": "*",
+    "@agent-workspace/core": "^0.11.0",
     "yaml": "^2.7.0"
   },
   "devDependencies": {

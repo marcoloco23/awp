@@ -220,7 +220,7 @@ export function serializeOtlpTracePayload(
           {
             scope: {
               name: "@agent-workspace/agent",
-              version: "0.10.0",
+              version: "0.11.0",
             },
             spans: spans.map((s) => ({
               traceId: s.traceId,

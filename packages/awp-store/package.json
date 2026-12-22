@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/store",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Unified SocietyStore persistence layer (SQLite/Postgres, hash-chained EventLog, MarkdownSnapshotIO) for AWP",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,7 +13,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "repository": {
     "type": "git",
@@ -44,8 +45,8 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@agent-workspace/core": "*",
-    "@agent-workspace/utils": "*",
+    "@agent-workspace/core": "^0.11.0",
+    "@agent-workspace/utils": "^0.11.0",
     "pg": "^8.13.1"
   },
   "devDependencies": {

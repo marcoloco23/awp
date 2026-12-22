@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/agent",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Agent runtime for AWP experiments — framework-agnostic adapter pattern with OpenAI and Anthropic implementations",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,7 +13,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "repository": {
     "type": "git",
@@ -45,9 +46,9 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@agent-workspace/core": "*",
-    "@agent-workspace/store": "*",
-    "@agent-workspace/utils": "*",
+    "@agent-workspace/core": "^0.11.0",
+    "@agent-workspace/store": "^0.11.0",
+    "@agent-workspace/utils": "^0.11.0",
     "@anthropic-ai/sdk": "^1.20.0",
     "openai": "^7.74.0"
   },

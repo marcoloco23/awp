@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/core",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Core types, constants, and schemas for the Agent Workspace Protocol",
   "license": "Apache-2.0",
   "type": "module",
@@ -15,6 +15,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.test.*",
     "schemas"
   ],
   "repository": {
