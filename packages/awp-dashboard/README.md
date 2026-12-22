@@ -4,7 +4,11 @@ Monitor agent workspaces, replay fleet experiments and review live requests. Thi
 
 ## Human oversight
 
-Open `/approvals` to compare matching requests from different actors. The queue groups identical serialized arguments, tool, capability, organization, approver, escalation path, reason and expiry. Irreversible actions always appear separately. Inspect the full arguments and actor before deciding. Each decision writes one request ID through the policy engine. The page decides as the request's designated approver. The policy engine rejects a decision from anyone outside the approver and escalation path, and from the requesting agent. An approval authorizes one execution of the exact call and is then marked `consumed`. The API trusts the `decisionBy` it is sent, so keep the dashboard in a trusted environment.
+Open `/approvals` to compare matching requests from different actors. The queue groups identical serialized arguments, tool, capability, organization, approver, escalation path, reason and expiry. Irreversible actions always appear separately. Inspect the full arguments and actor before deciding. Each decision writes one request ID through the policy engine.
+
+The dashboard has no login. It decides **on behalf of** the request's designated approver, or of the first escalation step when the approver is the requesting agent, and it cannot tell who clicked. Each such decision is stored and logged with `decidedVia: "dashboard"`. The policy engine rejects a decision from anyone outside the approver and escalation path, and from the requesting agent; a request routed only to its requester is shown as not decidable. `POST /api/approvals` trusts a `decisionBy` it is sent, so keep the dashboard in a trusted environment.
+
+An approval authorizes one execution of the exact call and is then marked `consumed`.
 
 Open `/observatory?view=weights` for the [source reliability study](../../examples/experiments/learning.md). The observatory only reads snapshots. Its isolated study queue is separate from the active workspace.
 

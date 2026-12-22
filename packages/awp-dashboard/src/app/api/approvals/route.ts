@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { ApprovalDecisionError } from "@agent-workspace/agent";
 import type { ApprovalStatus } from "@agent-workspace/store";
 import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 
@@ -49,10 +50,11 @@ export async function POST(request: Request) {
       );
     }
 
+    // Without a named decider the dashboard decides on behalf of the designated approver
     const decisionBy =
       typeof body.decisionBy === "string" && body.decisionBy.trim().length > 0
         ? body.decisionBy.trim()
-        : "user:dashboard-operator";
+        : undefined;
 
     const updated = await decideLiveApproval({
       approvalId: body.approvalId,
@@ -72,7 +74,7 @@ export async function POST(request: Request) {
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to record approval decision" },
-      { status: 500 }
+      { status: err instanceof ApprovalDecisionError ? 403 : 500 }
     );
   }
 }

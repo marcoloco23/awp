@@ -8,7 +8,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
-import { PolicyEngine } from "@agent-workspace/agent";
+import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import { SqliteStore, withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
 import { createGovernancePolicy } from "@agent-workspace/utils";
 import {
@@ -90,12 +90,64 @@ describe("Dashboard live SocietyStore & HitL approval triage", () => {
       );
       expect(decided?.status).toBe("approved");
       expect(decided?.decisionBy).toBe("user:owner");
+      expect(decided?.decidedVia).toBe("dashboard");
 
       const after = await readLiveGovernanceOverview(store);
       expect(after.approvals.pending).toBe(0);
       expect(after.approvals.approved).toBe(1);
       expect(after.events.chainValid).toBe(true);
-      expect(after.events.recent.some((e) => e.type === "APPROVAL_DECIDED")).toBe(true);
+      expect(after.events.recent.find((e) => e.type === "APPROVAL_DECIDED")?.payload).toMatchObject(
+        { decidedVia: "dashboard" }
+      );
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("decides on behalf of a non-requester approver and refuses requests routed only to the requester", async () => {
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      const base: ApprovalRecord = {
+        id: "approval:escalated",
+        status: "pending",
+        actorDid: "did:awp:worker-1",
+        capability: "deploy_production",
+        toolName: "deploy_production",
+        toolArgs: {},
+        irreversible: false,
+        approver: "did:awp:worker-1",
+        escalationPath: ["did:awp:worker-1", "user:team-lead"],
+        createdAt: new Date().toISOString(),
+      };
+      await store.approvals.create(base);
+      await store.approvals.create({
+        ...base,
+        id: "approval:self-only",
+        escalationPath: ["did:awp:worker-1"],
+      });
+
+      // Without an explicit decider the dashboard picks one the engine accepts
+      const decided = await decideLiveApproval(
+        { approvalId: "approval:escalated", status: "approved" },
+        store
+      );
+      expect(decided).toMatchObject({
+        status: "approved",
+        decisionBy: "user:team-lead",
+        decidedVia: "dashboard",
+      });
+
+      await expect(
+        decideLiveApproval({ approvalId: "approval:self-only", status: "approved" }, store)
+      ).rejects.toThrow(ApprovalDecisionError);
+      await expect(
+        decideLiveApproval({ approvalId: "approval:self-only", status: "approved" }, store)
+      ).rejects.toThrow(/routed only to the requesting agent/);
+      expect((await store.approvals.get("approval:self-only"))?.status).toBe("pending");
+      expect(
+        await decideLiveApproval({ approvalId: "approval:missing", status: "approved" }, store)
+      ).toBeNull();
     } finally {
       await store.close();
     }

@@ -2,7 +2,7 @@
 
 import { useState, useMemo } from "react";
 import { CheckCircle2, XCircle, ShieldAlert, Database, Link2 } from "lucide-react";
-import { reviewGroups } from "@/lib/review";
+import { approvalDecider, reviewGroups } from "@/lib/review";
 import type { ApprovalRecord } from "@agent-workspace/store";
 import type { LiveGovernanceOverview } from "@/lib/governance";
 
@@ -16,8 +16,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  async function handleDecision(item: ApprovalRecord, status: "approved" | "denied") {
-    const approvalId = item.id;
+  async function handleDecision(approvalId: string, status: "approved" | "denied") {
     setBusyId(approvalId);
     setErrorMsg(null);
     try {
@@ -27,8 +26,6 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         body: JSON.stringify({
           approvalId,
           status,
-          // The trusted dashboard operator acts as the request's designated approver
-          decisionBy: item.approver,
           decisionNote: notes[approvalId] || undefined,
         }),
       });
@@ -172,36 +169,43 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                             {item.id} · {item.createdAt}
                           </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="text"
-                            aria-label={"Note for " + item.actorDid}
-                            placeholder="Optional decision note..."
-                            value={notes[item.id] ?? ""}
-                            onChange={(e) =>
-                              setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
-                            }
-                            className="basis-full sm:flex-1 min-w-0 sm:min-w-[180px] rounded-md border border-[var(--border)] bg-[var(--surface-1)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
-                          />
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            aria-label={"Approve " + item.actorDid}
-                            onClick={() => handleDecision(item, "approved")}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
-                          >
-                            <CheckCircle2 size={14} /> Approve
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            aria-label={"Deny " + item.actorDid}
-                            onClick={() => handleDecision(item, "denied")}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
-                          >
-                            <XCircle size={14} /> Deny
-                          </button>
-                        </div>
+                        {approvalDecider(item) === null ? (
+                          <p className="text-xs text-[var(--warning)]">
+                            Not decidable here: routed only to the requesting agent, which cannot
+                            decide its own request.
+                          </p>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              aria-label={"Note for " + item.actorDid}
+                              placeholder="Optional decision note..."
+                              value={notes[item.id] ?? ""}
+                              onChange={(e) =>
+                                setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
+                              }
+                              className="basis-full sm:flex-1 min-w-0 sm:min-w-[180px] rounded-md border border-[var(--border)] bg-[var(--surface-1)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              aria-label={"Approve " + item.actorDid}
+                              onClick={() => handleDecision(item.id, "approved")}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
+                            >
+                              <CheckCircle2 size={14} /> Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              aria-label={"Deny " + item.actorDid}
+                              onClick={() => handleDecision(item.id, "denied")}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
+                            >
+                              <XCircle size={14} /> Deny
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </>

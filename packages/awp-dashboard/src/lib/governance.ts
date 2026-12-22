@@ -6,7 +6,7 @@
  * preserving the existing file-based workspace path when unset.
  */
 
-import { PolicyEngine } from "@agent-workspace/agent";
+import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import {
   withWorkspaceStore,
   type AgentRecord,
@@ -16,6 +16,7 @@ import {
   type ProposalRecord,
   type SocietyStore,
 } from "@agent-workspace/store";
+import { approvalDecider } from "./review";
 
 /** Active persistence backing mode detected by the dashboard. */
 export interface DashboardStoreMode {
@@ -89,14 +90,19 @@ export async function readLiveApprovals(
 /**
  * Record a human operator's HitL approval decision (`approved` or `denied`)
  * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
- * the SHA-256 hash-chained `EventLog`. `decisionBy` must be the request's
- * designated approver or a member of its escalation path.
+ * the SHA-256 hash-chained `EventLog`.
+ *
+ * The dashboard has no login, so it decides on behalf of the request's
+ * designated approver (see `approvalDecider`) unless `decisionBy` names another
+ * member of the approver set, and marks the decision `decidedVia: "dashboard"`.
+ * Throws `ApprovalDecisionError` when the engine refuses the decider or the
+ * request is routed only to its requester.
  */
 export async function decideLiveApproval(
   params: {
     approvalId: string;
     status: "approved" | "denied";
-    decisionBy: string;
+    decisionBy?: string;
     decisionNote?: string;
   },
   storeOverride?: SocietyStore
@@ -106,10 +112,23 @@ export async function decideLiveApproval(
     async (store) => {
       const engine = new PolicyEngine({ store });
       try {
+        let decisionBy = params.decisionBy;
+        if (decisionBy === undefined) {
+          const pending = await store.approvals.get(params.approvalId);
+          if (!pending) return { approval: null };
+          const decider = approvalDecider(pending);
+          if (!decider) {
+            throw new ApprovalDecisionError(
+              `Approval "${pending.id}" cannot be decided here: it is routed only to the requesting agent ${pending.actorDid}`
+            );
+          }
+          decisionBy = decider;
+        }
         const approval = await engine.decideApproval(params.approvalId, {
           status: params.status,
-          decisionBy: params.decisionBy,
+          decisionBy,
           decisionNote: params.decisionNote,
+          decidedVia: "dashboard",
         });
         return { approval };
       } catch (error) {
