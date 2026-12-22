@@ -101,6 +101,33 @@ describe("parseDocument (cache safety)", () => {
     expect(parsed.content).toContain("Line 2");
   });
 
+  it("accepts blank lines, spaces and a BOM before the opening fence", () => {
+    const doc = "---\ntype: test\nn: 2\n---\n\n# Body\n\n---\n\nAfter a rule.\n";
+    const expected = parseDocument(doc);
+    expect(expected.data).toEqual({ type: "test", n: 2 });
+
+    for (const prefix of ["\n", "\n\n\n", "  ", " \t\n  \n", "\uFEFF\n", "\uFEFF \n\n", "\r\n", "\r\n\r\n"]) {
+      expect(parseDocument(prefix + doc), JSON.stringify(prefix)).toEqual(expected);
+    }
+
+    const crlf = "\r\n\r\n---\r\ntype: test\r\nn: 2\r\n---\r\nLine 1\r\n";
+    expect(parseDocument(crlf)).toEqual({ data: { type: "test", n: 2 }, content: "Line 1\r\n" });
+
+    expect(parseDocument("\n\n---\n---\nBody")).toEqual({ data: {}, content: "Body" });
+    expect(parseDocument("\uFEFF\r\n---\r\n---\r\nBody")).toEqual({ data: {}, content: "Body" });
+  });
+
+  it("rewriting a document with offset frontmatter starts it at byte 0 and keeps its content", () => {
+    const { data, content } = parseDocument("\n\n---\ntype: test\ntitle: Kept\n---\n\nKept body.\n");
+    expect(stringifyDocument(content, data)).toBe("---\ntype: test\ntitle: Kept\n---\n\nKept body.\n");
+  });
+
+  it("leaves a document without frontmatter untouched, leading whitespace included", () => {
+    for (const raw of ["\n\nJust text.\n", "  indented text\n", "\n--- not a fence\n", "\ntext\n---\nmore\n---\n"]) {
+      expect(parseDocument(raw)).toEqual({ data: {}, content: raw });
+    }
+  });
+
   it("round-trips via stringifyDocument without leaking mutations", () => {
     const raw = stringifyDocument("\n# Body\n", {
       type: "test",

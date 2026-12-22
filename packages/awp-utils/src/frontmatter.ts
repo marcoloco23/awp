@@ -13,9 +13,11 @@ export interface ParsedDocument {
   content: string;
 }
 
+// The opening fence may be preceded by a BOM, blank lines or spaces (`\s` covers all
+// three): an editor or a paste that shifts the block must not make it read as absent.
 const FRONTMATTER_REGEX =
-  /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
-const EMPTY_FRONTMATTER_REGEX = /^\uFEFF?---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+  /^\s*---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+const EMPTY_FRONTMATTER_REGEX = /^\s*---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 
 /**
  * Parse a Markdown document with optional YAML frontmatter.
