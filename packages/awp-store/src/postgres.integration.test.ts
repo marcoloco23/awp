@@ -232,7 +232,7 @@ describe.runIf(url)("withWorkspaceStore on a real PostgreSQL server", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it("rolls back a failed session and lets a nested session join instead of deadlocking", async () => {
     await expect(

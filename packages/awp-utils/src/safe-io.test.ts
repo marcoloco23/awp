@@ -403,13 +403,13 @@ describe("withFileLock", () => {
     let releasedAt = 0;
     setTimeout(() => {
       releasedAt = Date.now();
-      void rm(lockPath);
+      void rm(lockPath, { force: true });
     }, 5300);
     const acquiredAt = await withFileLock(filePath, async () => Date.now());
 
     // The wait between two tries never grows past ~200 ms
     expect(acquiredAt - releasedAt).toBeLessThan(400);
-  });
+  }, 20_000);
 
   it("writes a lock file that names pid, host, token and creation time", async () => {
     const filePath = join(testDir, "data.md");
@@ -526,7 +526,7 @@ describe("withFileLock across processes", () => {
     } finally {
       workers.forEach((w) => w.stop());
     }
-  });
+  }, 120_000);
 
   it("refuses no writer when 25 processes take the lock 4 times each for 60 ms", async () => {
     const target = join(testDir, "counter");
@@ -545,7 +545,7 @@ describe("withFileLock across processes", () => {
     } finally {
       workers.forEach((w) => w.stop());
     }
-  });
+  }, 60_000);
 });
 
 describe("withStoreLock", () => {

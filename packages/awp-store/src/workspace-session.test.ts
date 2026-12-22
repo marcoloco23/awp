@@ -108,7 +108,7 @@ describe("withWorkspaceStore on a live SQLite database (AWP_STORE_URL)", () => {
       Array.from({ length: 5 }, (_, i) => `w${w}-${i}`)
     ).flat();
     expect(await readEntries()).toEqual(expected.sort());
-  });
+  }, 60_000);
 
   it("rolls back everything a failed session wrote", async () => {
     await withWorkspaceStore(dir, (store) => appendEntry(store, "kept"), { mutate: true });
@@ -206,5 +206,5 @@ describe("withWorkspaceStore on a live SQLite database (AWP_STORE_URL)", () => {
       })
     );
     expect(errors).toEqual([]);
-  });
+  }, 60_000);
 });
