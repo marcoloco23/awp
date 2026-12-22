@@ -4,11 +4,13 @@ import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
 import type { SwarmFrontmatter, SwarmRole } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertSlug,
   getWorkspaceRoot,
   findCandidatesForRole,
   autoRecruitSwarm,
   getSwarmStaffingSummary,
 } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register swarm-related tools backed by `@agent-workspace/store`.
@@ -40,6 +42,8 @@ export function registerSwarmTools(server: McpServer): void {
       },
     },
     async ({ slug, name, goal, projectId, orgId, humanLead, vetoPower }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "swarm slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const now = new Date().toISOString();
       const swarmName =

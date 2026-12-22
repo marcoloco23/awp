@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { OrgBudgetLine, ReputationSignal, WorkspaceManifest } from "@agent-workspace/core";
+import { assertPathSegment, assertRelativeKey, assertSlug } from "@agent-workspace/utils";
 import { applyReputationSignal, computeBudgetDebit } from "./budget-helpers.js";
 import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
 import type {
@@ -437,6 +438,7 @@ export class SqliteStore implements SocietyStore {
       }));
     },
     upsert: async (record: WorkspaceDocRecord): Promise<void> => {
+      assertRelativeKey(record.key, "document key");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_documents (key, doc_type, frontmatter_json, body, updated_at)
@@ -502,6 +504,7 @@ export class SqliteStore implements SocietyStore {
       return rows.map((row) => this.rowToOrg(row));
     },
     upsert: async (record: OrgRecord): Promise<void> => {
+      assertSlug(record.slug, "organization slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_orgs (slug, id, kind, status, parent, frontmatter_json, body, policy_json, updated_at)
@@ -696,6 +699,7 @@ export class SqliteStore implements SocietyStore {
       });
     },
     upsert: async (record: ArtifactRecord): Promise<void> => {
+      assertSlug(record.slug, "artifact slug");
       const meta = {
         retractedReason: record.retractedReason,
         envelope: record.envelope,
@@ -859,6 +863,7 @@ export class SqliteStore implements SocietyStore {
       return rows.map((row) => this.rowToContract(row));
     },
     upsert: async (record: ContractRecord): Promise<void> => {
+      assertSlug(record.slug, "contract slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_contracts (slug, id, status, delegator, delegate, delegate_slug, society_id, frontmatter_json, body, updated_at)
@@ -919,6 +924,7 @@ export class SqliteStore implements SocietyStore {
       return rows.map((row) => this.rowToReputation(row));
     },
     upsert: async (record: ReputationRecord): Promise<void> => {
+      assertSlug(record.slug, "reputation slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_reputation (slug, agent_did, frontmatter_json, body, integrity_json, updated_at)
@@ -1156,6 +1162,7 @@ export class SqliteStore implements SocietyStore {
       }));
     },
     upsert: async (record: ProjectRecord): Promise<void> => {
+      assertSlug(record.slug, "project slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_projects (slug, status, frontmatter_json, body, updated_at)
@@ -1227,6 +1234,8 @@ export class SqliteStore implements SocietyStore {
       }));
     },
     upsert: async (record: TaskRecord): Promise<void> => {
+      assertSlug(record.projectSlug, "project slug");
+      assertSlug(record.taskSlug, "task slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_tasks (project_slug, task_slug, status, assignee_slug, frontmatter_json, body, updated_at)
@@ -1290,6 +1299,7 @@ export class SqliteStore implements SocietyStore {
       }));
     },
     upsert: async (record: SwarmRecord): Promise<void> => {
+      assertSlug(record.slug, "swarm slug");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_swarms (slug, status, frontmatter_json, body, updated_at)
@@ -1336,6 +1346,7 @@ export class SqliteStore implements SocietyStore {
       return rows.map((row) => parseJson<SocietyRecord>(row.record_json));
     },
     upsert: async (record: SocietyRecord): Promise<void> => {
+      assertPathSegment(record.id, "society id");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_societies (id, status, record_json, created_at)
@@ -1378,6 +1389,8 @@ export class SqliteStore implements SocietyStore {
       return rows.map((row) => this.rowToExperiment(row));
     },
     upsert: async (record: ExperimentRecord): Promise<void> => {
+      assertPathSegment(record.societyId, "society id");
+      assertPathSegment(record.experimentId, "experiment id");
       this.requireDb()
         .prepare(
           `INSERT INTO awp_experiments (society_id, experiment_id, manifesto_id, started_at, ended_at, total_cycles, data_json)

@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
-import { getWorkspaceRoot } from "@agent-workspace/utils";
+import { assertSlug, getWorkspaceRoot } from "@agent-workspace/utils";
 import {
   SyncEngine,
   addRemote,
+  assertRemoteName,
   removeRemote,
   listRemotes,
   loadSyncState,
@@ -11,6 +12,7 @@ import {
   resolveConflict,
 } from "@agent-workspace/sync";
 import type { SyncRemote } from "@agent-workspace/sync";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register sync-related tools.
@@ -50,6 +52,8 @@ export function registerSyncTools(server: McpServer): void {
       },
     },
     async ({ name, url, transport }) => {
+      const invalid = invalidInput(() => assertRemoteName(name));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       await addRemote(root, name, {
         url,
@@ -234,6 +238,8 @@ export function registerSyncTools(server: McpServer): void {
       },
     },
     async ({ slug, mode }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       await resolveConflict(root, slug, mode);
       return {

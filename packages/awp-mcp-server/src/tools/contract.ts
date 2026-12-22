@@ -2,7 +2,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
 import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
-import { getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
+import { assertSlug, getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register contract-related tools: create, evaluate, list.
@@ -42,6 +43,8 @@ export function registerContractTools(server: McpServer): void {
       outputSlug,
       criteria,
     }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "contract slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const delegatorDid = await getAgentDid(root);
       const now = new Date().toISOString();

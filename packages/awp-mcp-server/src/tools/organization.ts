@@ -14,6 +14,7 @@ import type {
 } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertSlug,
   getWorkspaceRoot,
   buildOrgTree,
   resolveCapabilities,
@@ -63,6 +64,7 @@ function toTreeJson(
       .filter((c): c is OrgTreeJson => c !== null),
   };
 }
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register organization (OGP) tools backed by `@agent-workspace/store`.
@@ -91,6 +93,8 @@ export function registerOrganizationTools(server: McpServer): void {
       },
     },
     async ({ slug, name, kind, mission, parent, accountableAgent, humanOwner }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "organization slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const parentId = parent ? `org:${parent}` : null;
 

@@ -9,6 +9,9 @@
 export {
   validateSlug,
   sanitizeSlug,
+  assertSlug,
+  assertPathSegment,
+  assertRelativeKey,
   validatePath,
   isValidDate,
   isValidTimestamp,

@@ -4,11 +4,13 @@ import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, ReputationDimension } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertSlug,
   getWorkspaceRoot,
   getAgentDid,
   computeDecayedScore,
   stripUndefined,
 } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register artifact-related tools: read, write, list, search, merge.
@@ -71,6 +73,8 @@ export function registerArtifactTools(server: McpServer): void {
       },
     },
     async ({ slug, title, content: bodyContent, tags, confidence, message }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const did = await getAgentDid(root);
       const now = new Date().toISOString();

@@ -9,6 +9,9 @@ import {
   suggestValidValue,
   validateSlug,
   sanitizeSlug,
+  assertSlug,
+  assertPathSegment,
+  assertRelativeKey,
   validatePath,
   isValidDate,
   isValidTimestamp,
@@ -95,6 +98,41 @@ describe("sanitizeSlug", () => {
   it("throws on slug over 100 chars", () => {
     // The function checks pattern first; for 101 a's pattern matches so length check triggers.
     expect(() => sanitizeSlug("a".repeat(101))).toThrow(/too long/);
+  });
+});
+
+describe("assertSlug", () => {
+  it("accepts exactly the schema slug pattern, with no length cap", () => {
+    for (const slug of ["a", "0", "my-slug", "a--b", "trailing-", "x".repeat(150)]) {
+      expect(() => assertSlug(slug)).not.toThrow();
+    }
+  });
+  it("rejects instead of rewriting, so two inputs can never share a file", () => {
+    for (const slug of [" my-slug ", "My-Slug", "../x", "a/b", "a\\b", "..", "", "-x", "a_b", "a.b", "a\n"]) {
+      expect(() => assertSlug(slug, "artifact slug")).toThrow(/Invalid artifact slug/);
+    }
+  });
+});
+
+describe("assertPathSegment", () => {
+  it("accepts single segments and rejects separators, dot segments and NUL", () => {
+    for (const ok of ["exp-1", "Soc_A.2026", "contract:abc", "...md"]) {
+      expect(() => assertPathSegment(ok)).not.toThrow();
+    }
+    for (const bad of ["", ".", "..", "a/b", "a\\b", "../x", "/abs", "a\0b"]) {
+      expect(() => assertPathSegment(bad, "experiment id")).toThrow(/Invalid experiment id/);
+    }
+  });
+});
+
+describe("assertRelativeKey", () => {
+  it("accepts relative keys and rejects any that could leave their root", () => {
+    for (const ok of ["IDENTITY.md", "memory/2026-01-30.md", "checkpoints/e/cycle-1/task-c.json"]) {
+      expect(() => assertRelativeKey(ok)).not.toThrow();
+    }
+    for (const bad of ["", "/abs.md", "../x.md", "memory/../x.md", "memory//x.md", "memory/./x.md", "memory/"]) {
+      expect(() => assertRelativeKey(bad, "document key")).toThrow(/Invalid document key/);
+    }
   });
 });
 

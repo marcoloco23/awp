@@ -104,3 +104,39 @@ describe("resolveConflict", () => {
     await expect(resolveConflict(testDir, "nonexistent", "local")).rejects.toThrow(/No conflict/);
   });
 });
+
+describe("conflict slug validation", () => {
+  const unsafeSlugs = ["../escape", "/abs", "a/b", "..", "", "Upper"];
+
+  it("resolveConflict rejects unsafe slugs without reading or writing outside", async () => {
+    // Nest the workspace so the traversal target stays inside testDir, then plant a
+    // descriptor + remote copy where "../../../planted" resolves to: an unvalidated
+    // join would find them and write the copy two levels above the workspace.
+    const ws = join(testDir, "a", "b");
+    await mkdir(join(ws, ".awp", "sync", "conflicts"), { recursive: true });
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    await writeFile(join(ws, "planted.conflict.json"), JSON.stringify({ artifact: "planted" }));
+    await writeFile(join(ws, "planted.remote.md"), "PWNED");
+
+    await expect(resolveConflict(ws, "../../../planted", "remote")).rejects.toThrow(
+      /Invalid artifact slug/
+    );
+    expect(existsSync(join(testDir, "planted.md"))).toBe(false);
+    expect(existsSync(join(ws, "planted.conflict.json"))).toBe(true);
+    expect(existsSync(join(ws, "planted.remote.md"))).toBe(true);
+
+    for (const slug of unsafeSlugs) {
+      await expect(resolveConflict(ws, slug, "remote")).rejects.toThrow(/Invalid artifact slug/);
+    }
+  });
+
+  it("stashConflict rejects unsafe slugs and stashes nothing", async () => {
+    for (const slug of unsafeSlugs) {
+      await expect(
+        stashConflict(testDir, slug, "origin", 1, 2, "PWNED", "additive", "r")
+      ).rejects.toThrow(/Invalid artifact slug/);
+    }
+    expect(await listConflicts(testDir)).toEqual([]);
+    expect(existsSync(join(testDir, ".awp", "escape.remote.md"))).toBe(false);
+  });
+});

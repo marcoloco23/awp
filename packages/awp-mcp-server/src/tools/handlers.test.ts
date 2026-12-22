@@ -5,8 +5,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdir, writeFile, rm, access } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, writeFile, rm, access, cp, mkdtemp, readdir, readFile } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
 
@@ -1065,5 +1065,149 @@ describe("experiment tools", () => {
     expect(parsed.experimentA).toBe("exp-1");
     expect(parsed.experimentB).toBe("exp-2");
     expect(parsed.metrics).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Path traversal via caller-supplied slugs and names
+// ---------------------------------------------------------------------------
+
+describe("path-unsafe slugs and names are refused", () => {
+  let OUTER: string;
+  let NESTED: string;
+
+  /** Every file under `dir` (relative path -> content), ignoring lock files. */
+  async function snapshotTree(dir: string, root = dir): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        Object.assign(out, await snapshotTree(full, root));
+      } else if (!entry.name.endsWith(".lock") && !entry.name.endsWith(".sync")) {
+        out[relative(root, full)] = await readFile(full, "utf-8");
+      }
+    }
+    return out;
+  }
+
+  function registerAll(): Map<string, Handler> {
+    const { handlers, server } = createFakeServer();
+    registerMemoryTools(server as never);
+    registerArtifactTools(server as never);
+    registerReputationTools(server as never);
+    registerContractTools(server as never);
+    registerProjectTools(server as never);
+    registerTaskTools(server as never);
+    registerSwarmTools(server as never);
+    registerOrganizationTools(server as never);
+    registerSyncTools(server as never);
+    registerExperimentTools(server as never);
+    return handlers;
+  }
+
+  // Nest the workspace two levels deep so "../../x" still lands inside OUTER,
+  // where the test can see it (and clean it up).
+  beforeEach(async () => {
+    OUTER = await mkdtemp(join(tmpdir(), "awp-mcp-traversal-"));
+    NESTED = join(OUTER, "inner", "ws");
+    await cp(WS, NESTED, { recursive: true });
+    vi.stubEnv("AWP_WORKSPACE", NESTED);
+  });
+  afterEach(async () => {
+    await rm(OUTER, { recursive: true, force: true });
+  });
+
+  const BAD_SLUGS = ["../../escape", "../IDENTITY", "/abs/escape", "nested/slug", "..", "Not_A_Slug"];
+
+  const WRITES: Record<string, (bad: string) => [string, Record<string, unknown>]> = {
+    artifact: (bad) => ["awp_artifact_write", { slug: bad, title: "x", content: "pwn" }],
+    project: (bad) => ["awp_project_create", { slug: bad }],
+    "task slug": (bad) => ["awp_task_create", { projectSlug: "p1", taskSlug: bad }],
+    "task project slug": (bad) => ["awp_task_create", { projectSlug: bad, taskSlug: "t1" }],
+    swarm: (bad) => ["awp_swarm_create", { slug: bad, name: "x", goal: "g" }],
+    org: (bad) => ["awp_org_create", { slug: bad, kind: "org", mission: "m" }],
+    contract: (bad) => [
+      "awp_contract_create",
+      { slug: bad, delegate: "did:awp:x", delegateSlug: "x", description: "d" },
+    ],
+    reputation: (bad) => [
+      "awp_reputation_signal",
+      { slug: bad, dimension: "reliability", score: 0.5, agentDid: "did:awp:x", agentName: "x" },
+    ],
+    "sync remote name": (bad) => ["awp_sync_remote_add", { name: bad, url: "/tmp/nowhere" }],
+    "sync resolve slug": (bad) => ["awp_sync_resolve", { slug: bad, mode: "remote" }],
+  };
+
+  for (const [label, makeCall] of Object.entries(WRITES)) {
+    it(`${label}: returns a tool error and writes nothing`, async () => {
+      const handlers = registerAll();
+      const created = await call(handlers, "awp_project_create", { slug: "p1" });
+      expect(created.isError).toBe(false);
+      const before = await snapshotTree(OUTER);
+
+      for (const bad of BAD_SLUGS) {
+        // Remote names are not slugs: mixed case and "_" are allowed there.
+        if (label === "sync remote name" && bad === "Not_A_Slug") continue;
+        const [tool, args] = makeCall(bad);
+        const res = await call(handlers, tool, args);
+        expect(res.isError, `${tool} ${JSON.stringify(bad)} -> ${res.text}`).toBe(true);
+        expect(res.text).toMatch(/invalid/i);
+        expect(await snapshotTree(OUTER)).toEqual(before);
+      }
+    });
+  }
+
+  it("a pull through a traversal remote name writes no state file outside", async () => {
+    const handlers = registerAll();
+    const remote = await makeWorkspace();
+    try {
+      const before = await snapshotTree(OUTER);
+      const add = await call(handlers, "awp_sync_remote_add", {
+        name: "../../../../ESCREMOTE",
+        url: remote,
+        transport: "local-fs",
+      });
+      expect(add.isError).toBe(true);
+      await expect(
+        call(handlers, "awp_sync_pull", { remote: "../../../../ESCREMOTE" }),
+      ).rejects.toThrow();
+      expect(await snapshotTree(OUTER)).toEqual(before);
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+    }
+  });
+
+  it("reads with a traversal slug report not-found and expose no outside file", async () => {
+    const handlers = registerAll();
+    const before = await snapshotTree(OUTER);
+
+    const art = await call(handlers, "awp_artifact_read", { slug: "../IDENTITY" });
+    expect(art.isError).toBe(true);
+    expect(art.text).toContain("not found");
+    expect(art.text).not.toContain("Test Agent");
+
+    const mem = await call(handlers, "awp_read_memory", { target: "../SOUL" });
+    expect(mem.text).toContain("No memory entry");
+    expect(mem.text).not.toContain("accuracy");
+
+    const exp = await call(handlers, "awp_experiment_show", {
+      societyId: "../..",
+      experimentId: "../../x",
+    });
+    expect(exp.isError).toBe(true);
+
+    expect(await snapshotTree(OUTER)).toEqual(before);
+  });
+
+  it("valid slugs keep working", async () => {
+    const handlers = registerAll();
+    const art = await call(handlers, "awp_artifact_write", {
+      slug: "llm-context-research",
+      content: "ok",
+    });
+    expect(art.isError).toBe(false);
+    await access(join(NESTED, "artifacts", "llm-context-research.md"));
+    const remote = await call(handlers, "awp_sync_remote_add", { name: "origin", url: "/tmp/x" });
+    expect(remote.isError).toBe(false);
   });
 });

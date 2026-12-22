@@ -701,6 +701,198 @@ function runSocietyStoreContractSuite(
         await h.cleanup();
       }
     });
+
+    it("rejects path-unsafe slugs, ids and document keys instead of storing them", async () => {
+      const h = await createHarness();
+      try {
+        const now = "2026-06-01T00:00:00.000Z";
+        const unsafeSlugs = [
+          "../escape",
+          "../../escape",
+          "/abs/escape",
+          "nested/slug",
+          "back\\slash",
+          "..",
+          ".",
+          "",
+          "Upper",
+          " padded ",
+          "under_score",
+          "dot.ted",
+          "-leading-hyphen",
+          "trailing-newline\n",
+        ];
+        const project = (slug: string): ProjectRecord => ({
+          slug,
+          frontmatter: {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "project",
+            id: `project:${slug}`,
+            title: "P",
+            status: "active",
+            owner: "did:awp:human-owner",
+            created: now,
+            members: [],
+            taskCount: 0,
+            completedCount: 0,
+          },
+          body: "\n# P\n",
+          updatedAt: now,
+        });
+        const task = (projectSlug: string, taskSlug: string): TaskRecord => ({
+          projectSlug,
+          taskSlug,
+          frontmatter: {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "task",
+            id: `task:${projectSlug}/${taskSlug}`,
+            projectId: `project:${projectSlug}`,
+            title: "T",
+            status: "pending",
+            priority: "medium",
+            blockedBy: [],
+            blocks: [],
+            created: now,
+          },
+          body: "\n# T\n",
+          updatedAt: now,
+        });
+        const swarm = (slug: string): SwarmRecord => ({
+          slug,
+          frontmatter: {
+            awp: AWP_VERSION,
+            cdp: CDP_VERSION,
+            type: "swarm",
+            id: `swarm:${slug}`,
+            name: "S",
+            goal: "G",
+            status: "active",
+            created: now,
+            roles: [],
+          },
+          body: "\n# S\n",
+          updatedAt: now,
+        });
+        const signal = {
+          source: "did:awp:human-owner",
+          dimension: "reliability",
+          score: 0.9,
+          timestamp: now,
+        };
+
+        for (const bad of unsafeSlugs) {
+          await expect(h.store.artifacts.upsert(makeArtifact(bad))).rejects.toThrow(/Invalid/);
+          await expect(h.store.orgs.upsert(makeOrg(bad))).rejects.toThrow(/Invalid/);
+          await expect(h.store.contracts.upsert(makeContract(bad))).rejects.toThrow(/Invalid/);
+          await expect(h.store.projects.upsert(project(bad))).rejects.toThrow(/Invalid/);
+          await expect(h.store.tasks.upsert(task("ok", bad))).rejects.toThrow(/Invalid/);
+          await expect(h.store.tasks.upsert(task(bad, "ok"))).rejects.toThrow(/Invalid/);
+          await expect(h.store.swarms.upsert(swarm(bad))).rejects.toThrow(/Invalid/);
+          await expect(
+            h.store.reputation.addSignal(bad, signal, {
+              agentDid: "did:awp:agent-x",
+              agentName: "X",
+            })
+          ).rejects.toThrow(/Invalid/);
+        }
+
+        for (const bad of ["../escape", "a/b", "back\\slash", "..", ".", ""]) {
+          await expect(
+            h.store.societies.upsert({
+              id: bad,
+              path: "/tmp/soc",
+              manifestoId: "m",
+              createdAt: now,
+              status: "active",
+              agents: [],
+              currentCycle: 0,
+            })
+          ).rejects.toThrow(/Invalid/);
+          await expect(
+            h.store.experiments.upsert({
+              experimentId: bad,
+              societyId: "soc-alpha",
+              manifestoId: "m",
+              startedAt: now,
+              endedAt: now,
+              totalCycles: 0,
+              data: {},
+            })
+          ).rejects.toThrow(/Invalid/);
+          await expect(
+            h.store.experiments.upsert({
+              experimentId: "exp-1",
+              societyId: bad,
+              manifestoId: "m",
+              startedAt: now,
+              endedAt: now,
+              totalCycles: 0,
+              data: {},
+            })
+          ).rejects.toThrow(/Invalid/);
+        }
+
+        for (const badKey of [
+          "../IDENTITY.md",
+          "memory/../../escape.md",
+          "memory/../IDENTITY.md",
+          "/etc/escape.md",
+          "memory//2026-06-01.md",
+          "memory/./2026-06-01.md",
+          "memory\\..\\escape.md",
+          "",
+        ]) {
+          await expect(
+            h.store.documents.upsert({
+              key: badKey,
+              docType: "memory-daily",
+              frontmatter: {},
+              body: "x",
+              updatedAt: now,
+            })
+          ).rejects.toThrow(/Invalid/);
+        }
+
+        expect(await h.store.artifacts.list({ includeRetracted: true })).toEqual([]);
+        expect(await h.store.orgs.list()).toEqual([]);
+        expect(await h.store.contracts.list()).toEqual([]);
+        expect(await h.store.projects.list()).toEqual([]);
+        expect(await h.store.tasks.list()).toEqual([]);
+        expect(await h.store.swarms.list()).toEqual([]);
+        expect(await h.store.reputation.list()).toEqual([]);
+        expect(await h.store.societies.list()).toEqual([]);
+        expect(await h.store.experiments.list()).toEqual([]);
+        expect(await h.store.documents.list()).toEqual([]);
+
+        // Reads with a traversal slug stay a plain "not found"
+        expect(await h.store.artifacts.get("../IDENTITY")).toBeNull();
+        expect(await h.store.documents.get("memory/../IDENTITY.md")).toBeNull();
+
+        // Every slug the schemas allow (^[a-z0-9][a-z0-9-]*$) still works, with no length cap
+        for (const good of ["a", "0", "llm-context-research", "a--b", "trailing-", "x".repeat(150)]) {
+          await h.store.artifacts.upsert(makeArtifact(good));
+          expect((await h.store.artifacts.get(good))?.slug).toBe(good);
+        }
+        for (const goodKey of [
+          "IDENTITY.md",
+          "memory/2026-06-01.md",
+          "checkpoints/exp-1/cycle-2/task-contract:abc.json",
+        ]) {
+          await h.store.documents.upsert({
+            key: goodKey,
+            docType: "document",
+            frontmatter: {},
+            body: "x",
+            updatedAt: now,
+          });
+          expect((await h.store.documents.get(goodKey))?.key).toBe(goodKey);
+        }
+      } finally {
+        await h.cleanup();
+      }
+    });
   });
 }
 

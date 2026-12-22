@@ -3,7 +3,8 @@ import * as z from "zod";
 import { AWP_VERSION, CDP_VERSION } from "@agent-workspace/core";
 import type { ProjectFrontmatter } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
-import { getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
+import { assertSlug, getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register project-related tools: create, list, status.
@@ -25,6 +26,8 @@ export function registerProjectTools(server: McpServer): void {
       },
     },
     async ({ slug, title, deadline, tags }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "project slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const did = await getAgentDid(root);
       const now = new Date().toISOString();

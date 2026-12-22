@@ -111,3 +111,23 @@ describe("getRemote", () => {
     expect(remote?.url).toBe("/tmp/workspace");
   });
 });
+
+describe("remote name validation", () => {
+  const unsafeNames = ["../../E", "../../../../X", "/abs", "a/b", "a\\b", "..", ".", "", " origin", ".hidden"];
+
+  it("addRemote rejects names that are not a single safe path segment", async () => {
+    for (const name of unsafeNames) {
+      await expect(
+        addRemote(testDir, name, { url: "/tmp/other-workspace", transport: "local-fs" })
+      ).rejects.toThrow(/Invalid remote name/);
+    }
+    expect(await listRemotes(testDir)).toEqual({});
+  });
+
+  it("accepts ordinary remote names", async () => {
+    for (const name of ["origin", "team-a", "team_b", "backup.2026", "Upstream1"]) {
+      await addRemote(testDir, name, { url: "/tmp/other-workspace", transport: "local-fs" });
+    }
+    expect(Object.keys(await listRemotes(testDir))).toHaveLength(5);
+  });
+});

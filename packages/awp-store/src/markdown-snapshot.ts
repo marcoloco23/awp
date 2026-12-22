@@ -21,6 +21,9 @@ import type {
   WorkspaceManifest,
 } from "@agent-workspace/core";
 import {
+  assertPathSegment,
+  assertRelativeKey,
+  assertSlug,
   atomicWriteFile,
   loadJsonFile,
   parseDocument,
@@ -142,6 +145,15 @@ async function listMdFiles(dir: string): Promise<string[]> {
   }
 }
 
+/**
+ * Build `<dir>/<slug>.md`, refusing any slug that is not a plain schema slug so a
+ * stored record can never make a write land outside its folder.
+ */
+function slugFilePath(dir: string, slug: string, label: string): string {
+  assertSlug(slug, label);
+  return join(dir, `${slug}.md`);
+}
+
 function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<SnapshotSection> {
   if (!options?.sections || options.sections.length === 0) {
     return ALL_SECTIONS;
@@ -201,6 +213,7 @@ export async function exportMarkdown(
       const isMemory = doc.key.startsWith(`${MEMORY_DIR}/`);
       if (isMemory && !sectionEnabled(sections, "memory")) continue;
       if (!isMemory && !sectionEnabled(sections, "documents")) continue;
+      assertRelativeKey(doc.key, "document key");
       const outPath = join(targetDir, doc.key);
       await atomicWriteFile(outPath, stringifyDocument(doc.body, doc.frontmatter));
       summary.documents += 1;
@@ -212,7 +225,7 @@ export async function exportMarkdown(
     const orgs = await store.orgs.list();
     const orgMeta: Record<string, { policy?: Record<string, unknown>; updatedAt: string }> = {};
     for (const org of orgs) {
-      const outPath = join(targetDir, ORGANIZATIONS_DIR, `${org.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, ORGANIZATIONS_DIR), org.slug, "organization slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(org.body, org.frontmatter as unknown as Record<string, unknown>)
@@ -238,7 +251,7 @@ export async function exportMarkdown(
       >
     > = {};
     for (const art of artifacts) {
-      const outPath = join(targetDir, ARTIFACTS_DIR, `${art.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, ARTIFACTS_DIR), art.slug, "artifact slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(art.body, art.frontmatter as unknown as Record<string, unknown>)
@@ -272,7 +285,7 @@ export async function exportMarkdown(
     const contracts = await store.contracts.list();
     const contractMeta: Record<string, { societyId?: string }> = {};
     for (const contract of contracts) {
-      const outPath = join(targetDir, CONTRACTS_DIR, `${contract.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, CONTRACTS_DIR), contract.slug, "contract slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(contract.body, contract.frontmatter as unknown as Record<string, unknown>)
@@ -292,7 +305,7 @@ export async function exportMarkdown(
     const profiles = await store.reputation.list();
     const repMeta: Record<string, { integrity: ReporterIntegrityState }> = {};
     for (const profile of profiles) {
-      const outPath = join(targetDir, REPUTATION_DIR, `${profile.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, REPUTATION_DIR), profile.slug, "reputation slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(profile.body, profile.frontmatter as unknown as Record<string, unknown>)
@@ -313,7 +326,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "projects")) {
     const projects = await store.projects.list();
     for (const project of projects) {
-      const outPath = join(targetDir, PROJECTS_DIR, `${project.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, PROJECTS_DIR), project.slug, "project slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(project.body, project.frontmatter as unknown as Record<string, unknown>)
@@ -326,12 +339,11 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "tasks")) {
     const tasks = await store.tasks.list();
     for (const task of tasks) {
-      const taskPath = join(
-        targetDir,
-        PROJECTS_DIR,
-        task.projectSlug,
-        "tasks",
-        `${task.taskSlug}.md`
+      assertSlug(task.projectSlug, "project slug");
+      const taskPath = slugFilePath(
+        join(targetDir, PROJECTS_DIR, task.projectSlug, "tasks"),
+        task.taskSlug,
+        "task slug"
       );
       await atomicWriteFile(
         taskPath,
@@ -345,7 +357,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "swarms")) {
     const swarms = await store.swarms.list();
     for (const swarm of swarms) {
-      const outPath = join(targetDir, SWARMS_DIR, `${swarm.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, SWARMS_DIR), swarm.slug, "swarm slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(swarm.body, swarm.frontmatter as unknown as Record<string, unknown>)
@@ -358,6 +370,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "societies")) {
     const societies = await store.societies.list();
     for (const soc of societies) {
+      assertPathSegment(soc.id, "society id");
       const socDir = soc.path ?? join(societiesDir, soc.id);
       await safeWriteJson(join(socDir, "society.json"), soc);
       summary.societies += 1;
@@ -367,6 +380,8 @@ export async function exportMarkdown(
     const societiesById = new Map((await store.societies.list()).map((s) => [s.id, s]));
     const experiments = await store.experiments.list();
     for (const exp of experiments) {
+      assertPathSegment(exp.societyId, "society id");
+      assertPathSegment(exp.experimentId, "experiment id");
       const soc = societiesById.get(exp.societyId);
       const socDir = soc?.path ?? join(societiesDir, exp.societyId);
       const metricsPath = join(socDir, "metrics", `${exp.experimentId}.json`);
