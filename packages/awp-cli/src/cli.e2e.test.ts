@@ -11,12 +11,14 @@ import {
   cp,
   readdir,
   stat,
+  symlink,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync, readdirSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { getSchemaPath } from "@agent-workspace/core";
-import { parseDocument } from "@agent-workspace/utils";
+import { keyPairFromPrivatePem, parseDocument } from "@agent-workspace/utils";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { runCli, CLI_PATH } from "./helpers/cli.js";
 
@@ -45,6 +47,11 @@ afterEach(async () => {
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });
+
+/** stderr without Node's experimental warnings, so a stack trace shows up as extra lines */
+function errorLines(stderr: string): string[] {
+  return stderr.split("\n").filter((l) => l && !/ExperimentalWarning|--trace-warnings/.test(l));
+}
 
 describe("CLI E2E — workspace bootstrap", () => {
   it("init creates a valid workspace", async () => {
@@ -120,6 +127,21 @@ describe("CLI E2E — workspace bootstrap", () => {
 });
 
 describe("CLI E2E — identity", () => {
+  const keyPath = () => join(WS, ".awp", "private-key.pem");
+  const manifestPath = () => join(WS, ".awp", "workspace.json");
+  const readManifest = async () => JSON.parse(await readFile(manifestPath(), "utf-8"));
+  const readIdentity = async () =>
+    parseDocument(await readFile(join(WS, "IDENTITY.md"), "utf-8")).data;
+  const dropManifestDid = async () => {
+    const manifest = await readManifest();
+    delete manifest.agent.did;
+    await writeFile(manifestPath(), JSON.stringify(manifest));
+  };
+  const dropIdentityDid = async () => {
+    const raw = await readFile(join(WS, "IDENTITY.md"), "utf-8");
+    await writeFile(join(WS, "IDENTITY.md"), raw.replace(/^did:.*\n/m, ""));
+  };
+
   beforeEach(async () => {
     await runCli(["init", "."], WS);
   });
@@ -129,36 +151,114 @@ describe("CLI E2E — identity", () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toMatch(/DID: did:key:/);
     await access(join(WS, ".awp", "private-key.pem"));
+    // Key first, so an interrupted run can be repeated without losing the identity
+    expect(r.stdout).toMatch(/Saved private key[^]*Updated \.awp\/workspace\.json/);
   });
 
   it.skipIf(process.platform === "win32")("private key is only readable by its owner", async () => {
-    const keyPath = join(WS, ".awp", "private-key.pem");
-    await runCli(["identity", "generate"], WS);
-    expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
+    // Without a umask, the mode is exactly what the CLI asked for when creating the file
+    const umask = process.umask(0);
+    try {
+      await runCli(["identity", "generate"], WS);
+    } finally {
+      process.umask(umask);
+    }
+    expect((await stat(keyPath())).mode & 0o777).toBe(0o600);
 
     // A key written by an older CLI is tightened, not replaced
-    const key = await readFile(keyPath, "utf-8");
-    await chmod(keyPath, 0o644);
+    const key = await readFile(keyPath(), "utf-8");
+    await chmod(keyPath(), 0o644);
     await runCli(["identity", "generate"], WS);
-    expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
-    expect(await readFile(keyPath, "utf-8")).toBe(key);
+    expect((await stat(keyPath())).mode & 0o777).toBe(0o600);
+    expect(await readFile(keyPath(), "utf-8")).toBe(key);
   });
 
-  it("identity generate refuses to replace an existing private key", async () => {
+  it("identity generate restores the DID of an existing private key", async () => {
     await runCli(["identity", "generate"], WS);
-    const keyPath = join(WS, ".awp", "private-key.pem");
-    const manifestPath = join(WS, ".awp", "workspace.json");
-    const key = await readFile(keyPath, "utf-8");
-    const manifest = JSON.parse(await readFile(manifestPath, "utf-8"));
-    delete manifest.agent.did;
-    await writeFile(manifestPath, JSON.stringify(manifest));
+    const key = await readFile(keyPath(), "utf-8");
+    const { did } = keyPairFromPrivatePem(key);
 
-    const r = await runCli(["identity", "generate"], WS);
-    expect(r.code).toBe(1);
-    expect(r.stderr).toContain("Private key .awp/private-key.pem already exists");
-    expect(await readFile(keyPath, "utf-8")).toBe(key);
-    expect(await readFile(manifestPath, "utf-8")).toBe(JSON.stringify(manifest));
+    // DID dropped from the manifest only, then manifest and IDENTITY.md both reset
+    for (const lost of [["workspace"], ["workspace", "identity"]]) {
+      await dropManifestDid();
+      if (lost.includes("identity")) await dropIdentityDid();
+      const r = await runCli(["identity", "generate"], WS);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toContain("Kept existing private key .awp/private-key.pem and restored its DID");
+      expect(r.stdout).toContain(`DID: ${did}`);
+      expect(await readFile(keyPath(), "utf-8")).toBe(key);
+      expect((await readManifest()).agent.did).toBe(did);
+      expect((await readIdentity()).did).toBe(did);
+    }
+  }, 20_000);
+
+  it("identity generate refuses to replace a different DID in IDENTITY.md", async () => {
+    const identityPath = join(WS, "IDENTITY.md");
+    const raw = await readFile(identityPath, "utf-8");
+    const other = raw.replace('type: "identity"', 'type: "identity"\ndid: "did:key:zOther"');
+    await writeFile(identityPath, other);
+
+    // Without a key
+    const fresh = await runCli(["identity", "generate"], WS);
+    expect(fresh.code).toBe(1);
+    expect(fresh.stderr).toContain("Error: IDENTITY.md already has a different DID: did:key:zOther");
+    expect(existsSync(keyPath())).toBe(false);
+
+    // With a key that belongs to another DID
+    await writeFile(identityPath, raw);
+    await runCli(["identity", "generate"], WS);
+    await dropManifestDid();
+    await writeFile(identityPath, other);
+    const healed = await runCli(["identity", "generate"], WS);
+    expect(healed.code).toBe(1);
+    expect(healed.stderr).toContain("Error: IDENTITY.md already has a different DID: did:key:zOther");
+    expect(await readFile(identityPath, "utf-8")).toBe(other);
+    expect((await readManifest()).agent.did).toBeUndefined();
+  }, 20_000);
+
+  it("identity generate refuses a private key file it cannot use", async () => {
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    for (const content of ["", rsa.export({ type: "pkcs8", format: "pem" }) as string]) {
+      await writeFile(keyPath(), content);
+      const r = await runCli(["identity", "generate"], WS);
+      expect(r.code).toBe(1);
+      expect(errorLines(r.stderr)[0]).toBe(
+        "Error: .awp/private-key.pem is not a readable Ed25519 private key."
+      );
+      expect(await readFile(keyPath(), "utf-8")).toBe(content);
+      expect((await readManifest()).agent.did).toBeUndefined();
+    }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "identity generate leaves the target of a symlinked key alone",
+    async () => {
+      const target = join(WS, "outside.pem");
+      await symlink(target, keyPath());
+      const message = ["Error: .awp/private-key.pem is a symbolic link or not a regular file."];
+
+      const dangling = await runCli(["identity", "generate"], WS);
+      expect(dangling.code).toBe(1);
+      expect(errorLines(dangling.stderr)).toEqual(message);
+      expect(existsSync(target)).toBe(false);
+
+      await writeFile(target, "secret\n");
+      await chmod(target, 0o644);
+      const linked = await runCli(["identity", "generate"], WS);
+      expect(linked.code).toBe(1);
+      expect(errorLines(linked.stderr)).toEqual(message);
+      expect((await stat(target)).mode & 0o777).toBe(0o644);
+      expect(await readFile(target, "utf-8")).toBe("secret\n");
+    }
+  );
+
+  it("parallel identity generate runs end with one key and its DID", async () => {
+    const runs = await Promise.all([1, 2, 3, 4].map(() => runCli(["identity", "generate"], WS)));
+    for (const r of runs) expect(r.stderr).not.toContain("    at "); // no stack traces
+    const { did } = keyPairFromPrivatePem(await readFile(keyPath(), "utf-8"));
+    expect((await readManifest()).agent.did).toBe(did);
+    expect((await readIdentity()).did).toBe(did);
+  }, 20_000);
 
   it("identity export outputs an A2A agent card", async () => {
     await runCli(["identity", "generate"], WS);
