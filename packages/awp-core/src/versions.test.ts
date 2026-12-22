@@ -49,11 +49,22 @@ describe("format version", () => {
     expect(header?.[1]).toBe(AWP_VERSION);
   });
 
-  it.each(["smp/smp", "rdp/rdp", "cdp/cdp", "ogp/ogp", "experiment/experiment"])(
-    "is the AWP Version stated in spec/%s-spec.md",
-    (spec) => {
-      const line = read(`spec/${spec}-spec.md`).match(/^\*\*AWP Version:\*\* (\S+)/m);
-      expect(line?.[1]).toBe(AWP_VERSION);
-    }
+  const subSpecs = ["smp/smp", "rdp/rdp", "cdp/cdp", "ogp/ogp", "experiment/experiment"].map(
+    (name) => `spec/${name}-spec.md`
   );
+
+  it.each(subSpecs)("is the AWP Version stated in %s", (spec) => {
+    const line = read(spec).match(/^\*\*AWP Version:\*\* (\S+)/m);
+    expect(line?.[1]).toBe(AWP_VERSION);
+  });
+
+  it("is the awp value in every example and field table of the specs", () => {
+    const stated = ["spec/awp-spec.md", ...subSpecs].flatMap((spec) =>
+      [...read(spec).matchAll(/(?:\bawp"?: |AWP version \(`)"([^"]+)"/g)].map(
+        (match) => `${spec}: ${match[1]}`
+      )
+    );
+    expect(stated.length).toBeGreaterThan(0);
+    expect(stated.filter((entry) => !entry.endsWith(`: ${AWP_VERSION}`))).toEqual([]);
+  });
 });
