@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
@@ -326,16 +326,28 @@ function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<Snapsho
 }
 
 /**
- * Export state from a `SocietyStore` into canonical AWP Markdown+YAML frontmatter
- * workspace directories for Git review, human inspection, and backward compatibility.
- *
- * Uses `atomicWriteFile` for every file write.
+ * Everything an export of `store` into `targetDir` writes, before any of it is written.
  */
-export async function exportMarkdown(
+interface ExportPlan {
+  summary: SnapshotSummary;
+  /** Whole files, in write order: absolute path -> content */
+  files: Map<string, string>;
+  /** Sidecar metadata maps under `.awp/store/`: absolute path -> entry per record slug */
+  metaMaps: Map<string, Record<string, unknown>>;
+}
+
+/** The text `safeWriteJson` writes for `data` */
+function jsonText(data: unknown): string {
+  return JSON.stringify(data, null, 2) + "\n";
+}
+
+async function planExport(
   store: SocietyStore,
   targetDir: string,
   options?: MarkdownSnapshotOptions
-): Promise<SnapshotSummary> {
+): Promise<ExportPlan> {
+  const files = new Map<string, string>();
+  const metaMaps = new Map<string, Record<string, unknown>>();
   const sections = resolveSections(options);
   const societiesDir = options?.societiesRoot ?? join(targetDir, "societies");
   const metaDir = join(targetDir, STORE_META_DIR);
@@ -361,13 +373,12 @@ export async function exportMarkdown(
   };
 
   const taskDirs = await assertExportNamesSafe(store, targetDir, sections);
-  await mkdir(targetDir, { recursive: true });
 
   // Manifest
   if (sectionEnabled(sections, "manifest")) {
     const manifest = await store.getManifest();
     if (manifest) {
-      await safeWriteJson(join(targetDir, MANIFEST_PATH), manifest);
+      files.set(join(targetDir, MANIFEST_PATH), jsonText(manifest));
       summary.manifest = true;
     }
   }
@@ -381,7 +392,7 @@ export async function exportMarkdown(
       if (!isMemory && !sectionEnabled(sections, "documents")) continue;
       assertRelativeKey(doc.key, "document key");
       const outPath = join(targetDir, doc.key);
-      await atomicWriteFile(outPath, stringifyDocument(doc.body, doc.frontmatter));
+      files.set(outPath, stringifyDocument(doc.body, doc.frontmatter));
       summary.documents += 1;
     }
   }
@@ -393,7 +404,7 @@ export async function exportMarkdown(
       Object.create(null);
     for (const org of orgs) {
       const outPath = slugFilePath(join(targetDir, ORGANIZATIONS_DIR), org.slug, "organization slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(org.body, org.frontmatter as unknown as Record<string, unknown>)
       );
@@ -402,9 +413,7 @@ export async function exportMarkdown(
       }
       summary.orgs += 1;
     }
-    if (Object.keys(orgMeta).length > 0) {
-      await safeWriteJson(join(metaDir, "org-meta.json"), orgMeta);
-    }
+    metaMaps.set(join(metaDir, "org-meta.json"), orgMeta);
   }
 
   // Artifacts (SMP + provenance blackboard metadata)
@@ -419,7 +428,7 @@ export async function exportMarkdown(
     > = Object.create(null);
     for (const art of artifacts) {
       const outPath = slugFilePath(join(targetDir, ARTIFACTS_DIR), art.slug, "artifact slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(art.body, art.frontmatter as unknown as Record<string, unknown>)
       );
@@ -442,9 +451,7 @@ export async function exportMarkdown(
       }
       summary.artifacts += 1;
     }
-    if (Object.keys(artifactMeta).length > 0) {
-      await safeWriteJson(join(metaDir, "artifact-meta.json"), artifactMeta);
-    }
+    metaMaps.set(join(metaDir, "artifact-meta.json"), artifactMeta);
   }
 
   // Contracts (RDP)
@@ -453,7 +460,7 @@ export async function exportMarkdown(
     const contractMeta: Record<string, { societyId?: string }> = Object.create(null);
     for (const contract of contracts) {
       const outPath = slugFilePath(join(targetDir, CONTRACTS_DIR), contract.slug, "contract slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(contract.body, contract.frontmatter as unknown as Record<string, unknown>)
       );
@@ -462,9 +469,7 @@ export async function exportMarkdown(
       }
       summary.contracts += 1;
     }
-    if (Object.keys(contractMeta).length > 0) {
-      await safeWriteJson(join(metaDir, "contract-meta.json"), contractMeta);
-    }
+    metaMaps.set(join(metaDir, "contract-meta.json"), contractMeta);
   }
 
   // Reputation profiles (RDP + optional Track B integrity)
@@ -473,7 +478,7 @@ export async function exportMarkdown(
     const repMeta: Record<string, { integrity: ReporterIntegrityState }> = Object.create(null);
     for (const profile of profiles) {
       const outPath = slugFilePath(join(targetDir, REPUTATION_DIR), profile.slug, "reputation slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(profile.body, profile.frontmatter as unknown as Record<string, unknown>)
       );
@@ -484,9 +489,7 @@ export async function exportMarkdown(
       }
       summary.reputation += 1;
     }
-    if (Object.keys(repMeta).length > 0) {
-      await safeWriteJson(join(metaDir, "reputation-meta.json"), repMeta);
-    }
+    metaMaps.set(join(metaDir, "reputation-meta.json"), repMeta);
   }
 
   // Projects (CDP)
@@ -494,7 +497,7 @@ export async function exportMarkdown(
     const projects = await store.projects.list();
     for (const project of projects) {
       const outPath = slugFilePath(join(targetDir, PROJECTS_DIR), project.slug, "project slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(project.body, project.frontmatter as unknown as Record<string, unknown>)
       );
@@ -512,7 +515,7 @@ export async function exportMarkdown(
         task.taskSlug,
         "task slug"
       );
-      await atomicWriteFile(
+      files.set(
         taskPath,
         stringifyDocument(task.body, task.frontmatter as unknown as Record<string, unknown>)
       );
@@ -525,7 +528,7 @@ export async function exportMarkdown(
     const swarms = await store.swarms.list();
     for (const swarm of swarms) {
       const outPath = slugFilePath(join(targetDir, SWARMS_DIR), swarm.slug, "swarm slug");
-      await atomicWriteFile(
+      files.set(
         outPath,
         stringifyDocument(swarm.body, swarm.frontmatter as unknown as Record<string, unknown>)
       );
@@ -538,7 +541,7 @@ export async function exportMarkdown(
     const societies = await store.societies.list();
     for (const soc of societies) {
       const socDir = societyExportDir(societiesDir, soc.id, soc.path);
-      await safeWriteJson(join(socDir, "society.json"), soc);
+      files.set(join(socDir, "society.json"), jsonText(soc));
       summary.societies += 1;
     }
   }
@@ -550,7 +553,7 @@ export async function exportMarkdown(
       const soc = societiesById.get(exp.societyId);
       const socDir = societyExportDir(societiesDir, exp.societyId, soc?.path);
       const metricsPath = join(socDir, "metrics", `${exp.experimentId}.json`);
-      await safeWriteJson(metricsPath, exp.data);
+      files.set(metricsPath, jsonText(exp.data));
       summary.experiments += 1;
     }
   }
@@ -559,7 +562,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "agents")) {
     const agents = await store.agents.list();
     if (agents.length > 0) {
-      await safeWriteJson(join(metaDir, "agents.json"), agents);
+      files.set(join(metaDir, "agents.json"), jsonText(agents));
       summary.agents = agents.length;
     }
   }
@@ -567,7 +570,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "messages")) {
     const messages = await store.messages.list();
     if (messages.length > 0) {
-      await safeWriteJson(join(metaDir, "messages.json"), messages);
+      files.set(join(metaDir, "messages.json"), jsonText(messages));
       summary.messages = messages.length;
     }
   }
@@ -575,7 +578,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "proposals")) {
     const proposals = await store.proposals.list();
     if (proposals.length > 0) {
-      await safeWriteJson(join(metaDir, "proposals.json"), proposals);
+      files.set(join(metaDir, "proposals.json"), jsonText(proposals));
       summary.proposals = proposals.length;
     }
   }
@@ -588,7 +591,7 @@ export async function exportMarkdown(
       allBallots.push(...list);
     }
     if (allBallots.length > 0) {
-      await safeWriteJson(join(metaDir, "ballots.json"), allBallots);
+      files.set(join(metaDir, "ballots.json"), jsonText(allBallots));
       summary.ballots = allBallots.length;
     }
   }
@@ -596,7 +599,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "approvals")) {
     const approvals = await store.approvals.list();
     if (approvals.length > 0) {
-      await safeWriteJson(join(metaDir, "approvals.json"), approvals);
+      files.set(join(metaDir, "approvals.json"), jsonText(approvals));
       summary.approvals = approvals.length;
     }
   }
@@ -605,12 +608,292 @@ export async function exportMarkdown(
     const events = await store.events.list();
     if (events.length > 0) {
       const jsonl = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
-      await atomicWriteFile(join(metaDir, "events.jsonl"), jsonl);
+      files.set(join(metaDir, "events.jsonl"), jsonl);
       summary.events = events.length;
     }
   }
 
-  return summary;
+  return { summary, files, metaMaps };
+}
+
+/**
+ * Export state from a `SocietyStore` into canonical AWP Markdown+YAML frontmatter
+ * workspace directories for Git review, human inspection, and backward compatibility.
+ *
+ * Writes every record of the selected sections, using `atomicWriteFile` for every
+ * file. To write back only what a session changed, use `openMarkdownSession`.
+ */
+export async function exportMarkdown(
+  store: SocietyStore,
+  targetDir: string,
+  options?: MarkdownSnapshotOptions
+): Promise<SnapshotSummary> {
+  const plan = await planExport(store, targetDir, options);
+  await mkdir(targetDir, { recursive: true });
+  for (const [path, content] of plan.files) {
+    await atomicWriteFile(path, content);
+  }
+  for (const [path, entries] of plan.metaMaps) {
+    if (Object.keys(entries).length > 0) {
+      await safeWriteJson(path, entries);
+    }
+  }
+  return plan.summary;
+}
+
+/**
+ * Thrown by `MarkdownSession.commit` when a file the session has to write or delete
+ * is not in the state the session loaded it in. Nothing has been written.
+ */
+export class MarkdownConflictError extends Error {
+  constructor(
+    /** The file in question, relative to the workspace root where possible */
+    public readonly path: string,
+    reason: string
+  ) {
+    super(`Cannot update ${path}: ${reason} Nothing was written.`);
+    this.name = "MarkdownConflictError";
+  }
+}
+
+/**
+ * A store loaded from a Markdown workspace that can write its changes back.
+ */
+export interface MarkdownSession {
+  /** Summary of the import that opened the session */
+  imported: SnapshotSummary;
+  /**
+   * Write what changed in the store since the import: the files of records that were
+   * created or modified, minus the files of records that were deleted. Every other
+   * file is left exactly as it is on disk. Throws `MarkdownConflictError`, before
+   * writing anything, when one of those files was changed on disk meanwhile or holds
+   * something the import did not load. Call it once, at the end of the session.
+   */
+  commit(): Promise<{ written: string[]; deleted: string[] }>;
+}
+
+/** What identifies one version of a file on disk without reading it */
+type FileStamp = string;
+
+async function stampOf(path: string): Promise<FileStamp | undefined> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return info.isFile() ? `${info.ino}:${info.size}:${info.mtimeNs}` : `not a file:${info.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stamp every file in `dir`, and in its subdirectories down to `depth` levels */
+async function stampDir(stamps: Map<string, FileStamp>, dir: string, depth: number): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (depth > 0) await stampDir(stamps, path, depth - 1);
+      continue;
+    }
+    const stamp = await stampOf(path);
+    if (stamp) stamps.set(path, stamp);
+  }
+}
+
+/**
+ * Stamp the files the selected sections live in. Taken before the import reads them,
+ * so a file that is edited at any later moment no longer matches its stamp.
+ */
+async function stampSectionFiles(
+  root: string,
+  sections: ReadonlySet<SnapshotSection>,
+  societiesDir: string
+): Promise<Map<string, FileStamp>> {
+  const stamps = new Map<string, FileStamp>();
+  const dirs: [SnapshotSection, string, number][] = [
+    ["manifest", join(MANIFEST_PATH, ".."), 0],
+    ["documents", ".", 0],
+    ["memory", MEMORY_DIR, 0],
+    ["orgs", ORGANIZATIONS_DIR, 0],
+    ["artifacts", ARTIFACTS_DIR, 0],
+    ["contracts", CONTRACTS_DIR, 0],
+    ["reputation", REPUTATION_DIR, 0],
+    ["projects", PROJECTS_DIR, 0],
+    ["tasks", PROJECTS_DIR, 2],
+    ["swarms", SWARMS_DIR, 0],
+  ];
+  for (const [section, dir, depth] of dirs) {
+    if (sectionEnabled(sections, section)) await stampDir(stamps, join(root, dir), depth);
+  }
+  await stampDir(stamps, join(root, STORE_META_DIR), 0);
+  if (sectionEnabled(sections, "societies") || sectionEnabled(sections, "experiments")) {
+    for (const name of await listDirNames(societiesDir)) {
+      await stampDir(stamps, join(societiesDir, name), 0);
+      await stampDir(stamps, join(societiesDir, name, "metrics"), 0);
+    }
+  }
+  return stamps;
+}
+
+/** An existing file that holds an empty collection: no record is lost by replacing it */
+function isEmptyCollection(path: string, content: string): boolean {
+  if (path.endsWith(".jsonl")) return content.trim() === "";
+  if (!path.endsWith(".json")) return false;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return Array.isArray(parsed) && parsed.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Read a sidecar metadata map for a merge; unlike the import, refuse what cannot be parsed */
+async function readMetaMapStrict(path: string, label: string): Promise<Record<string, unknown>> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf-8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.create(null);
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new MarkdownConflictError(
+      label,
+      "the file is not a JSON object, so it cannot be merged."
+    );
+  }
+  return Object.assign(Object.create(null), parsed);
+}
+
+/**
+ * Import a Markdown workspace into `store` and remember what was loaded, so that
+ * `commit()` can later write back only what changed in the store.
+ *
+ * The session does not lock anything: hold the workspace store lock around it
+ * (`withWorkspaceStore` does). Files of records the session did not change are never
+ * rewritten, so comments in them and edits made to them meanwhile survive. A file
+ * the import could not load is never written or deleted.
+ */
+export async function openMarkdownSession(
+  store: SocietyStore,
+  workspaceRoot: string,
+  options?: MarkdownSnapshotOptions
+): Promise<MarkdownSession> {
+  const sections = resolveSections(options);
+  const societiesDir = options?.societiesRoot ?? join(workspaceRoot, "societies");
+  const label = (path: string): string => {
+    const rel = relative(workspaceRoot, path);
+    return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
+  };
+
+  const stamps = await stampSectionFiles(workspaceRoot, sections, societiesDir);
+  const imported = await importMarkdown(workspaceRoot, store, options);
+  const baseline = await planExport(store, workspaceRoot, options);
+  const skipped = new Map(
+    imported.skipped.map((file) => [resolve(workspaceRoot, file.path), file.reason])
+  );
+  /** A file the import reported as not loaded is not ours to write or delete, whatever the store says */
+  const assertLoadable = (path: string): void => {
+    const reason = skipped.get(resolve(path));
+    if (reason !== undefined) {
+      throw new MarkdownConflictError(label(path), `the file was not loaded (${reason}).`);
+    }
+  };
+  // A record loaded from a place the stamps above do not cover is stamped now
+  for (const path of baseline.files.keys()) {
+    if (stamps.has(path)) continue;
+    const stamp = await stampOf(path);
+    if (stamp) stamps.set(path, stamp);
+  }
+
+  const commit = async (): Promise<{ written: string[]; deleted: string[] }> => {
+    const current = await planExport(store, workspaceRoot, options);
+
+    // Decide everything before the first write, so a conflict leaves the workspace untouched
+    const writes: [string, string][] = [];
+    for (const [path, content] of current.files) {
+      const loaded = baseline.files.has(path);
+      if (loaded && baseline.files.get(path) === content) continue;
+      assertLoadable(path);
+      const before = stamps.get(path);
+      const now = await stampOf(path);
+      if (loaded ? now !== before : now !== undefined) {
+        const onDisk =
+          now === undefined ? undefined : await readFile(path, "utf-8").catch(() => undefined);
+        if (onDisk === content) continue;
+        if (loaded) {
+          throw new MarkdownConflictError(
+            label(path),
+            now === undefined
+              ? "the file was removed from disk while the session was open."
+              : "the file was changed on disk while the session was open."
+          );
+        }
+        if (now !== before || onDisk === undefined || !isEmptyCollection(path, onDisk)) {
+          throw new MarkdownConflictError(
+            label(path),
+            "a file that the session did not load is in the way (it cannot be read as a record, or it was created while the session was open)."
+          );
+        }
+      }
+      writes.push([path, content]);
+    }
+
+    const deletes: string[] = [];
+    for (const path of baseline.files.keys()) {
+      if (current.files.has(path)) continue;
+      assertLoadable(path);
+      const now = await stampOf(path);
+      if (now === undefined) continue;
+      if (now !== stamps.get(path)) {
+        throw new MarkdownConflictError(
+          label(path),
+          "the record was deleted, but its file was changed on disk while the session was open."
+        );
+      }
+      deletes.push(path);
+    }
+
+    const merges: [string, Record<string, unknown>][] = [];
+    for (const [path, entries] of current.metaMaps) {
+      const loaded = baseline.metaMaps.get(path) ?? Object.create(null);
+      const changed = Object.keys(entries).filter(
+        (slug) => JSON.stringify(entries[slug]) !== JSON.stringify(loaded[slug])
+      );
+      const removed = Object.keys(loaded).filter((slug) => !(slug in entries));
+      if (changed.length === 0 && removed.length === 0) continue;
+      // Merge into what is on disk now, so entries of other records are kept as they are
+      const merged = await readMetaMapStrict(path, label(path));
+      for (const slug of changed) merged[slug] = entries[slug];
+      for (const slug of removed) delete merged[slug];
+      merges.push([path, merged]);
+    }
+
+    for (const [path, content] of writes) {
+      await atomicWriteFile(path, content);
+    }
+    for (const path of deletes) {
+      await unlink(path).catch(() => {});
+    }
+    for (const [path, merged] of merges) {
+      await safeWriteJson(path, merged);
+    }
+    return {
+      written: [...writes.map(([path]) => path), ...merges.map(([path]) => path)],
+      deleted: deletes,
+    };
+  };
+
+  return { imported, commit };
 }
 
 /**

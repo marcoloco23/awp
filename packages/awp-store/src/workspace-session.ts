@@ -1,9 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { join } from "node:path";
-import { withFileLock } from "@agent-workspace/utils";
+import { withStoreLock } from "@agent-workspace/utils";
 import {
-  exportMarkdown,
   importMarkdown,
+  openMarkdownSession,
   type SnapshotSection,
 } from "./markdown-snapshot.js";
 import { PostgresStore, type PgPoolLike } from "./postgres-store.js";
@@ -139,8 +138,9 @@ export interface WorkspaceStoreSessionOptions {
  *    In both cases a `mutate: true` session runs as one write transaction.
  * 3. Backward-compatible file-backed workspace snapshot: imports canonical Markdown
  *    files into an ephemeral `SqliteStore`, executes `fn(store)`, and — when
- *    `mutate: true` — atomically exports modified sections back via `exportMarkdown`
- *    under a workspace-level file lock.
+ *    `mutate: true` — writes back the files of the records `fn` created, changed or
+ *    deleted (and no other file) under a workspace-level file lock. Fails with a
+ *    `MarkdownConflictError` if one of those files was edited on disk meanwhile.
  */
 export async function withWorkspaceStore<T>(
   workspaceRoot: string,
@@ -177,17 +177,17 @@ export async function withWorkspaceStore<T>(
     const store = new SqliteStore({ path: ":memory:" });
     await store.initialize();
     try {
-      await importMarkdown(workspaceRoot, store, {
+      const snapshotOptions = {
         sections: options.sections,
         societiesRoot: options.societiesRoot,
-      });
-      const result = await fn(store);
-      if (options.mutate) {
-        await exportMarkdown(store, workspaceRoot, {
-          sections: options.sections,
-          societiesRoot: options.societiesRoot,
-        });
+      };
+      if (!options.mutate) {
+        await importMarkdown(workspaceRoot, store, snapshotOptions);
+        return await fn(store);
       }
+      const session = await openMarkdownSession(store, workspaceRoot, snapshotOptions);
+      const result = await fn(store);
+      await session.commit();
       return result;
     } finally {
       await store.close();
@@ -195,8 +195,7 @@ export async function withWorkspaceStore<T>(
   };
 
   if (options.mutate) {
-    const lockTarget = join(workspaceRoot, ".awp", "store.sync");
-    return withFileLock(lockTarget, runSession);
+    return withStoreLock(workspaceRoot, runSession);
   }
 
   return runSession();
