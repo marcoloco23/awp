@@ -8,18 +8,17 @@ import {
   VALID_TASK_STATUSES,
   suggestValidValue,
 } from "@agent-workspace/utils";
-import { requireWorkspaceRoot } from "../lib/cli-utils.js";
+import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import {
   validateSlug,
   slugToTaskPath,
   isPathTaken,
   loadProject,
-  saveProject,
   loadTask,
   listTasks,
   describeTask,
-  saveTask,
-  computeProjectCounts,
+  putTask,
+  putProjectCounts,
   checkReputationGates,
 } from "../lib/project.js";
 import { loadProfile } from "../lib/reputation.js";
@@ -48,70 +47,66 @@ export async function taskCreateCommand(
     process.exit(1);
   }
 
-  // Verify project exists
-  let project;
-  try {
-    project = await loadProject(root, projectSlug);
-  } catch {
-    console.error(`Project not found: ${projectSlug}`);
-    process.exit(1);
-  }
+  const { project, priority, fm } = await mutateWorkspace(
+    root,
+    ["projects", "tasks"],
+    async (store) => {
+      // Verify project exists
+      const project = await store.projects.get(projectSlug);
+      if (!project) {
+        fail(`Project not found: ${projectSlug}`);
+      }
 
-  // Check if task already exists
-  try {
-    await loadTask(root, projectSlug, taskSlug);
-    console.error(`Error: Task "${taskSlug}" already exists in project "${projectSlug}".`);
-    process.exit(1);
-  } catch {
-    // Good — doesn't exist yet
-  }
-  if (await isPathTaken(slugToTaskPath(root, projectSlug, taskSlug))) {
-    console.error(
-      `Error: projects/${projectSlug}/tasks/${taskSlug}.md already exists but is not a readable task.`
-    );
-    process.exit(1);
-  }
+      // Check if task already exists
+      if (await store.tasks.get(projectSlug, taskSlug)) {
+        fail(`Error: Task "${taskSlug}" already exists in project "${projectSlug}".`);
+      }
+      if (await isPathTaken(slugToTaskPath(root, projectSlug, taskSlug))) {
+        fail(
+          `Error: projects/${projectSlug}/tasks/${taskSlug}.md already exists but is not a readable task.`
+        );
+      }
 
-  const now = new Date().toISOString();
-  const title = options.title || taskSlug;
-  const priority = (options.priority as TaskFrontmatter["priority"]) || "medium";
-  const validPriorities = ["low", "medium", "high", "critical"];
-  if (!validPriorities.includes(priority)) {
-    console.error(`Invalid priority: ${priority}. Use: ${validPriorities.join(", ")}`);
-    process.exit(1);
-  }
+      const now = new Date().toISOString();
+      const title = options.title || taskSlug;
+      const priority = (options.priority as TaskFrontmatter["priority"]) || "medium";
+      const validPriorities = ["low", "medium", "high", "critical"];
+      if (!validPriorities.includes(priority)) {
+        fail(`Invalid priority: ${priority}. Use: ${validPriorities.join(", ")}`);
+      }
 
-  const blockedBy = options.blockedBy ? options.blockedBy.split(",").map((b) => b.trim()) : [];
+      const blockedBy = options.blockedBy ? options.blockedBy.split(",").map((b) => b.trim()) : [];
 
-  const fm: TaskFrontmatter = {
-    awp: AWP_VERSION,
-    cdp: CDP_VERSION,
-    type: "task",
-    id: `task:${projectSlug}/${taskSlug}`,
-    projectId: `project:${projectSlug}`,
-    title,
-    status: "pending",
-    priority,
-    created: now,
-    blockedBy,
-    blocks: [],
-  };
+      const fm: TaskFrontmatter = {
+        awp: AWP_VERSION,
+        cdp: CDP_VERSION,
+        type: "task",
+        id: `task:${projectSlug}/${taskSlug}`,
+        projectId: `project:${projectSlug}`,
+        title,
+        status: "pending",
+        priority,
+        created: now,
+        blockedBy,
+        blocks: [],
+      };
 
-  if (options.assignee) fm.assignee = options.assignee;
-  if (options.assigneeSlug) fm.assigneeSlug = options.assigneeSlug;
-  if (options.deadline) fm.deadline = options.deadline;
-  if (options.outputArtifact) fm.outputArtifact = options.outputArtifact;
-  if (options.contract) fm.contractSlug = options.contract;
+      if (options.assignee) fm.assignee = options.assignee;
+      if (options.assigneeSlug) fm.assigneeSlug = options.assigneeSlug;
+      if (options.deadline) fm.deadline = options.deadline;
+      if (options.outputArtifact) fm.outputArtifact = options.outputArtifact;
+      if (options.contract) fm.contractSlug = options.contract;
 
-  const body = `# ${title}\n\n` + `## Acceptance Criteria\n\n- \n\n## Notes\n\n- `;
+      const body = `# ${title}\n\n` + `## Acceptance Criteria\n\n- \n\n## Notes\n\n- `;
 
-  await saveTask(root, projectSlug, taskSlug, { frontmatter: fm, body });
+      await putTask(store, projectSlug, taskSlug, { frontmatter: fm, body });
 
-  // Update project task count
-  const counts = await computeProjectCounts(root, projectSlug);
-  project.frontmatter.taskCount = counts.taskCount;
-  project.frontmatter.completedCount = counts.completedCount;
-  await saveProject(root, projectSlug, project);
+      // Update project task count
+      await putProjectCounts(store, projectSlug);
+
+      return { project, priority, fm };
+    }
+  );
 
   console.log(`Created projects/${projectSlug}/tasks/${taskSlug}.md (${priority}, ${fm.status})`);
 
@@ -203,89 +198,91 @@ export async function taskUpdateCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let task;
-  try {
-    task = await loadTask(root, projectSlug, taskSlug);
-  } catch {
-    console.error(`Task not found: ${projectSlug}/${taskSlug}`);
-    process.exit(1);
-  }
+  // The project is loaded and written only when its counts can change
+  const updated = await mutateWorkspace(
+    root,
+    options.status ? ["projects", "tasks"] : ["tasks"],
+    async (store): Promise<{ fm: TaskFrontmatter; changes: string[] } | null> => {
+      const task = await store.tasks.get(projectSlug, taskSlug);
+      if (!task) {
+        fail(`Task not found: ${projectSlug}/${taskSlug}`);
+      }
 
-  const fm = task.frontmatter;
-  const changes: string[] = [];
+      const fm = task.frontmatter;
+      const changes: string[] = [];
 
-  if (options.status) {
-    // Try to normalize the status (accepts common typos like in_progress → in-progress)
-    const normalized = normalizeTaskStatus(options.status);
-    if (!normalized) {
-      const { message } = suggestValidValue(options.status, VALID_TASK_STATUSES);
-      console.error(`Invalid status: "${options.status}". ${message}`);
-      process.exit(1);
-    }
-    // Warn if we auto-corrected
-    if (normalized !== options.status.toLowerCase()) {
-      console.log(`  Note: Normalized "${options.status}" → "${normalized}"`);
-    }
-    fm.status = normalized as TaskFrontmatter["status"];
-    changes.push(`status → ${normalized}`);
-  }
+      if (options.status) {
+        // Try to normalize the status (accepts common typos like in_progress → in-progress)
+        const normalized = normalizeTaskStatus(options.status);
+        if (!normalized) {
+          const { message } = suggestValidValue(options.status, VALID_TASK_STATUSES);
+          fail(`Invalid status: "${options.status}". ${message}`);
+        }
+        // Warn if we auto-corrected
+        if (normalized !== options.status.toLowerCase()) {
+          console.log(`  Note: Normalized "${options.status}" → "${normalized}"`);
+        }
+        fm.status = normalized as TaskFrontmatter["status"];
+        changes.push(`status → ${normalized}`);
+      }
 
-  if (options.assignee) {
-    fm.assignee = options.assignee;
-    changes.push(`assignee → ${options.assignee}`);
-  }
-  if (options.assigneeSlug) {
-    fm.assigneeSlug = options.assigneeSlug;
-    changes.push(`assignee-slug → ${options.assigneeSlug}`);
+      if (options.assignee) {
+        fm.assignee = options.assignee;
+        changes.push(`assignee → ${options.assignee}`);
+      }
+      if (options.assigneeSlug) {
+        fm.assigneeSlug = options.assigneeSlug;
+        changes.push(`assignee-slug → ${options.assigneeSlug}`);
 
-    // Check reputation gates
-    let project;
-    try {
-      project = await loadProject(root, projectSlug);
-      const member = project.frontmatter.members.find((m) => m.slug === options.assigneeSlug);
-      if (member?.minReputation) {
+        // Check reputation gates
+        let project;
         try {
-          const profile = await loadProfile(root, options.assigneeSlug);
-          const result = checkReputationGates(
-            member,
-            profile.frontmatter.dimensions,
-            profile.frontmatter.domainCompetence,
-            new Date()
-          );
-          if (!result.passed) {
-            console.log("Reputation gate warnings:");
-            for (const w of result.warnings) {
-              console.log(`  [WARN] ${w}`);
+          project = await loadProject(root, projectSlug);
+          const member = project.frontmatter.members.find((m) => m.slug === options.assigneeSlug);
+          if (member?.minReputation) {
+            try {
+              const profile = await loadProfile(root, options.assigneeSlug);
+              const result = checkReputationGates(
+                member,
+                profile.frontmatter.dimensions,
+                profile.frontmatter.domainCompetence,
+                new Date()
+              );
+              if (!result.passed) {
+                console.log("Reputation gate warnings:");
+                for (const w of result.warnings) {
+                  console.log(`  [WARN] ${w}`);
+                }
+              }
+            } catch {
+              // No profile — that's ok
             }
           }
         } catch {
-          // No profile — that's ok
+          // Project not found — skip gate check
         }
       }
-    } catch {
-      // Project not found — skip gate check
-    }
-  }
 
-  if (changes.length === 0) {
+      if (changes.length === 0) {
+        skipWrite(null);
+      }
+
+      await putTask(store, projectSlug, taskSlug, task);
+
+      // Update project counts if status changed
+      if (options.status) {
+        await putProjectCounts(store, projectSlug);
+      }
+
+      return { fm, changes };
+    }
+  );
+
+  if (!updated) {
     console.log("No changes specified.");
     return;
   }
-
-  await saveTask(root, projectSlug, taskSlug, task);
-
-  // Update project counts if status changed
-  if (options.status) {
-    try {
-      const project = await loadProject(root, projectSlug);
-      const counts = await computeProjectCounts(root, projectSlug);
-      project.frontmatter.taskCount = counts.taskCount;
-      project.frontmatter.completedCount = counts.completedCount;
-      await saveProject(root, projectSlug, project);
-    } catch {
-      // Project update failed — non-fatal
-    }
-  }
+  const { fm, changes } = updated;
 
   console.log(`Updated ${projectSlug}/${taskSlug}: ${changes.join(", ")}`);
 

@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { ARTIFACTS_DIR } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, WorkspaceFile } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 import { validateSlug, getAgentDid } from "@agent-workspace/utils";
 
 // Re-export from @agent-workspace/utils for backwards compatibility
@@ -69,31 +69,25 @@ export async function listArtifacts(
 }
 
 /**
- * Persist an artifact through `SocietyStore`.
+ * Save an artifact in an open store session (see `mutateWorkspace`).
  */
-export async function saveArtifact(
-  workspaceRoot: string,
+export async function putArtifact(
+  store: SocietyStore,
   slug: string,
   file: Pick<WorkspaceFile<ArtifactFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
   const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      const existing = await store.artifacts.get(slug);
-      await store.artifacts.upsert({
-        slug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        scope: existing?.scope,
-        channel: existing?.channel,
-        ttlExpiresAt: existing?.ttlExpiresAt,
-        retracted: existing?.retracted,
-        retractedReason: existing?.retractedReason,
-        envelope: existing?.envelope,
-        updatedAt: file.frontmatter.lastModified ?? now,
-      });
-    },
-    { mutate: true, sections: ["artifacts"] }
-  );
+  const existing = await store.artifacts.get(slug);
+  await store.artifacts.upsert({
+    slug,
+    frontmatter: file.frontmatter,
+    body: file.body,
+    scope: existing?.scope,
+    channel: existing?.channel,
+    ttlExpiresAt: existing?.ttlExpiresAt,
+    retracted: existing?.retracted,
+    retractedReason: existing?.retractedReason,
+    envelope: existing?.envelope,
+    updatedAt: file.frontmatter.lastModified ?? now,
+  });
 }

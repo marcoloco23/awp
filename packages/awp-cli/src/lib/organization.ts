@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { ORGANIZATIONS_DIR } from "@agent-workspace/core";
 import type { OrganizationFrontmatter, WorkspaceFile } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -57,27 +57,20 @@ export async function listOrganizations(
   }));
 }
 
-/** Persist an organization unit through `SocietyStore`. */
-export async function saveOrganization(
-  workspaceRoot: string,
+/** Save an organization unit in an open store session (see `mutateWorkspace`). */
+export async function putOrganization(
+  store: SocietyStore,
   slug: string,
   file: Pick<WorkspaceFile<OrganizationFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      const existing = await store.orgs.get(slug);
-      await store.orgs.upsert({
-        slug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        policy: existing?.policy,
-        updatedAt: now,
-      });
-    },
-    { mutate: true, sections: ["orgs"] }
-  );
+  const existing = await store.orgs.get(slug);
+  await store.orgs.upsert({
+    slug,
+    frontmatter: file.frontmatter,
+    body: file.body,
+    policy: existing?.policy,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /** Ensure the organizations directory exists. */

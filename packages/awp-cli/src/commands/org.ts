@@ -5,6 +5,7 @@ import type {
   OrgKind,
   OrgMember,
   OrgCapability,
+  OrgBudget,
   OrgSpawnAuthority,
   OrgEscalation,
   OrgKPI,
@@ -21,7 +22,7 @@ import {
   getDescendants,
   checkMemberGates,
 } from "@agent-workspace/utils";
-import { requireWorkspaceRoot } from "../lib/cli-utils.js";
+import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import { getAgentDid } from "../lib/artifact.js";
 import { loadProfile } from "../lib/reputation.js";
 import {
@@ -30,7 +31,7 @@ import {
   orgIdToSlug,
   loadOrganization,
   listOrganizations,
-  saveOrganization,
+  putOrganization,
   ensureOrganizationsDir,
 } from "../lib/organization.js";
 
@@ -53,22 +54,23 @@ function titleize(slug: string): string {
     .join(" ");
 }
 
-/** Parse a tri-state boolean flag value (returns undefined when not provided). */
+/**
+ * Parse a tri-state boolean flag value (returns undefined when not provided).
+ * This and the two parsers below end the command with `fail`: call them inside `mutateWorkspace`.
+ */
 function parseBoolFlag(value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined;
   const s = value.trim().toLowerCase();
   if (["true", "yes", "1", "on"].includes(s)) return true;
   if (["false", "no", "0", "off"].includes(s)) return false;
-  console.error(`Invalid boolean value: "${value}". Use true or false.`);
-  process.exit(1);
+  fail(`Invalid boolean value: "${value}". Use true or false.`);
 }
 
 /** Parse a non-negative number flag, exiting on a bad value. */
 function parseNonNegative(value: string, label: string): number {
   const n = Number(value);
   if (isNaN(n) || n < 0) {
-    console.error(`Invalid ${label}: must be a non-negative number.`);
-    process.exit(1);
+    fail(`Invalid ${label}: must be a non-negative number.`);
   }
   return n;
 }
@@ -84,23 +86,20 @@ function parseMinReputation(specs: string[] | undefined): Record<string, number>
       const [dim, scoreStr] = parts;
       const score = parseFloat(scoreStr);
       if (isNaN(score) || score < 0 || score > 1) {
-        console.error(`Invalid score for ${dim}: must be 0.0-1.0`);
-        process.exit(1);
+        fail(`Invalid score for ${dim}: must be 0.0-1.0`);
       }
       minReputation[dim] = score;
     } else if (parts.length === 3 && parts[0] === "domain-competence") {
       const [, domain, scoreStr] = parts;
       const score = parseFloat(scoreStr);
       if (isNaN(score) || score < 0 || score > 1) {
-        console.error(`Invalid score for domain ${domain}: must be 0.0-1.0`);
-        process.exit(1);
+        fail(`Invalid score for domain ${domain}: must be 0.0-1.0`);
       }
       minReputation[`domain-competence:${domain}`] = score;
     } else {
-      console.error(
+      fail(
         `Invalid reputation format: ${spec}. Use "dimension:score" or "domain-competence:domain:score"`,
       );
-      process.exit(1);
     }
   }
 
@@ -137,72 +136,70 @@ export async function orgCreateCommand(
   await ensureOrganizationsDir(root);
 
   const filePath = slugToOrgPath(root, slug);
-  if (await fileExists(filePath)) {
-    console.error(`Organization "${slug}" already exists.`);
-    process.exit(1);
-  }
-
-  const now = new Date().toISOString();
-  const name = options.name ?? titleize(slug);
-  const accountableAgent = options.accountable ?? (await getAgentDid(root));
-  const humanOwner = options.humanOwner ?? "user:owner";
-  const parentId = options.parent ? `org:${options.parent}` : null;
-
-  // Advisory spawn-authority check against the parent.
-  if (parentId) {
-    const orgs = (await listOrganizations(root)).map((o) => o.frontmatter);
-    const tree = buildOrgTree(orgs);
-    if (!tree.byId.has(parentId)) {
-      console.error(`Parent organization "${parentId}" not found.`);
-      process.exit(1);
+  await mutateWorkspace(root, ["orgs"], async (store) => {
+    if (await fileExists(filePath)) {
+      fail(`Organization "${slug}" already exists.`);
     }
-    const check = canSpawnChild(tree, parentId, kind);
-    if (!check.allowed) {
-      console.log(`Warning: spawn-authority check failed for parent "${parentId}":`);
-      for (const reason of check.reasons) console.log(`  - ${reason}`);
-      console.log("Proceeding anyway — humans decide (OGP gates are advisory).");
-    }
-  }
 
-  const fm: OrganizationFrontmatter = {
-    awp: AWP_VERSION,
-    ogp: OGP_VERSION,
-    type: "organization",
-    id: `org:${slug}`,
-    name,
-    kind,
-    mission: options.mission ?? "Define the mission for this organization unit",
-    status: "forming",
-    created: now,
-    parent: parentId,
-    children: [],
-    accountableAgent,
-    humanOwner,
-    members: [],
-    capabilities: [],
-  };
+    const now = new Date().toISOString();
+    const name = options.name ?? titleize(slug);
+    const accountableAgent = options.accountable ?? (await getAgentDid(root));
+    const humanOwner = options.humanOwner ?? "user:owner";
+    const parentId = options.parent ? `org:${options.parent}` : null;
 
-  const body =
-    `# ${name}\n\n${fm.mission}\n\n` +
-    `- **Kind:** ${kind}\n` +
-    `- **Accountable agent:** ${accountableAgent}\n` +
-    `- **Human owner:** ${humanOwner}\n`;
-
-  await saveOrganization(root, slug, { frontmatter: fm, body });
-
-  // Keep the parent's denormalized children[] in sync.
-  if (parentId) {
-    try {
-      const parentSlug = orgIdToSlug(parentId);
-      const parent = await loadOrganization(root, parentSlug);
-      if (!parent.frontmatter.children.includes(fm.id)) {
-        parent.frontmatter.children.push(fm.id);
-        await saveOrganization(root, parentSlug, parent);
+    // Advisory spawn-authority check against the parent.
+    if (parentId) {
+      const orgs = (await store.orgs.list()).map((o) => o.frontmatter);
+      const tree = buildOrgTree(orgs);
+      if (!tree.byId.has(parentId)) {
+        fail(`Parent organization "${parentId}" not found.`);
       }
-    } catch {
-      console.log(`Note: could not update parent "${parentId}" children[].`);
+      const check = canSpawnChild(tree, parentId, kind);
+      if (!check.allowed) {
+        console.log(`Warning: spawn-authority check failed for parent "${parentId}":`);
+        for (const reason of check.reasons) console.log(`  - ${reason}`);
+        console.log("Proceeding anyway — humans decide (OGP gates are advisory).");
+      }
     }
-  }
+
+    const fm: OrganizationFrontmatter = {
+      awp: AWP_VERSION,
+      ogp: OGP_VERSION,
+      type: "organization",
+      id: `org:${slug}`,
+      name,
+      kind,
+      mission: options.mission ?? "Define the mission for this organization unit",
+      status: "forming",
+      created: now,
+      parent: parentId,
+      children: [],
+      accountableAgent,
+      humanOwner,
+      members: [],
+      capabilities: [],
+    };
+
+    const body =
+      `# ${name}\n\n${fm.mission}\n\n` +
+      `- **Kind:** ${kind}\n` +
+      `- **Accountable agent:** ${accountableAgent}\n` +
+      `- **Human owner:** ${humanOwner}\n`;
+
+    await putOrganization(store, slug, { frontmatter: fm, body });
+
+    // Keep the parent's denormalized children[] in sync.
+    if (parentId) {
+      const parentSlug = orgIdToSlug(parentId);
+      const parent = await store.orgs.get(parentSlug);
+      if (!parent) {
+        console.log(`Note: could not update parent "${parentId}" children[].`);
+      } else if (!parent.frontmatter.children.includes(fm.id)) {
+        parent.frontmatter.children.push(fm.id);
+        await putOrganization(store, parentSlug, parent);
+      }
+    }
+  });
 
   console.log(`Created organizations/${slug}.md (kind: ${kind}, status: forming)`);
 }
@@ -378,43 +375,43 @@ export async function orgUpdateCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
-
-  const changes: string[] = [];
-
-  if (options.status) {
-    if (!VALID_STATUSES.includes(options.status)) {
-      console.error(`Invalid status: ${options.status}. Use: ${VALID_STATUSES.join(", ")}`);
-      process.exit(1);
+  const changes = await mutateWorkspace(root, ["orgs"], async (store): Promise<string[] | null> => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
     }
-    org.frontmatter.status = options.status as OrganizationFrontmatter["status"];
-    changes.push(`status -> ${options.status}`);
-  }
-  if (options.mission) {
-    org.frontmatter.mission = options.mission;
-    changes.push("mission updated");
-  }
-  if (options.accountable) {
-    org.frontmatter.accountableAgent = options.accountable;
-    changes.push(`accountableAgent -> ${options.accountable}`);
-  }
-  if (options.humanOwner) {
-    org.frontmatter.humanOwner = options.humanOwner;
-    changes.push(`humanOwner -> ${options.humanOwner}`);
-  }
 
-  if (changes.length === 0) {
-    console.log("No changes specified.");
-    return;
-  }
+    const changes: string[] = [];
 
-  await saveOrganization(root, slug, org);
+    if (options.status) {
+      if (!VALID_STATUSES.includes(options.status)) {
+        fail(`Invalid status: ${options.status}. Use: ${VALID_STATUSES.join(", ")}`);
+      }
+      org.frontmatter.status = options.status as OrganizationFrontmatter["status"];
+      changes.push(`status -> ${options.status}`);
+    }
+    if (options.mission) {
+      org.frontmatter.mission = options.mission;
+      changes.push("mission updated");
+    }
+    if (options.accountable) {
+      org.frontmatter.accountableAgent = options.accountable;
+      changes.push(`accountableAgent -> ${options.accountable}`);
+    }
+    if (options.humanOwner) {
+      org.frontmatter.humanOwner = options.humanOwner;
+      changes.push(`humanOwner -> ${options.humanOwner}`);
+    }
+
+    if (changes.length === 0) {
+      console.log("No changes specified.");
+      skipWrite(null);
+    }
+
+    await putOrganization(store, slug, org);
+    return changes;
+  });
+  if (!changes) return;
   console.log(`Updated organization "${slug}": ${changes.join(", ")}`);
 }
 
@@ -428,43 +425,40 @@ export async function orgMemberAddCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
-
-  if (org.frontmatter.members.some((m) => m.did === did)) {
-    console.error(`Agent "${did}" is already a member of "${slug}".`);
-    process.exit(1);
-  }
-
-  const repSlug = (options.repSlug ?? did.split(":").pop() ?? did).toLowerCase();
-  if (!validateSlug(repSlug)) {
-    console.error(
-      `Could not derive a valid reputation slug from "${did}". Pass --rep-slug explicitly.`,
-    );
-    process.exit(1);
-  }
-  const member: OrgMember = {
-    did,
-    role: options.role ?? "contributor",
-    slug: repSlug,
-  };
-  if (options.seat) {
-    if (!["accountable", "contributor", "tool"].includes(options.seat)) {
-      console.error(`Invalid seat: ${options.seat}. Use: accountable, contributor, tool`);
-      process.exit(1);
+  const { repSlug, member } = await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
     }
-    member.seat = options.seat as OrgMember["seat"];
-  }
-  const minReputation = parseMinReputation(options.minReputation);
-  if (Object.keys(minReputation).length > 0) member.minReputation = minReputation;
 
-  org.frontmatter.members.push(member);
-  await saveOrganization(root, slug, org);
+    if (org.frontmatter.members.some((m) => m.did === did)) {
+      fail(`Agent "${did}" is already a member of "${slug}".`);
+    }
+
+    const repSlug = (options.repSlug ?? did.split(":").pop() ?? did).toLowerCase();
+    if (!validateSlug(repSlug)) {
+      fail(
+        `Could not derive a valid reputation slug from "${did}". Pass --rep-slug explicitly.`,
+      );
+    }
+    const member: OrgMember = {
+      did,
+      role: options.role ?? "contributor",
+      slug: repSlug,
+    };
+    if (options.seat) {
+      if (!["accountable", "contributor", "tool"].includes(options.seat)) {
+        fail(`Invalid seat: ${options.seat}. Use: accountable, contributor, tool`);
+      }
+      member.seat = options.seat as OrgMember["seat"];
+    }
+    const minReputation = parseMinReputation(options.minReputation);
+    if (Object.keys(minReputation).length > 0) member.minReputation = minReputation;
+
+    org.frontmatter.members.push(member);
+    await putOrganization(store, slug, org);
+    return { repSlug, member };
+  });
 
   console.log(`Added member ${repSlug} (${member.role}) to organization "${slug}"`);
 
@@ -489,22 +483,20 @@ export async function orgMemberAddCommand(
 export async function orgMemberRemoveCommand(slug: string, did: string): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
+  await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
+    }
 
-  const before = org.frontmatter.members.length;
-  org.frontmatter.members = org.frontmatter.members.filter((m) => m.did !== did);
-  if (org.frontmatter.members.length === before) {
-    console.error(`Agent "${did}" is not a member of "${slug}".`);
-    process.exit(1);
-  }
+    const before = org.frontmatter.members.length;
+    org.frontmatter.members = org.frontmatter.members.filter((m) => m.did !== did);
+    if (org.frontmatter.members.length === before) {
+      fail(`Agent "${did}" is not a member of "${slug}".`);
+    }
 
-  await saveOrganization(root, slug, org);
+    await putOrganization(store, slug, org);
+  });
   console.log(`Removed member ${did} from organization "${slug}"`);
 }
 
@@ -523,33 +515,32 @@ export async function orgCapabilityGrantCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
+  const irreversible = await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
+    }
 
-  if (org.frontmatter.capabilities.some((c) => c.name === name)) {
-    console.error(`Capability "${name}" is already granted to "${slug}".`);
-    process.exit(1);
-  }
+    if (org.frontmatter.capabilities.some((c) => c.name === name)) {
+      fail(`Capability "${name}" is already granted to "${slug}".`);
+    }
 
-  const irreversible = options.irreversible === true;
-  // Invariant: irreversible actions always require human approval.
-  let requiresApproval = options.requiresApproval === true;
-  if (irreversible && !requiresApproval) {
-    requiresApproval = true;
-    console.log(`Note: "${name}" is irreversible — requiresApproval set to true.`);
-  }
+    const irreversible = options.irreversible === true;
+    // Invariant: irreversible actions always require human approval.
+    let requiresApproval = options.requiresApproval === true;
+    if (irreversible && !requiresApproval) {
+      requiresApproval = true;
+      console.log(`Note: "${name}" is irreversible — requiresApproval set to true.`);
+    }
 
-  const capability: OrgCapability = { name, irreversible, requiresApproval };
-  if (options.description) capability.description = options.description;
-  if (options.approver) capability.approver = options.approver;
+    const capability: OrgCapability = { name, irreversible, requiresApproval };
+    if (options.description) capability.description = options.description;
+    if (options.approver) capability.approver = options.approver;
 
-  org.frontmatter.capabilities.push(capability);
-  await saveOrganization(root, slug, org);
+    org.frontmatter.capabilities.push(capability);
+    await putOrganization(store, slug, org);
+    return irreversible;
+  });
 
   console.log(
     `Granted capability "${name}" to "${slug}"` +
@@ -563,22 +554,20 @@ export async function orgCapabilityGrantCommand(
 export async function orgCapabilityRevokeCommand(slug: string, name: string): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
+  await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
+    }
 
-  const before = org.frontmatter.capabilities.length;
-  org.frontmatter.capabilities = org.frontmatter.capabilities.filter((c) => c.name !== name);
-  if (org.frontmatter.capabilities.length === before) {
-    console.error(`Capability "${name}" is not granted to "${slug}".`);
-    process.exit(1);
-  }
+    const before = org.frontmatter.capabilities.length;
+    org.frontmatter.capabilities = org.frontmatter.capabilities.filter((c) => c.name !== name);
+    if (org.frontmatter.capabilities.length === before) {
+      fail(`Capability "${name}" is not granted to "${slug}".`);
+    }
 
-  await saveOrganization(root, slug, org);
+    await putOrganization(store, slug, org);
+  });
   console.log(`Revoked capability "${name}" from organization "${slug}"`);
 }
 
@@ -632,66 +621,67 @@ export async function orgBudgetSetCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
-
-  if (options.period && !["one-time", "daily", "monthly"].includes(options.period)) {
-    console.error(`Invalid period: ${options.period}. Use: one-time, daily, monthly`);
-    process.exit(1);
-  }
-
-  const allocation: Record<string, number> = {};
-  for (const [flag, key] of [
-    ["tokens", "tokens"],
-    ["toolCalls", "toolCalls"],
-    ["spend", "spend"],
-  ] as const) {
-    if (options[flag] !== undefined) {
-      allocation[key] = parseNonNegative(options[flag] as string, flag);
+  const budget = await mutateWorkspace(root, ["orgs"], async (store): Promise<OrgBudget | null> => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
     }
-  }
 
-  const consumption: Record<string, number> = {};
-  for (const [flag, key] of [
-    ["usedTokens", "tokens"],
-    ["usedToolCalls", "toolCalls"],
-    ["usedSpend", "spend"],
-  ] as const) {
-    if (options[flag] !== undefined) {
-      consumption[key] = parseNonNegative(options[flag] as string, flag);
+    if (options.period && !["one-time", "daily", "monthly"].includes(options.period)) {
+      fail(`Invalid period: ${options.period}. Use: one-time, daily, monthly`);
     }
-  }
 
-  if (
-    Object.keys(allocation).length === 0 &&
-    Object.keys(consumption).length === 0 &&
-    !options.currency &&
-    !options.period
-  ) {
-    console.log("No budget values specified.");
-    return;
-  }
+    const allocation: Record<string, number> = {};
+    for (const [flag, key] of [
+      ["tokens", "tokens"],
+      ["toolCalls", "toolCalls"],
+      ["spend", "spend"],
+    ] as const) {
+      if (options[flag] !== undefined) {
+        allocation[key] = parseNonNegative(options[flag] as string, flag);
+      }
+    }
 
-  const existing = org.frontmatter.budget;
-  org.frontmatter.budget = {
-    currency: options.currency ?? existing?.currency ?? "tokens",
-    allocation: Object.keys(allocation).length > 0 ? allocation : (existing?.allocation ?? {}),
-    consumption:
-      Object.keys(consumption).length > 0 ? consumption : (existing?.consumption ?? {}),
-    ...(options.period || existing?.period
-      ? { period: (options.period ?? existing?.period) as "one-time" | "daily" | "monthly" }
-      : {}),
-  };
+    const consumption: Record<string, number> = {};
+    for (const [flag, key] of [
+      ["usedTokens", "tokens"],
+      ["usedToolCalls", "toolCalls"],
+      ["usedSpend", "spend"],
+    ] as const) {
+      if (options[flag] !== undefined) {
+        consumption[key] = parseNonNegative(options[flag] as string, flag);
+      }
+    }
 
-  await saveOrganization(root, slug, org);
+    if (
+      Object.keys(allocation).length === 0 &&
+      Object.keys(consumption).length === 0 &&
+      !options.currency &&
+      !options.period
+    ) {
+      console.log("No budget values specified.");
+      skipWrite(null);
+    }
+
+    const existing = org.frontmatter.budget;
+    const budget: OrgBudget = {
+      currency: options.currency ?? existing?.currency ?? "tokens",
+      allocation: Object.keys(allocation).length > 0 ? allocation : (existing?.allocation ?? {}),
+      consumption:
+        Object.keys(consumption).length > 0 ? consumption : (existing?.consumption ?? {}),
+      ...(options.period || existing?.period
+        ? { period: (options.period ?? existing?.period) as "one-time" | "daily" | "monthly" }
+        : {}),
+    };
+    org.frontmatter.budget = budget;
+
+    await putOrganization(store, slug, org);
+    return budget;
+  });
+  if (!budget) return;
   console.log(
-    `Set budget for "${slug}": allocation ${JSON.stringify(org.frontmatter.budget.allocation)}, ` +
-      `consumption ${JSON.stringify(org.frontmatter.budget.consumption)}`,
+    `Set budget for "${slug}": allocation ${JSON.stringify(budget.allocation)}, ` +
+      `consumption ${JSON.stringify(budget.consumption)}`,
   );
 }
 
@@ -704,46 +694,45 @@ export async function orgAuthoritySetCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
-
-  const existing = org.frontmatter.spawnAuthority;
-  const authority: OrgSpawnAuthority = {
-    canSpawnKinds: existing?.canSpawnKinds ?? [],
-  };
-  if (existing?.maxChildren !== undefined) authority.maxChildren = existing.maxChildren;
-  if (existing?.maxDepth !== undefined) authority.maxDepth = existing.maxDepth;
-  if (existing?.canRecruit !== undefined) authority.canRecruit = existing.canRecruit;
-
-  if (options.canSpawn !== undefined) {
-    const kinds = options.canSpawn
-      .split(",")
-      .map((k) => k.trim())
-      .filter(Boolean);
-    for (const k of kinds) {
-      if (!VALID_KINDS.includes(k as OrgKind)) {
-        console.error(`Invalid kind in --can-spawn: ${k}. Use: ${VALID_KINDS.join(", ")}`);
-        process.exit(1);
-      }
+  const authority = await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
     }
-    authority.canSpawnKinds = kinds as OrgKind[];
-  }
-  if (options.maxChildren !== undefined) {
-    authority.maxChildren = parseNonNegative(options.maxChildren, "--max-children");
-  }
-  if (options.maxDepth !== undefined) {
-    authority.maxDepth = parseNonNegative(options.maxDepth, "--max-depth");
-  }
-  const recruit = parseBoolFlag(options.canRecruit);
-  if (recruit !== undefined) authority.canRecruit = recruit;
 
-  org.frontmatter.spawnAuthority = authority;
-  await saveOrganization(root, slug, org);
+    const existing = org.frontmatter.spawnAuthority;
+    const authority: OrgSpawnAuthority = {
+      canSpawnKinds: existing?.canSpawnKinds ?? [],
+    };
+    if (existing?.maxChildren !== undefined) authority.maxChildren = existing.maxChildren;
+    if (existing?.maxDepth !== undefined) authority.maxDepth = existing.maxDepth;
+    if (existing?.canRecruit !== undefined) authority.canRecruit = existing.canRecruit;
+
+    if (options.canSpawn !== undefined) {
+      const kinds = options.canSpawn
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean);
+      for (const k of kinds) {
+        if (!VALID_KINDS.includes(k as OrgKind)) {
+          fail(`Invalid kind in --can-spawn: ${k}. Use: ${VALID_KINDS.join(", ")}`);
+        }
+      }
+      authority.canSpawnKinds = kinds as OrgKind[];
+    }
+    if (options.maxChildren !== undefined) {
+      authority.maxChildren = parseNonNegative(options.maxChildren, "--max-children");
+    }
+    if (options.maxDepth !== undefined) {
+      authority.maxDepth = parseNonNegative(options.maxDepth, "--max-depth");
+    }
+    const recruit = parseBoolFlag(options.canRecruit);
+    if (recruit !== undefined) authority.canRecruit = recruit;
+
+    org.frontmatter.spawnAuthority = authority;
+    await putOrganization(store, slug, org);
+    return authority;
+  });
   console.log(`Set spawn authority for "${slug}": ${JSON.stringify(authority)}`);
 }
 
@@ -761,32 +750,31 @@ export async function orgEscalationSetCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
-
-  const escalation: OrgEscalation = { ...(org.frontmatter.escalation ?? {}) };
-
-  if (options.escalateTo !== undefined) escalation.escalateTo = options.escalateTo;
-  if (options.confidenceThreshold !== undefined) {
-    const t = Number(options.confidenceThreshold);
-    if (isNaN(t) || t < 0 || t > 1) {
-      console.error("Invalid --confidence-threshold: must be 0.0-1.0.");
-      process.exit(1);
+  const escalation = await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
     }
-    escalation.confidenceThreshold = t;
-  }
-  const veto = parseBoolFlag(options.vetoPower);
-  if (veto !== undefined) escalation.vetoPower = veto;
-  const auto = parseBoolFlag(options.autoEscalateIrreversible);
-  if (auto !== undefined) escalation.autoEscalateIrreversible = auto;
 
-  org.frontmatter.escalation = escalation;
-  await saveOrganization(root, slug, org);
+    const escalation: OrgEscalation = { ...(org.frontmatter.escalation ?? {}) };
+
+    if (options.escalateTo !== undefined) escalation.escalateTo = options.escalateTo;
+    if (options.confidenceThreshold !== undefined) {
+      const t = Number(options.confidenceThreshold);
+      if (isNaN(t) || t < 0 || t > 1) {
+        fail("Invalid --confidence-threshold: must be 0.0-1.0.");
+      }
+      escalation.confidenceThreshold = t;
+    }
+    const veto = parseBoolFlag(options.vetoPower);
+    if (veto !== undefined) escalation.vetoPower = veto;
+    const auto = parseBoolFlag(options.autoEscalateIrreversible);
+    if (auto !== undefined) escalation.autoEscalateIrreversible = auto;
+
+    org.frontmatter.escalation = escalation;
+    await putOrganization(store, slug, org);
+    return escalation;
+  });
   console.log(`Set escalation config for "${slug}": ${JSON.stringify(escalation)}`);
 }
 
@@ -800,44 +788,42 @@ export async function orgKpiSetCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let org;
-  try {
-    org = await loadOrganization(root, slug);
-  } catch {
-    console.error(`Organization not found: ${slug}`);
-    process.exit(1);
-  }
+  const existing = await mutateWorkspace(root, ["orgs"], async (store) => {
+    const org = await store.orgs.get(slug);
+    if (!org) {
+      fail(`Organization not found: ${slug}`);
+    }
 
-  const kpis = org.frontmatter.kpis ?? [];
-  const existing = kpis.find((k) => k.name === name);
+    const kpis = org.frontmatter.kpis ?? [];
+    const existing = kpis.find((k) => k.name === name);
 
-  const target =
-    options.target !== undefined ? Number(options.target) : existing?.target;
-  if (target === undefined || isNaN(target)) {
-    console.error(`A numeric --target is required to define KPI "${name}".`);
-    process.exit(1);
-  }
+    const target =
+      options.target !== undefined ? Number(options.target) : existing?.target;
+    if (target === undefined || isNaN(target)) {
+      fail(`A numeric --target is required to define KPI "${name}".`);
+    }
 
-  if (options.direction && !["higher-is-better", "lower-is-better"].includes(options.direction)) {
-    console.error(
-      `Invalid --direction: ${options.direction}. Use: higher-is-better, lower-is-better`,
-    );
-    process.exit(1);
-  }
+    if (options.direction && !["higher-is-better", "lower-is-better"].includes(options.direction)) {
+      fail(
+        `Invalid --direction: ${options.direction}. Use: higher-is-better, lower-is-better`,
+      );
+    }
 
-  const kpi: OrgKPI = { name, target };
-  const current = options.current !== undefined ? Number(options.current) : existing?.current;
-  if (current !== undefined && !isNaN(current)) kpi.current = current;
-  const unit = options.unit ?? existing?.unit;
-  if (unit) kpi.unit = unit;
-  const direction = options.direction ?? existing?.direction;
-  if (direction) kpi.direction = direction as OrgKPI["direction"];
+    const kpi: OrgKPI = { name, target };
+    const current = options.current !== undefined ? Number(options.current) : existing?.current;
+    if (current !== undefined && !isNaN(current)) kpi.current = current;
+    const unit = options.unit ?? existing?.unit;
+    if (unit) kpi.unit = unit;
+    const direction = options.direction ?? existing?.direction;
+    if (direction) kpi.direction = direction as OrgKPI["direction"];
 
-  const next = kpis.filter((k) => k.name !== name);
-  next.push(kpi);
-  org.frontmatter.kpis = next;
+    const next = kpis.filter((k) => k.name !== name);
+    next.push(kpi);
+    org.frontmatter.kpis = next;
 
-  await saveOrganization(root, slug, org);
+    await putOrganization(store, slug, org);
+    return existing;
+  });
   console.log(`${existing ? "Updated" : "Added"} KPI "${name}" on organization "${slug}"`);
 }
 
