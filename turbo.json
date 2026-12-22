@@ -3,7 +3,12 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**", "schemas/**"]
+      "outputs": ["dist/**", ".next/**"]
+    },
+    "@agent-workspace/core#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/spec/schemas/**"],
+      "outputs": ["dist/**", "schemas/**"]
     },
     "dev": {
       "cache": false,

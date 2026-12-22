@@ -10,7 +10,7 @@ Run experiments testing how different manifestos affect agent societies. This sk
 
 ## Prerequisites
 
-- Node.js 18+
+- Node.js 22.13+
 - AWP CLI installed globally: `npm link -w packages/awp-cli` (from AWP repo) or `npm install -g @agent-workspace/cli`
 - API key set: `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
 

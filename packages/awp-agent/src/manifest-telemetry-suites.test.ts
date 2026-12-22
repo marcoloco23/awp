@@ -7,6 +7,7 @@
  * - OpenTelemetry GenAI multi-agent span emission (enabled vs disabled gating)
  */
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, afterEach } from "vitest";
 import { SqliteStore } from "@agent-workspace/store";
 import { createGovernancePolicy, createSeededRng } from "@agent-workspace/utils";
@@ -32,6 +33,7 @@ import {
   getGlobalTelemetry,
   InMemorySpanExporter,
   isOtelEnabledFromEnv,
+  serializeOtlpTracePayload,
 } from "./telemetry.js";
 import type { AgentAdapter, ManifestoConfig, SocietyConfig } from "./types.js";
 
@@ -364,6 +366,15 @@ describe("Phase 5: Pluggable verifiable task suites & blind arbiter", () => {
     expect(seenRedacted).not.toContain("agent-007");
     expect(seenRedacted).toContain("[REDACTED_DID]");
     expect(seenRedacted).toContain("[REDACTED_AGENT]");
+  });
+});
+
+describe("OTLP payload", () => {
+  it("names this package and its version as the instrumentation scope", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    expect(serializeOtlpTracePayload([])).toMatchObject({
+      resourceSpans: [{ scopeSpans: [{ scope: { name: pkg.name, version: pkg.version } }] }],
+    });
   });
 });
 

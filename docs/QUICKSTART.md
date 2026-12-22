@@ -2,7 +2,7 @@
 
 ## Build the checkout
 
-Use Node.js 22 and npm. Run these commands from a new checkout.
+Use Node.js 22.13 or later and npm. Run these commands from a new checkout.
 
 ```sh
 git clone https://github.com/marcoloco23/awp.git

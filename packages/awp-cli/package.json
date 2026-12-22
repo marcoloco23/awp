@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/cli",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "CLI for the Agent Workspace Protocol — init, validate, inspect, and manage agent workspaces",
   "license": "Apache-2.0",
   "type": "module",
@@ -8,7 +8,9 @@
     "awp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/helpers"
   ],
   "repository": {
     "type": "git",
@@ -28,7 +30,7 @@
     "a2a"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "tsc",
@@ -40,11 +42,11 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@agent-workspace/agent": "*",
-    "@agent-workspace/core": "*",
-    "@agent-workspace/store": "*",
-    "@agent-workspace/sync": "*",
-    "@agent-workspace/utils": "*",
+    "@agent-workspace/agent": "^0.11.0",
+    "@agent-workspace/core": "^0.11.0",
+    "@agent-workspace/store": "^0.11.0",
+    "@agent-workspace/sync": "^0.11.0",
+    "@agent-workspace/utils": "^0.11.0",
     "ajv": "^8.17.0",
     "ajv-formats": "^3.0.1",
     "bs58": "^6.0.0",

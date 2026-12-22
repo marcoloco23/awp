@@ -1,11 +1,11 @@
 {
   "name": "@agent-workspace/dashboard",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "description": "Human governance dashboard for AWP workspaces",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "next dev",
@@ -17,10 +17,10 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@agent-workspace/agent": "*",
-    "@agent-workspace/core": "*",
-    "@agent-workspace/store": "*",
-    "@agent-workspace/utils": "*",
+    "@agent-workspace/agent": "^0.11.0",
+    "@agent-workspace/core": "^0.11.0",
+    "@agent-workspace/store": "^0.11.0",
+    "@agent-workspace/utils": "^0.11.0",
     "@fontsource-variable/inter": "^5.2.8",
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
     "lucide-react": "^0.469.0",

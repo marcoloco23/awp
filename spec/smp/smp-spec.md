@@ -1,7 +1,7 @@
 # Shared Memory Protocol (SMP) Specification
 
 **Version:** 1.0 (Draft)
-**AWP Version:** 0.2.0
+**AWP Version:** 0.4.0
 **Status:** Working Draft
 **License:** Apache-2.0
 
@@ -44,7 +44,7 @@ Continue using daily memory for session logs. Continue using long-term memory fo
 
 ```yaml
 ---
-awp: "0.2.0"
+awp: "0.4.0"
 smp: "1.0"
 type: "knowledge-artifact"
 id: "artifact:<slug>"
@@ -293,7 +293,7 @@ The JSON Schema for knowledge artifact frontmatter is at `schemas/knowledge-arti
 
 ```yaml
 ---
-awp: "0.2.0"
+awp: "0.4.0"
 smp: "1.0"
 type: "knowledge-artifact"
 id: "artifact:quick-note"
@@ -316,7 +316,7 @@ Some knowledge worth preserving.
 
 ```yaml
 ---
-awp: "0.2.0"
+awp: "0.4.0"
 smp: "1.0"
 type: "knowledge-artifact"
 id: "artifact:llm-context-research"

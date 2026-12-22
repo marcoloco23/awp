@@ -1,6 +1,6 @@
 {
   "name": "awp",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "Agent Workspace Protocol \u2014 evidence, oversight and coordination for agent fleets",
@@ -22,7 +22,7 @@
   },
   "packageManager": "npm@11.4.2",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",

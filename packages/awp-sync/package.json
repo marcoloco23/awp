@@ -1,6 +1,6 @@
 {
   "name": "@agent-workspace/sync",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Workspace-to-workspace sync for the Agent Workspace Protocol",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,7 +13,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "repository": {
     "type": "git",
@@ -30,7 +31,7 @@
     "federation"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "tsc",
@@ -42,8 +43,8 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@agent-workspace/core": "*",
-    "@agent-workspace/utils": "*",
+    "@agent-workspace/core": "^0.11.0",
+    "@agent-workspace/utils": "^0.11.0",
     "simple-git": "4.3.0"
   },
   "devDependencies": {
