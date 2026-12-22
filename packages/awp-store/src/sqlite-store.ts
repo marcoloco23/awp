@@ -5,11 +5,13 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { OrgBudgetLine, ReputationSignal, WorkspaceManifest } from "@agent-workspace/core";
 import { applyReputationSignal, computeBudgetDebit } from "./budget-helpers.js";
 import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
+import { ApprovalAlreadyDecidedError } from "./types.js";
 import type {
   AddReputationSignalOptions,
   AgentFilter,
   AgentRecord,
   AgentStatus,
+  ApprovalConsumption,
   ApprovalDecision,
   ApprovalFilter,
   ApprovalRecord,
@@ -1105,7 +1107,7 @@ export class SqliteStore implements SocietyStore {
         const existing = await this.approvals.get(id);
         if (!existing) return null;
         if (existing.status !== "pending") {
-          throw new Error(`Approval "${id}" is already ${existing.status}`);
+          throw new ApprovalAlreadyDecidedError(id, existing.status);
         }
         const updated: ApprovalRecord = {
           ...existing,
@@ -1113,11 +1115,40 @@ export class SqliteStore implements SocietyStore {
           decisionBy: decision.decisionBy,
           decisionNote: decision.decisionNote,
           decidedAt: decision.decidedAt ?? new Date().toISOString(),
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         };
-        this.requireDb()
-          .prepare("UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ?")
+        // The status guard keeps a decision based on a stale read from overwriting the record.
+        const res = this.requireDb()
+          .prepare(
+            "UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ? AND status = 'pending'"
+          )
           .run(updated.status, JSON.stringify(updated), id);
+        if (Number(res.changes) === 0) {
+          const current = await this.approvals.get(id);
+          throw new ApprovalAlreadyDecidedError(id, current?.status ?? "decided");
+        }
         return updated;
+      });
+    },
+    consume: async (
+      id: string,
+      consumption: ApprovalConsumption
+    ): Promise<ApprovalRecord | null> => {
+      return this.withTransaction(async () => {
+        const existing = await this.approvals.get(id);
+        if (!existing || existing.status !== "approved") return null;
+        const updated: ApprovalRecord = {
+          ...existing,
+          status: "consumed",
+          consumedBy: consumption.consumedBy,
+          consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+        };
+        const res = this.requireDb()
+          .prepare(
+            "UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ? AND status = 'approved'"
+          )
+          .run(updated.status, JSON.stringify(updated), id);
+        return Number(res.changes) > 0 ? updated : null;
       });
     },
   };

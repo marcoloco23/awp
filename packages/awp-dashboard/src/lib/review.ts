@@ -23,3 +23,19 @@ export function reviewGroups(items: ApprovalRecord[]) {
   }
   return [...groups].map(([key, requests]) => ({ key, first: requests[0], requests }));
 }
+
+/**
+ * The principal the dashboard decides a request on behalf of: its designated
+ * approver, or the first escalation step when the approver is the requesting
+ * agent. `null` when the request is routed only to its requester, whose
+ * decision the policy engine refuses.
+ */
+export function approvalDecider(item: ApprovalRecord): string | null {
+  const requester = item.actorDid.trim();
+  return (
+    [item.approver, ...(item.escalationPath ?? [])]
+      .filter((p): p is string => typeof p === "string" && p.trim() !== "")
+      .map((principal) => principal.trim())
+      .find((principal) => principal !== requester) ?? null
+  );
+}

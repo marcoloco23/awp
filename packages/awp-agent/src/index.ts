@@ -125,6 +125,7 @@ export {
 // Deterministic PolicyEngine (Plane 2 Governance-as-Code)
 export {
   PolicyEngine,
+  ApprovalDecisionError,
   type PolicyRuleCategory,
   type PolicyDecision,
   type PolicyEngineOptions,
