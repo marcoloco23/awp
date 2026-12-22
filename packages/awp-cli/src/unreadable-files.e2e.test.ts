@@ -4,7 +4,7 @@
  */
 
 import { beforeAll, beforeEach, afterEach, describe, expect, it } from "vitest";
-import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -30,7 +30,7 @@ afterEach(async () => {
   await rm(WS, { recursive: true, force: true });
 });
 
-async function put(rel: string, content: string): Promise<void> {
+async function put(rel: string, content: string | Uint8Array): Promise<void> {
   await mkdir(dirname(join(WS, rel)), { recursive: true });
   await writeFile(join(WS, rel), content);
 }
@@ -130,11 +130,49 @@ describe("CLI — validate and status report files that could not be read", () =
     });
   }
 
-  it("validate fails for a file without frontmatter in a record directory, once", async () => {
-    await put("artifacts/notes.md", "Just notes.\n");
+  it("a file without any frontmatter in a record directory is a warning, and stays protected", async () => {
+    const files = [
+      "artifacts/README.md",
+      "artifacts/notes.md",
+      "contracts/TEMPLATE.md",
+      "projects/example-project/tasks/notes.md",
+    ];
+    for (const rel of files) await put(rel, "Just notes.\n");
+
+    for (const args of [["validate"], ["validate", "--quick"]]) {
+      const r = await runCli(args, WS);
+      for (const rel of files) {
+        expect(r.stdout.split(rel)).toHaveLength(2);
+        expect(r.stdout).toContain(`[WARN] ${rel} — not an AWP record, left untouched`);
+      }
+      expect(r.stdout).not.toContain("[FAIL]");
+      expect(r.stdout).toContain("Validation PASSED");
+      expect(r.code).toBe(0);
+    }
+
+    const status = await runCli(["status"], WS);
+    expect(status.stdout).toMatch(/\[WARN\] 4 files in record directories are not AWP records/);
+    expect(status.stdout).not.toMatch(/could not be read/);
+
+    const create = await runCli(["artifact", "create", "notes", "-t", "Notes"], WS);
+    expect(create.code).toBe(1);
+    expect(create.stderr).toMatch(/^Error: Refusing to overwrite artifacts\/notes\.md/m);
+    expect(await readFile(join(WS, "artifacts/notes.md"), "utf-8")).toBe("Just notes.\n");
+  });
+
+  it("frontmatter without the directory's type, and undecodable content, fail validation", async () => {
+    await put("artifacts/untyped.md", "---\ntitle: no type\n---\nNotes.\n");
+    await put("artifacts/other.md", "---\ntype: task\n---\nNotes.\n");
+    await put("artifacts/nul.md", "---\ntype: knowledge-artifact\n---\nbefore\0after\n");
+    await put("artifacts/latin1.md", Uint8Array.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
     const r = await runCli(["validate"], WS);
-    expect(r.stdout.match(/artifacts\/notes\.md/g)).toHaveLength(1);
-    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/notes\.md — not loaded: .*knowledge-artifact/);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/untyped\.md — not loaded: frontmatter type is missing/);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/other\.md — not loaded: frontmatter type is "task"/);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/nul\.md — not loaded: .*NUL/);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/latin1\.md — not loaded: .*UTF-8/);
+    for (const name of ["untyped", "other", "nul", "latin1"]) {
+      expect(r.stdout.split(`artifacts/${name}.md`)).toHaveLength(2);
+    }
     expect(r.code).toBe(1);
   });
 
@@ -184,6 +222,124 @@ describe("CLI — validate and status report files that could not be read", () =
     expect(json.health.status).toBe("warnings");
     expect(json.health.warnings.join("\n")).toMatch(/2 files could not be read/);
   });
+});
+
+describe("CLI — content is never dropped or replaced unseen", () => {
+  beforeEach(async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+  });
+
+  it("memory log keeps the text between two rules in a day file without frontmatter", async () => {
+    const rel = `memory/${today()}.md`;
+    const original = "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n";
+    await put(rel, original);
+
+    expect((await runCli(["validate"], WS)).code).toBe(0);
+    const r = await runCli(["memory", "log", "hello"], WS);
+    expect(r.code).toBe(0);
+    const after = await readFile(join(WS, rel), "utf-8");
+    expect(after).toContain(original);
+    expect(after).toContain("hello");
+  });
+
+  it("an unrelated artifact create leaves an artifact with a NUL byte or Latin-1 bytes byte-identical", async () => {
+    const example = await readFile(join(WS, "artifacts", "example-research.md"));
+    const nul = Buffer.concat([example, Buffer.from("tail\0more tail after the NUL\n")]);
+    const latin1 = Buffer.concat([example, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])]);
+    await put("artifacts/with-nul.md", nul);
+    await put("artifacts/with-latin1.md", latin1);
+    await rm(join(WS, "artifacts", "example-research.md"));
+
+    const r = await runCli(["artifact", "create", "unrelated-new", "-t", "New"], WS);
+    expect(r.code).toBe(0);
+    expect(nul.equals(await readFile(join(WS, "artifacts/with-nul.md")))).toBe(true);
+    expect(latin1.equals(await readFile(join(WS, "artifacts/with-latin1.md")))).toBe(true);
+  });
+
+  it("memory log refuses a binary day file", async () => {
+    const rel = `memory/${today()}.md`;
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x0d]);
+    await put(rel, bytes);
+    const r = await runCli(["memory", "log", "hello"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(new RegExp(`^Error: Refusing to overwrite ${rel}`, "m"));
+    expect(bytes.equals(await readFile(join(WS, rel)))).toBe(true);
+  });
+
+  it("artifact create does not replace a dangling symlink", async () => {
+    await symlink(join(WS, "nowhere", "target.md"), join(WS, "artifacts", "linked.md"));
+    const r = await runCli(["artifact", "create", "linked", "-t", "Linked"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/^Error: Refusing to overwrite artifacts\/linked\.md.*dangling symbolic link/m);
+    expect((await lstat(join(WS, "artifacts", "linked.md"))).isSymbolicLink()).toBe(true);
+  });
+
+  it("contract evaluate stops before saving when the delegate's profile is unreadable", async () => {
+    const create = await runCli(
+      ["contract", "create", "job", "--delegate", "did:awp:bob", "--delegate-slug", "bob", "--description", "Job"],
+      WS
+    );
+    expect(create.code).toBe(0);
+    await put("reputation/bob.md", BROKEN);
+    const contractBefore = await readFile(join(WS, "contracts/job.md"), "utf-8");
+    const scores = ["--completeness", "0.9", "--accuracy", "0.9", "--clarity", "0.9", "--timeliness", "0.9"];
+
+    const r = await runCli(["contract", "evaluate", "job", ...scores], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/^Error: Refusing to overwrite reputation\/bob\.md.*could not be read/m);
+    expect(r.stdout).not.toContain("Evaluated");
+    expect(await readFile(join(WS, "contracts/job.md"), "utf-8")).toBe(contractBefore);
+    expect(await readFile(join(WS, "reputation/bob.md"), "utf-8")).toBe(BROKEN);
+
+    // Without the unreadable file the evaluation goes through as before
+    await rm(join(WS, "reputation/bob.md"));
+    const ok = await runCli(["contract", "evaluate", "job", ...scores], WS);
+    expect(ok.code).toBe(0);
+    expect(ok.stdout).toContain("Evaluated contracts/job.md");
+  });
+
+  it("sync pull refuses to import over an unreadable local artifact and says so", async () => {
+    const remote = join(WS, "..", `${WS.split("/").pop()}-remote`);
+    await mkdir(remote, { recursive: true });
+    try {
+      await runCli(["init", ".", "--with-examples"], remote);
+      await runCli(["artifact", "create", "extra", "-t", "Extra"], remote);
+      await put("artifacts/extra.md", BROKEN);
+      expect((await runCli(["sync", "remote", "add", "peer", remote, "--transport", "local-fs"], WS)).code).toBe(0);
+
+      const diff = await runCli(["sync", "diff", "peer"], WS);
+      expect(diff.stdout).not.toMatch(/import\s+extra/);
+
+      const r = await runCli(["sync", "pull", "peer"], WS);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toMatch(/Refused:\s+extra — Local artifacts\/extra\.md could not be read/);
+      expect(await readFile(join(WS, "artifacts/extra.md"), "utf-8")).toBe(BROKEN);
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+    }
+  });
+
+  for (const [label, content] of [
+    ["has no frontmatter", "# Identity\n\nHand-written.\n"],
+    ["is empty", ""],
+    ["is binary", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x0d])],
+    ["has broken YAML", BROKEN],
+    ["is another kind of document", "---\ntype: soul\n---\n\nNot an identity.\n"],
+  ] as const) {
+    it(`identity generate refuses when IDENTITY.md ${label}`, async () => {
+      const bytes = Buffer.from(content);
+      await put("IDENTITY.md", bytes);
+      const manifestBefore = await readFile(join(WS, ".awp/workspace.json"), "utf-8");
+
+      const r = await runCli(["identity", "generate"], WS);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/^Error: IDENTITY\.md exists but is not a readable AWP identity document/m);
+      expect(r.stderr).not.toMatch(/^\s+at /m);
+      expect(bytes.equals(await readFile(join(WS, "IDENTITY.md")))).toBe(true);
+      expect(await readFile(join(WS, ".awp/workspace.json"), "utf-8")).toBe(manifestBefore);
+      expect(existsSync(join(WS, ".awp/private-key.pem"))).toBe(false);
+    });
+  }
 });
 
 describe("CLI — healthy workspaces stay clean", () => {

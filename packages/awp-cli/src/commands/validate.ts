@@ -10,7 +10,7 @@ import {
   ORGANIZATIONS_DIR,
   SWARMS_DIR,
 } from "@agent-workspace/core";
-import { SqliteStore, importMarkdown } from "@agent-workspace/store";
+import { listUnloadableFiles } from "@agent-workspace/store";
 import { loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile } from "../lib/frontmatter.js";
@@ -18,14 +18,14 @@ import { validateFrontmatter, validateManifest } from "../lib/schema.js";
 
 /**
  * Scan a directory for .md files and validate each against its schema.
- * Returns the number of errors found. Every path that got a [FAIL] line is added to
- * `failed`; a file without a frontmatter type is left to the unloadable-files report.
+ * Returns the number of errors found. Files in `unloadable` (the store could not load
+ * them) are left to the report at the end, which names the reason.
  */
 async function validateDirectory(
   root: string,
   relativeDir: string,
   _label: string,
-  failed: Set<string>
+  unloadable: ReadonlySet<string>
 ): Promise<{ errors: number; checked: number }> {
   const dir = join(root, relativeDir);
   let files: string[];
@@ -42,6 +42,7 @@ async function validateDirectory(
 
   for (const f of mdFiles) {
     const relPath = `${relativeDir}/${f}`;
+    if (unloadable.has(relPath)) continue;
     try {
       const parsed = await parseWorkspaceFile(join(dir, f));
       const fm = parsed.frontmatter;
@@ -56,12 +57,10 @@ async function validateDirectory(
         console.log(`  [FAIL] ${relPath}`);
         result.errors.forEach((e) => console.log(`         ${e}`));
         errors++;
-        failed.add(relPath);
       }
     } catch (err) {
       console.log(`  [FAIL] ${relPath} — unreadable: ${firstLine(err)}`);
       errors++;
-      failed.add(relPath);
     }
   }
 
@@ -74,7 +73,7 @@ async function validateDirectory(
  */
 async function validateProjectTasks(
   root: string,
-  failed: Set<string>
+  unloadable: ReadonlySet<string>
 ): Promise<{ errors: number; checked: number }> {
   const projectsDir = join(root, PROJECTS_DIR);
   let projectDirs: string[];
@@ -91,7 +90,7 @@ async function validateProjectTasks(
 
   for (const pDir of projectDirs) {
     const tasksRel = `${PROJECTS_DIR}/${pDir}/tasks`;
-    const result = await validateDirectory(root, tasksRel, "task", failed);
+    const result = await validateDirectory(root, tasksRel, "task", unloadable);
     totalErrors += result.errors;
     totalChecked += result.checked;
   }
@@ -103,45 +102,16 @@ function firstLine(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).split("\n")[0].replace(/:$/, "");
 }
 
-/**
- * Load the workspace the way every command does and return the files that exist but
- * were left out: unparseable frontmatter, a missing or unexpected type, a duplicate
- * id, a name that is not a safe path segment.
- */
-export async function findUnloadableFiles(
-  root: string
-): Promise<{ path: string; reason: string }[]> {
-  const store = new SqliteStore({ path: ":memory:" });
-  await store.initialize();
-  try {
-    const summary = await importMarkdown(root, store, {
-      sections: [
-        "documents",
-        "memory",
-        "orgs",
-        "artifacts",
-        "contracts",
-        "reputation",
-        "projects",
-        "tasks",
-        "swarms",
-        "societies",
-        "experiments",
-      ],
-    });
-    return summary.skipped;
-  } finally {
-    await store.close();
-  }
-}
-
 export async function validateCommand(options?: { quick?: boolean }): Promise<void> {
   const root = await requireWorkspaceRoot();
 
   console.log(`Validating workspace at ${root}...\n`);
   let hasErrors = false;
-  /** Paths that already have a [FAIL] line, so the unloadable-files report adds no second one */
-  const failed = new Set<string>();
+
+  // Files that exist but that the store cannot load, the way every command loads the
+  // workspace. They are reported at the end; the checks below leave them alone.
+  const skipped = await listUnloadableFiles(root);
+  const unloadable = new Set(skipped.map((file) => file.path));
 
   // 1. Validate manifest
   try {
@@ -161,6 +131,7 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
 
   // 2. Validate required files
   for (const file of REQUIRED_FILES) {
+    if (unloadable.has(file)) continue;
     const path = join(root, file);
     try {
       const parsed = await parseWorkspaceFile(path);
@@ -185,18 +156,16 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
         result.errors.forEach((e) => console.log(`         ${e}`));
         hasErrors = true;
       }
-    } catch (err) {
-      const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
-      const why = missing ? "file not found" : `unreadable: ${firstLine(err)}`;
-      console.log(`  [FAIL] ${file} — ${why}`);
+    } catch {
+      console.log(`  [FAIL] ${file} — file not found or unreadable`);
       hasErrors = true;
-      failed.add(file);
     }
   }
 
   // 3. Validate optional files (if they exist)
   for (const file of ALL_WORKSPACE_FILES) {
     if ((REQUIRED_FILES as readonly string[]).includes(file)) continue;
+    if (unloadable.has(file)) continue;
     const path = join(root, file);
     try {
       const parsed = await parseWorkspaceFile(path);
@@ -221,31 +190,31 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
   // 4. Scan content directories (unless --quick)
   if (!options?.quick) {
     // Artifacts
-    const artResult = await validateDirectory(root, ARTIFACTS_DIR, "artifact", failed);
+    const artResult = await validateDirectory(root, ARTIFACTS_DIR, "artifact", unloadable);
     if (artResult.errors > 0) hasErrors = true;
 
     // Reputation profiles
-    const repResult = await validateDirectory(root, REPUTATION_DIR, "reputation", failed);
+    const repResult = await validateDirectory(root, REPUTATION_DIR, "reputation", unloadable);
     if (repResult.errors > 0) hasErrors = true;
 
     // Contracts
-    const conResult = await validateDirectory(root, CONTRACTS_DIR, "contract", failed);
+    const conResult = await validateDirectory(root, CONTRACTS_DIR, "contract", unloadable);
     if (conResult.errors > 0) hasErrors = true;
 
     // Projects
-    const projResult = await validateDirectory(root, PROJECTS_DIR, "project", failed);
+    const projResult = await validateDirectory(root, PROJECTS_DIR, "project", unloadable);
     if (projResult.errors > 0) hasErrors = true;
 
     // Tasks (nested under project dirs)
-    const taskResult = await validateProjectTasks(root, failed);
+    const taskResult = await validateProjectTasks(root, unloadable);
     if (taskResult.errors > 0) hasErrors = true;
 
     // Organizations (OGP)
-    const orgResult = await validateDirectory(root, ORGANIZATIONS_DIR, "organization", failed);
+    const orgResult = await validateDirectory(root, ORGANIZATIONS_DIR, "organization", unloadable);
     if (orgResult.errors > 0) hasErrors = true;
 
     // Swarms
-    const swarmResult = await validateDirectory(root, SWARMS_DIR, "swarm", failed);
+    const swarmResult = await validateDirectory(root, SWARMS_DIR, "swarm", unloadable);
     if (swarmResult.errors > 0) hasErrors = true;
 
     const totalScanned =
@@ -259,16 +228,20 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
     if (totalScanned > 0) {
       console.log(`\n  Scanned ${totalScanned} content file(s).`);
     }
+
   }
 
-  // Files the store cannot load would otherwise be invisible. Also with --quick: the
-  // files are only parsed here, not checked against their schemas.
-  const skipped = await findUnloadableFiles(root);
-  for (const { path, reason } of skipped) {
-    if (failed.has(path)) continue;
-    console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
+  // Files the store cannot load would otherwise be invisible. Also with --quick: they
+  // were only parsed, not checked against their schemas. A file without any frontmatter
+  // in a record directory is not a damaged record, so it is a warning, not a failure.
+  for (const { path, reason, notRecord } of skipped) {
+    if (notRecord) {
+      console.log(`  [WARN] ${path} — not an AWP record, left untouched`);
+    } else {
+      console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
+      hasErrors = true;
+    }
   }
-  if (skipped.length > 0) hasErrors = true;
 
   console.log("");
   if (hasErrors) {

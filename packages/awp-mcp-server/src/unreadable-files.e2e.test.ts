@@ -102,6 +102,30 @@ describe("MCP server E2E — files that could not be read are never replaced", (
     expect(await readFile(join(WS, "projects/p1/tasks/t1.md"), "utf-8")).toBe(BROKEN);
   });
 
+  it("awp_workspace_status warns about unreadable files and files that are not records", async () => {
+    const healthy = JSON.parse((await call("awp_workspace_status", {})).text);
+    expect(healthy.health.warnings.join("\n")).not.toMatch(/could not be read|not an AWP record/);
+
+    await put("artifacts/foo.md", BROKEN);
+    await put("contracts/TEMPLATE.md", "Just notes.\n");
+    const status = JSON.parse((await call("awp_workspace_status", {})).text);
+    expect(status.health.ok).toBe(false);
+    const warnings = status.health.warnings.join("\n");
+    expect(warnings).toMatch(/1 file could not be read and will not be overwritten \(artifacts\/foo\.md\)/);
+    expect(warnings).toMatch(/1 file in record directories is not an AWP record.*contracts\/TEMPLATE\.md/);
+  });
+
+  it("awp_write_memory keeps the text between two rules in a day file without frontmatter", async () => {
+    const rel = `memory/${new Date().toISOString().split("T")[0]}.md`;
+    const original = "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n";
+    await put(rel, original);
+
+    expect((await call("awp_write_memory", { content: "hello" })).isError).toBe(false);
+    const after = await readFile(join(WS, rel), "utf-8");
+    expect(after).toContain(original);
+    expect(after).toContain("hello");
+  });
+
   it("awp_artifact_write updates an artifact whose frontmatter follows a blank line", async () => {
     expect((await call("awp_artifact_write", { slug: "foo", title: "Foo", content: "Version one body." })).isError).toBe(false);
     const raw = await readFile(join(WS, "artifacts/foo.md"), "utf-8");
