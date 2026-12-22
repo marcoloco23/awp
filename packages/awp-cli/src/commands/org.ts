@@ -194,9 +194,13 @@ export async function orgCreateCommand(
       const parent = await store.orgs.get(parentSlug);
       if (!parent) {
         console.log(`Note: could not update parent "${parentId}" children[].`);
-      } else if (!parent.frontmatter.children.includes(fm.id)) {
-        parent.frontmatter.children.push(fm.id);
-        await putOrganization(store, parentSlug, parent);
+      } else {
+        // A parent file written without children[] gets the field with its first child
+        const children = parent.frontmatter.children ?? [];
+        if (!children.includes(fm.id)) {
+          parent.frontmatter.children = [...children, fm.id];
+          await putOrganization(store, parentSlug, parent);
+        }
       }
     }
   });

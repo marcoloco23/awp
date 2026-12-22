@@ -4,11 +4,13 @@ import { listUnloadableFiles, UnreadableFileError } from "@agent-workspace/store
 import { requireWorkspaceRoot, mutateWorkspace, fail } from "../lib/cli-utils.js";
 import {
   validateSlug,
+  slugToContractPath,
   loadContract,
   listContracts,
   putContract,
   evaluateContract,
 } from "../lib/contract.js";
+import { isPathTaken } from "../lib/project.js";
 import { getAgentDid } from "../lib/artifact.js";
 
 /**
@@ -69,12 +71,19 @@ export async function contractCreateCommand(
     `Delegated to ${options.delegateSlug}: ${options.description}\n\n` +
     `## Status\nActive — awaiting completion.`;
 
-  await mutateWorkspace(root, ["contracts"], (store) =>
-    putContract(store, slug, {
+  await mutateWorkspace(root, ["contracts"], async (store) => {
+    // Check if contract already exists: creating it again would undo its evaluation
+    if (await store.contracts.get(slug)) {
+      fail(`Error: Contract "${slug}" already exists.`);
+    }
+    if (await isPathTaken(slugToContractPath(root, slug))) {
+      fail(`Error: contracts/${slug}.md already exists but is not a readable contract.`);
+    }
+    await putContract(store, slug, {
       frontmatter: fm,
       body,
-    })
-  );
+    });
+  });
   console.log(`Created contracts/${slug}.md (status: active)`);
 }
 

@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { mkdir, rm, realpath, readFile, readdir } from "node:fs/promises";
+import { mkdir, rm, realpath, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
-import { parseDocument } from "@agent-workspace/utils";
+import { parseDocument, withFileLock } from "@agent-workspace/utils";
 import { runCli, CLI_PATH, type CliResult } from "./helpers/cli.js";
 
 /**
@@ -222,6 +222,54 @@ describe("CLI across processes — one winner", () => {
       const fm = await frontmatter("swarms/hive.md");
       expect(fm.roles[0].assigned).toEqual([DID]);
       expect(fm.status).toBe("active");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "swarm recruit --auto judges candidates by the profiles it finds once it holds the lock",
+    async () => {
+      await ok([
+        "reputation", "signal", "bot",
+        "--dimension", "reliability", "--score", "0.9",
+        "--agent-did", DID, "--agent-name", "Bot",
+      ]);
+      await ok(["swarm", "create", "hive", "-g", "goal"]);
+      await ok(["swarm", "role", "add", "hive", "dev", "--min-reputation", "reliability:0.8"]);
+
+      // Hold the workspace lock as another writer would, start the recruit so that it waits,
+      // and let the candidate's score drop below the role's minimum before the lock is free.
+      let recruit!: Promise<CliResult>;
+      await withFileLock(join(WS, ".awp", "store.sync"), async () => {
+        recruit = runCli(["swarm", "recruit", "hive", "--auto"], WS);
+        await new Promise((r) => setTimeout(r, 4000));
+        const profilePath = join(WS, "reputation", "bot.md");
+        const raw = await readFile(profilePath, "utf-8");
+        expect(raw).toContain("score: 0.9");
+        await writeFile(profilePath, raw.replaceAll("score: 0.9", "score: 0.1"));
+      });
+
+      const r = await recruit;
+      expect(r.code).toBe(0);
+      expect(r.stdout).not.toContain("Assigned to dev");
+      expect((await frontmatter("swarms/hive.md")).roles[0].assigned).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "contract create creates one slug once",
+    async () => {
+      const results = await race(
+        indexes.map((i) => [
+          "contract", "create", "same",
+          "--delegate", DID, "--delegate-slug", "bot", "--description", `text-${i}`,
+        ]),
+      );
+
+      const done = succeeded(results);
+      expect(done).toHaveLength(1);
+      expect((await frontmatter("contracts/same.md")).task.description).toBe(`text-${done[0]}`);
     },
     TIMEOUT,
   );

@@ -212,7 +212,10 @@ export async function swarmRecruitCommand(
       if (!swarm) {
         fail(`Swarm not found: ${swarmSlug}`);
       }
-      const results = autoRecruitSwarm(swarm.frontmatter, profiles, now);
+      // Profiles too are read now, under the lock every reputation write takes. A read-only
+      // session reads them, so that saving the swarm does not rewrite the reputation files.
+      const profiles = (await listProfiles(root)).map((p) => p.frontmatter);
+      const results = autoRecruitSwarm(swarm.frontmatter, profiles, new Date());
       let anyAssigned = false;
 
       for (const result of results) {
