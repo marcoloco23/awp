@@ -1,9 +1,26 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { mkdir, rm, realpath, readFile, access } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  mkdir,
+  rm,
+  realpath,
+  readFile,
+  writeFile,
+  access,
+  appendFile,
+  chmod,
+  cp,
+  readdir,
+  stat,
+} from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { getSchemaPath } from "@agent-workspace/core";
+import { parseDocument } from "@agent-workspace/utils";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { runCli, CLI_PATH } from "./helpers/cli.js";
+
+const TEMPLATES_DIR = resolve(import.meta.dirname, "..", "..", "..", "templates");
 
 let WS: string;
 let scratchRoot: string;
@@ -62,6 +79,44 @@ describe("CLI E2E — workspace bootstrap", () => {
     expect(r.stdout).toContain("AWP Workspace");
     expect(r.stdout).toContain("Root:");
   });
+
+  it("init keeps every file of an existing workspace and creates only what is missing", async () => {
+    await runCli(["init", "."], WS);
+    await runCli(["identity", "generate"], WS);
+    const kept = [
+      ".awp/workspace.json",
+      ".awp/private-key.pem",
+      "IDENTITY.md",
+      "SOUL.md",
+      `memory/${new Date().toISOString().split("T")[0]}.md`,
+    ];
+    await runCli(["memory", "log", "my entry"], WS);
+    await appendFile(join(WS, "IDENTITY.md"), "my edit\n");
+    await appendFile(join(WS, "SOUL.md"), "my edit\n");
+    await rm(join(WS, "USER.md"));
+    const read = () => Promise.all(kept.map((f) => readFile(join(WS, f), "utf-8")));
+    const before = await read();
+    const manifest = JSON.parse(before[0]);
+    expect(manifest.agent.did).toMatch(/^did:key:/);
+
+    const r = await runCli(["init", ".", "--with-examples", "--name", "other"], WS);
+    expect(r.code).toBe(0);
+    expect(await read()).toEqual(before);
+    for (const f of kept.filter((f) => f !== ".awp/private-key.pem")) {
+      expect(r.stdout).toContain(`Kept ${f}`);
+    }
+    expect(r.stdout).toContain("Created USER.md");
+    expect(r.stdout).toContain("Created artifacts/example-research.md");
+    expect(r.stdout).toContain(manifest.id);
+  }, 20_000);
+
+  it("init keeps existing files in a directory that has no manifest yet", async () => {
+    await writeFile(join(WS, "SOUL.md"), "my soul\n");
+    const r = await runCli(["init", "."], WS);
+    expect(r.code).toBe(0);
+    expect(await readFile(join(WS, "SOUL.md"), "utf-8")).toBe("my soul\n");
+    await access(join(WS, ".awp", "workspace.json"));
+  });
 });
 
 describe("CLI E2E — identity", () => {
@@ -74,6 +129,35 @@ describe("CLI E2E — identity", () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toMatch(/DID: did:key:/);
     await access(join(WS, ".awp", "private-key.pem"));
+  });
+
+  it.skipIf(process.platform === "win32")("private key is only readable by its owner", async () => {
+    const keyPath = join(WS, ".awp", "private-key.pem");
+    await runCli(["identity", "generate"], WS);
+    expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
+
+    // A key written by an older CLI is tightened, not replaced
+    const key = await readFile(keyPath, "utf-8");
+    await chmod(keyPath, 0o644);
+    await runCli(["identity", "generate"], WS);
+    expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
+    expect(await readFile(keyPath, "utf-8")).toBe(key);
+  });
+
+  it("identity generate refuses to replace an existing private key", async () => {
+    await runCli(["identity", "generate"], WS);
+    const keyPath = join(WS, ".awp", "private-key.pem");
+    const manifestPath = join(WS, ".awp", "workspace.json");
+    const key = await readFile(keyPath, "utf-8");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf-8"));
+    delete manifest.agent.did;
+    await writeFile(manifestPath, JSON.stringify(manifest));
+
+    const r = await runCli(["identity", "generate"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("Private key .awp/private-key.pem already exists");
+    expect(await readFile(keyPath, "utf-8")).toBe(key);
+    expect(await readFile(manifestPath, "utf-8")).toBe(JSON.stringify(manifest));
   });
 
   it("identity export outputs an A2A agent card", async () => {
@@ -233,6 +317,46 @@ describe("CLI E2E — project + task", () => {
     const graph = await runCli(["task", "graph", "p1"], WS);
     expect(graph.code).toBe(0);
   });
+
+  it("project create and task create refuse to overwrite an existing item", async () => {
+    await runCli(["project", "create", "p1", "--title", "P1"], WS);
+    await runCli(["task", "create", "p1", "t1", "--title", "Task 1"], WS);
+    await runCli(["task", "update", "p1", "t1", "--status", "completed"], WS);
+    const projectPath = join(WS, "projects", "p1.md");
+    const taskPath = join(WS, "projects", "p1", "tasks", "t1.md");
+    const project = await readFile(projectPath, "utf-8");
+    const task = await readFile(taskPath, "utf-8");
+
+    const t = await runCli(["task", "create", "p1", "t1"], WS);
+    expect(t.code).toBe(1);
+    expect(t.stderr).toContain('Task "t1" already exists in project "p1".');
+    expect(await readFile(taskPath, "utf-8")).toBe(task);
+
+    const p = await runCli(["project", "create", "p1"], WS);
+    expect(p.code).toBe(1);
+    expect(p.stderr).toContain('Project "p1" already exists.');
+    expect(await readFile(projectPath, "utf-8")).toBe(project);
+  }, 20_000);
+
+  it("task list, project show and status show a task with a malformed id and flag it", async () => {
+    await runCli(["project", "create", "p1", "--title", "P1"], WS);
+    await runCli(["task", "create", "p1", "t1"], WS);
+    await runCli(["task", "update", "p1", "t1", "--status", "in-progress"], WS);
+    const taskPath = join(WS, "projects", "p1", "tasks", "t1.md");
+    const raw = await readFile(taskPath, "utf-8");
+    await writeFile(taskPath, raw.replace("task:p1/t1", "task:p1:t1"));
+
+    for (const args of [["task", "list", "p1"], ["project", "show", "p1"], ["status"]]) {
+      const r = await runCli(args, WS);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toMatch(/^ *t1 +in-progress/im);
+      expect(r.stdout).toMatch(/\[WARN\].*invalid id "task:p1:t1"/);
+    }
+
+    const json = JSON.parse((await runCli(["status", "--json"], WS)).stdout);
+    expect(json.activeTasks[0].taskSlug).toBe("t1");
+    expect(json.health.warnings).toEqual(['Task "t1" has invalid id "task:p1:t1"']);
+  }, 20_000);
 });
 
 describe("CLI E2E — swarm", () => {
@@ -408,4 +532,52 @@ describe("CLI E2E — sync remote", () => {
     expect(rem.code).toBe(0);
     expect(rem.stdout).toContain("removed");
   });
+});
+
+describe("CLI E2E — templates", () => {
+  for (const name of readdirSync(TEMPLATES_DIR)) {
+    const templateDir = join(TEMPLATES_DIR, name);
+
+    if (existsSync(join(templateDir, ".awp", "workspace.json"))) {
+      it(`templates/${name} is a valid workspace`, async () => {
+        await cp(templateDir, WS, { recursive: true });
+
+        const v = await runCli(["validate"], WS);
+        expect(v.stdout).not.toMatch(/\[(FAIL|WARN)\]/);
+        expect(v.code).toBe(0);
+
+        const status = await runCli(["status"], WS);
+        expect(status.code).toBe(0);
+        expect(status.stdout).not.toContain("invalid id");
+
+        const projects = (await readdir(join(WS, "projects"))).filter((f) => f.endsWith(".md"));
+        for (const project of projects) {
+          const list = await runCli(["task", "list", project.replace(/\.md$/, "")], WS);
+          expect(list.code).toBe(0);
+        }
+      }, 20_000);
+      continue;
+    }
+
+    for (const file of readdirSync(templateDir)) {
+      it(`templates/${name}/${file} is valid`, async () => {
+        const path = join(templateDir, file);
+        const { data } = parseDocument(await readFile(path, "utf-8"));
+
+        if (data.type === "manifesto") {
+          const r = await runCli(["manifesto", "validate", path], WS);
+          expect(r.stderr).not.toContain("validation failed");
+          expect(r.code).toBe(0);
+          return;
+        }
+
+        // `awp validate` has no command for a lone experiment file
+        expect(data.type).toBe("experiment");
+        const schema = JSON.parse(await readFile(getSchemaPath("experiment.schema.json"), "utf-8"));
+        const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+        validate(data);
+        expect(validate.errors ?? []).toEqual([]);
+      });
+    }
+  }
 });

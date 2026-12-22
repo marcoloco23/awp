@@ -7,7 +7,7 @@ import {
   CDP_VERSION,
   MANIFEST_PATH,
 } from "@agent-workspace/core";
-import { createDefaultManifest } from "../lib/workspace.js";
+import { createDefaultManifest, loadManifest } from "../lib/workspace.js";
 
 // ============================================================================
 // Example Files for --with-examples flag
@@ -400,6 +400,25 @@ timezone: ""
 The more you know, the better you can help. But remember — you're learning about a person, not building a dossier.
 `;
 
+/** Write a workspace file unless it already exists. Returns false if the existing file was kept. */
+async function createFile(root: string, relPath: string, content: string): Promise<boolean> {
+  try {
+    await writeFile(join(root, relPath), content, { encoding: "utf-8", flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    console.log(`  Kept ${relPath} (already exists)`);
+    return false;
+  }
+  console.log(`  Created ${relPath}`);
+  return true;
+}
+
+/** Create a workspace directory unless it already exists. */
+async function createDir(root: string, relPath: string): Promise<void> {
+  const created = await mkdir(join(root, relPath), { recursive: true });
+  console.log(created ? `  Created ${relPath}/` : `  Kept ${relPath}/ (already exists)`);
+}
+
 export async function initCommand(
   dir: string,
   options: { name?: string; withExamples?: boolean; agentName?: string }
@@ -418,36 +437,26 @@ export async function initCommand(
   const awpDir = join(root, ".awp");
   await mkdir(awpDir, { recursive: true });
 
-  const manifest = createDefaultManifest(name, agentName);
-  await writeFile(join(root, MANIFEST_PATH), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
-  console.log(`  Created ${MANIFEST_PATH}`);
+  const isNew = await createFile(
+    root,
+    MANIFEST_PATH,
+    JSON.stringify(createDefaultManifest(name, agentName), null, 2) + "\n"
+  );
+  const manifest = await loadManifest(root);
 
   // Create required files
-  await writeFile(join(root, "IDENTITY.md"), IDENTITY_TEMPLATE, "utf-8");
-  console.log("  Created IDENTITY.md");
-
-  await writeFile(join(root, "SOUL.md"), SOUL_TEMPLATE, "utf-8");
-  console.log("  Created SOUL.md");
+  await createFile(root, "IDENTITY.md", IDENTITY_TEMPLATE);
+  await createFile(root, "SOUL.md", SOUL_TEMPLATE);
 
   // Create optional files
-  await writeFile(join(root, "USER.md"), USER_TEMPLATE, "utf-8");
-  console.log("  Created USER.md");
+  await createFile(root, "USER.md", USER_TEMPLATE);
 
   // Create directories
-  await mkdir(join(root, "memory"), { recursive: true });
-  console.log("  Created memory/");
-
-  await mkdir(join(root, "artifacts"), { recursive: true });
-  console.log("  Created artifacts/");
-
-  await mkdir(join(root, "reputation"), { recursive: true });
-  console.log("  Created reputation/");
-
-  await mkdir(join(root, "contracts"), { recursive: true });
-  console.log("  Created contracts/");
-
-  await mkdir(join(root, "projects"), { recursive: true });
-  console.log("  Created projects/");
+  await createDir(root, "memory");
+  await createDir(root, "artifacts");
+  await createDir(root, "reputation");
+  await createDir(root, "contracts");
+  await createDir(root, "projects");
 
   // If --with-examples, create sample files in each directory
   if (options.withExamples) {
@@ -460,53 +469,43 @@ export async function initCommand(
     const agentDid = "did:key:zEXAMPLE"; // Placeholder until identity generate
 
     // Example artifact
-    await writeFile(
-      join(root, "artifacts", "example-research.md"),
-      EXAMPLE_ARTIFACT(agentDid, now),
-      "utf-8"
-    );
-    console.log("  Created artifacts/example-research.md");
+    await createFile(root, "artifacts/example-research.md", EXAMPLE_ARTIFACT(agentDid, now));
 
     // Example project
     await mkdir(join(root, "projects", "example-project", "tasks"), { recursive: true });
-    await writeFile(
-      join(root, "projects", "example-project.md"),
-      EXAMPLE_PROJECT(agentDid, agentSlug, now),
-      "utf-8"
+    await createFile(
+      root,
+      "projects/example-project.md",
+      EXAMPLE_PROJECT(agentDid, agentSlug, now)
     );
-    console.log("  Created projects/example-project.md");
 
     // Example task
-    await writeFile(
-      join(root, "projects", "example-project", "tasks", "example-task.md"),
-      EXAMPLE_TASK(now),
-      "utf-8"
-    );
-    console.log("  Created projects/example-project/tasks/example-task.md");
+    await createFile(root, "projects/example-project/tasks/example-task.md", EXAMPLE_TASK(now));
 
     // Example reputation profile
-    await writeFile(
-      join(root, "reputation", `${agentSlug}.md`),
-      EXAMPLE_REPUTATION(agentDid, agentSlug, agentName, now),
-      "utf-8"
+    await createFile(
+      root,
+      `reputation/${agentSlug}.md`,
+      EXAMPLE_REPUTATION(agentDid, agentSlug, agentName, now)
     );
-    console.log(`  Created reputation/${agentSlug}.md`);
 
     // Example contract
-    await writeFile(
-      join(root, "contracts", "example-contract.md"),
-      EXAMPLE_CONTRACT(agentDid, agentSlug, now, deadline),
-      "utf-8"
+    await createFile(
+      root,
+      "contracts/example-contract.md",
+      EXAMPLE_CONTRACT(agentDid, agentSlug, now, deadline)
     );
-    console.log("  Created contracts/example-contract.md");
 
     // Example memory entry
-    await writeFile(join(root, "memory", `${dateStr}.md`), EXAMPLE_MEMORY(now, dateStr), "utf-8");
-    console.log(`  Created memory/${dateStr}.md`);
+    await createFile(root, `memory/${dateStr}.md`, EXAMPLE_MEMORY(now, dateStr));
   }
 
   console.log("");
-  console.log(`AWP workspace initialized (${manifest.awp}).`);
+  console.log(
+    isNew
+      ? `AWP workspace initialized (${manifest.awp}).`
+      : `AWP workspace already initialized (${manifest.awp}). Existing files were kept.`
+  );
   console.log(`Workspace ID: ${manifest.id}`);
   console.log("");
 

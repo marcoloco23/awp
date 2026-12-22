@@ -2,7 +2,7 @@
 awp: "0.4.0"
 type: "task"
 cdp: "1.0"
-id: "task:website-redesign:api-integration"
+id: "task:website-redesign/api-integration"
 projectId: "project:website-redesign"
 title: "REST API Integration Layer"
 status: "in-progress"
@@ -12,9 +12,9 @@ priority: "high"
 created: "2026-01-15T10:30:00.000Z"
 deadline: "2026-02-10T17:00:00.000Z"
 blockedBy:
-  - "task:website-redesign:design-system"
+  - "task:website-redesign/design-system"
 blocks:
-  - "task:website-redesign:user-auth"
+  - "task:website-redesign/user-auth"
 tags:
   - backend
   - api

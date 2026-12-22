@@ -15,6 +15,7 @@ import {
   saveProject,
   loadTask,
   listTasks,
+  describeTask,
   saveTask,
   computeProjectCounts,
   checkReputationGates,
@@ -52,6 +53,15 @@ export async function taskCreateCommand(
   } catch {
     console.error(`Project not found: ${projectSlug}`);
     process.exit(1);
+  }
+
+  // Check if task already exists
+  try {
+    await loadTask(root, projectSlug, taskSlug);
+    console.error(`Error: Task "${taskSlug}" already exists in project "${projectSlug}".`);
+    process.exit(1);
+  } catch {
+    // Good — doesn't exist yet
   }
 
   const now = new Date().toISOString();
@@ -154,14 +164,20 @@ export async function taskListCommand(
   console.log(header);
   console.log("-".repeat(header.length));
 
+  const warnings: string[] = [];
   for (const t of tasks) {
     const tfm = t.frontmatter;
-    const taskSlug = tfm.id.split("/")[1];
+    const { slug: taskSlug, warning } = describeTask(t);
+    if (warning) warnings.push(warning);
     const assignee = tfm.assigneeSlug || "—";
     const deadline = tfm.deadline ? tfm.deadline.split("T")[0] : "—";
     console.log(
       `${taskSlug.padEnd(24)} ${tfm.status.padEnd(14)} ${tfm.priority.padEnd(10)} ${assignee.padEnd(20)} ${deadline}`
     );
+  }
+
+  for (const w of warnings) {
+    console.log(`  [WARN] ${w}`);
   }
 }
 

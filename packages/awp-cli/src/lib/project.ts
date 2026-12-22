@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PROJECTS_DIR } from "@agent-workspace/core";
 import type {
   ProjectFrontmatter,
@@ -12,6 +12,7 @@ import { withWorkspaceStore } from "@agent-workspace/store";
 import { computeDecayedScore } from "./reputation.js";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const TASK_ID_PATTERN = /^task:[a-z0-9][a-z0-9-]*\/([a-z0-9][a-z0-9-]*)$/;
 
 /**
  * Validate a slug.
@@ -148,6 +149,20 @@ export async function listTasks(
     body: rec.body,
     filePath: slugToTaskPath(workspaceRoot, projectSlug, rec.taskSlug),
   }));
+}
+
+/**
+ * Get a task's slug from its id, or from its file name (with a warning) if the id is malformed.
+ */
+export function describeTask(task: WorkspaceFile<TaskFrontmatter>): {
+  slug: string;
+  warning?: string;
+} {
+  const { id } = task.frontmatter;
+  const match = TASK_ID_PATTERN.exec(id);
+  if (match) return { slug: match[1] };
+  const slug = basename(task.filePath, ".md");
+  return { slug, warning: `Task "${slug}" has invalid id "${id}"` };
 }
 
 /**

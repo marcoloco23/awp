@@ -1,9 +1,9 @@
-import { writeFile } from "node:fs/promises";
+import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import bs58 from "bs58";
 import { MANIFEST_PATH, type AgentCard } from "@agent-workspace/core";
-import { loadManifest } from "../lib/workspace.js";
+import { fileExists, loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile, writeWorkspaceFile } from "../lib/frontmatter.js";
 import type { IdentityFrontmatter, SoulFrontmatter } from "@agent-workspace/core";
@@ -38,15 +38,38 @@ export async function identityGenerateCommand(): Promise<void> {
   const root = await requireWorkspaceRoot();
 
   const manifest = await loadManifest(root);
+  const keyPath = join(root, ".awp", "private-key.pem");
+  const keyExists = await fileExists(keyPath);
+
+  if (keyExists) {
+    // Older versions wrote the key world-readable
+    try {
+      await chmod(keyPath, 0o600);
+    } catch {
+      // Ignore chmod failures on filesystems that do not support POSIX permissions
+    }
+  }
 
   if (manifest.agent.did) {
     console.log(`Agent already has a DID: ${manifest.agent.did}`);
-    console.log("To regenerate, remove the 'did' field from .awp/workspace.json first.");
+    console.log(
+      "To regenerate, remove the 'did' field from .awp/workspace.json and move .awp/private-key.pem away first."
+    );
     return;
+  }
+
+  if (keyExists) {
+    console.error("Error: Private key .awp/private-key.pem already exists.");
+    console.error("To generate a new identity, move it away first.");
+    process.exit(1);
   }
 
   console.log("Generating Ed25519 key pair...");
   const { did, publicKeyMultibase, privateKeyPem } = generateDidKey();
+
+  // Save private key first, so the workspace never records a DID without its key
+  await writeFile(keyPath, privateKeyPem, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+  console.log(`  Saved private key to .awp/private-key.pem`);
 
   // Update manifest
   manifest.agent.did = did;
@@ -64,11 +87,6 @@ export async function identityGenerateCommand(): Promise<void> {
   } catch {
     console.log("  (Could not update IDENTITY.md — update manually)");
   }
-
-  // Save private key
-  const keyPath = join(root, ".awp", "private-key.pem");
-  await writeFile(keyPath, privateKeyPem, "utf-8");
-  console.log(`  Saved private key to .awp/private-key.pem`);
 
   console.log("");
   console.log(`DID: ${did}`);
