@@ -22,7 +22,7 @@
   },
   "packageManager": "npm@11.4.2",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",

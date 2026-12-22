@@ -9,7 +9,8 @@
   },
   "files": [
     "dist",
-    "!dist/**/*.test.*"
+    "!dist/**/*.test.*",
+    "!dist/helpers"
   ],
   "repository": {
     "type": "git",
@@ -29,7 +30,7 @@
     "a2a"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "tsc",

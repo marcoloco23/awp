@@ -6,7 +6,7 @@ AWP helps teams decide **when agents can act, when evidence should override a pr
 
 ## Explore 100 agents locally
 
-Use Node.js 22 and npm from the repository root. The recorded experiments run without an API key.
+Use Node.js 22.13 or later and npm from the repository root. The recorded experiments run without an API key.
 
 ```sh
 npm ci

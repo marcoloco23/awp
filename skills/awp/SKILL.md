@@ -221,7 +221,7 @@ AWP_WORKSPACE=~/clawd/awp-demo/jarvis awp status
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 22.13+
 - `@agent-workspace/cli` installed globally or via npx
 
 ```bash
