@@ -976,7 +976,6 @@ async function fingerprintSectionFiles(
   const seen = new Map<string, Fingerprint>();
   // The workspace root can hold anything; the import reads only its Markdown files
   const dirs: [SnapshotSection, string, number, string?][] = [
-    ["manifest", join(MANIFEST_PATH, ".."), 0],
     ["documents", ".", 0, ".md"],
     ["memory", MEMORY_DIR, 0],
     ["orgs", ORGANIZATIONS_DIR, 0],
@@ -992,7 +991,26 @@ async function fingerprintSectionFiles(
       await fingerprintDir(seen, join(root, dir), depth, suffix);
     }
   }
-  await fingerprintDir(seen, join(root, STORE_META_DIR), 0);
+  // Under `.awp/` only the files of the selected sections: the event log and whatever
+  // else is kept there can be large, and a session that does not load them must not read them
+  const files: [SnapshotSection, string][] = [
+    ["manifest", MANIFEST_PATH],
+    ["orgs", join(STORE_META_DIR, "org-meta.json")],
+    ["artifacts", join(STORE_META_DIR, "artifact-meta.json")],
+    ["contracts", join(STORE_META_DIR, "contract-meta.json")],
+    ["reputation", join(STORE_META_DIR, "reputation-meta.json")],
+    ["agents", join(STORE_META_DIR, "agents.json")],
+    ["messages", join(STORE_META_DIR, "messages.json")],
+    ["proposals", join(STORE_META_DIR, "proposals.json")],
+    ["ballots", join(STORE_META_DIR, "ballots.json")],
+    ["approvals", join(STORE_META_DIR, "approvals.json")],
+    ["events", join(STORE_META_DIR, "events.jsonl")],
+  ];
+  for (const [section, file] of files) {
+    if (sectionEnabled(sections, section)) {
+      seen.set(join(root, file), await fingerprintOf(join(root, file)));
+    }
+  }
   if (sectionEnabled(sections, "societies") || sectionEnabled(sections, "experiments")) {
     for (const name of await listDirNames(societiesDir)) {
       await fingerprintDir(seen, join(societiesDir, name), 0);
