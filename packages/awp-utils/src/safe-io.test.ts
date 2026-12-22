@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, writeFile, readdir, rm, mkdir, utimes } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, writeFile, readdir, rm, mkdir, utimes } from "node:fs/promises";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { hostname, tmpdir } from "node:os";
@@ -551,6 +551,44 @@ describe("machine identity of a lock", () => {
     }
   });
 
+  it("treats an empty environment variable as unset, and never writes into the current directory", async () => {
+    const home = join(testDir, "home");
+    const cwd = join(testDir, "cwd");
+    await mkdir(home);
+    await mkdir(cwd);
+    const script = join(testDir, "id-env.mjs");
+    await writeFile(
+      script,
+      `
+      const { getMachineId } = await import(${JSON.stringify(new URL("../dist/safe-io.js", import.meta.url).href)});
+      console.log(getMachineId());
+      `,
+      "utf-8"
+    );
+    const child = spawn(process.execPath, [script], {
+      cwd,
+      stdio: ["ignore", "pipe", "inherit"],
+      env: {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: "",
+        APPDATA: "",
+        AWP_MACHINE_ID_FILE: "",
+      },
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    await once(child, "exit");
+    expect(await readdir(cwd)).toEqual([]);
+    const stored =
+      process.platform === "win32"
+        ? join(home, "AppData", "Roaming", "awp", "machine-id")
+        : join(home, ".config", "awp", "machine-id");
+    expect((await readFile(stored, "utf-8")).trim()).toBe(out.trim());
+    expect(out.trim()).toMatch(/^[0-9a-f-]{36}$/);
+  }, 30_000);
+
   it("knows its own machine by the id, whatever the host name has become", async () => {
     const filePath = join(testDir, "data.md");
     const lockPath = `${filePath}.lock`;
@@ -583,10 +621,15 @@ describe("machine identity of a lock", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("withFileLock queue", () => {
-  /** A ticket as another waiter would have written it, queued one minute ago */
-  async function putTicket(lockPath: string, pid: number, deadline: number): Promise<string> {
+  /** A ticket as a waiter on another machine would have written it, `ageMs` ago */
+  async function putTicket(
+    lockPath: string,
+    pid: number,
+    deadline: number,
+    ageMs = 1000
+  ): Promise<string> {
     const pad = (ms: number) => String(ms).padStart(14, "0");
-    const name = [pad(Date.now() - 60_000), pad(deadline), pid, "ffffffff", "abcd1234"].join(".");
+    const name = [pad(Date.now() - ageMs), pad(deadline), pid, "ffffffff", "abcd1234"].join(".");
     await mkdir(`${lockPath}.queue`, { recursive: true });
     await writeFile(join(`${lockPath}.queue`, name), "", "utf-8");
     return join(`${lockPath}.queue`, name);
@@ -616,6 +659,91 @@ describe("withFileLock queue", () => {
     expect(await withFileLock(filePath, async () => "ran", { timeout: 2000 })).toBe("ran");
     expect(existsSync(`${filePath}.lock.queue`)).toBe(false);
   });
+
+  it("passes a ticket queued over a minute ago, whatever deadline it names", async () => {
+    const filePath = join(testDir, "data.md");
+    // Far-future deadline, another machine's tag: neither rule for its process applies
+    await putTicket(`${filePath}.lock`, process.pid, Date.now() + 86_400_000 * 365, 63_000);
+    const startedAt = Date.now();
+    expect(await withFileLock(filePath, async () => "ran", { timeout: 5000 })).toBe("ran");
+    expect(Date.now() - startedAt).toBeLessThan(400);
+  });
+
+  it("passes a first waiter that does not take a free lock", async () => {
+    const filePath = join(testDir, "data.md");
+    const queueDir = `${filePath}.lock.queue`;
+    // Queued just now by a live process that never looks: a stopped or planted waiter
+    const pad = (ms: number) => String(ms).padStart(14, "0");
+    const idle = [
+      pad(Date.now() - 50),
+      pad(Date.now() + 60_000),
+      process.pid,
+      "ffffffff",
+      "abcd1234",
+    ].join(".");
+    await mkdir(queueDir);
+    await writeFile(join(queueDir, idle), "", "utf-8");
+
+    const startedAt = Date.now();
+    expect(await withFileLock(filePath, async () => "ran", { timeout: 5000 })).toBe("ran");
+    const waited = Date.now() - startedAt;
+    expect(waited).toBeGreaterThan(300); // a waiter that is merely slow keeps its turn
+    expect(waited).toBeLessThan(2000);
+    // Its ticket was moved out of the way, so the next caller does not wait again
+    expect(existsSync(join(queueDir, idle))).toBe(false);
+  });
+
+  it("puts its ticket back when somebody removed it", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    const queueDir = `${lockPath}.queue`;
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+    const waiting = withFileLock(filePath, async () => "ran", { timeout: 10_000 });
+    const tickets = async (): Promise<string[]> => readdir(queueDir).catch(() => []);
+    const until = async (done: () => Promise<boolean>): Promise<void> => {
+      for (let i = 0; i < 300 && !(await done()); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    await until(async () => (await tickets()).length === 1);
+    const [mine] = await tickets();
+    expect(mine).toBeDefined();
+
+    await rm(queueDir, { recursive: true });
+    await until(async () => (await tickets()).includes(mine));
+    expect(await tickets()).toEqual([mine]);
+
+    await rm(lockPath);
+    expect(await waiting).toBe("ran");
+  });
+
+  it("says so when a file is where its queue directory should be", async () => {
+    const filePath = join(testDir, "data.md");
+    const lockPath = `${filePath}.lock`;
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+    await writeFile(`${lockPath}.queue`, "somebody's file", "utf-8");
+    await expect(withFileLock(filePath, async () => {}, { timeout: 300 })).rejects.toThrow(
+      /Cannot wait for the lock: .*data\.md\.lock\.queue is not a directory/
+    );
+    expect(await readFile(`${lockPath}.queue`, "utf-8")).toBe("somebody's file");
+    await rm(lockPath);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "says so when its queue directory cannot be written",
+    async () => {
+      const filePath = join(testDir, "data.md");
+      const lockPath = `${filePath}.lock`;
+      await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+      await mkdir(`${lockPath}.queue`, { mode: 0o555 });
+      try {
+        await expect(withFileLock(filePath, async () => {}, { timeout: 300 })).rejects.toThrow(
+          /Cannot wait for the lock: .*data\.md\.lock\.queue cannot be written \(EACCES\)/
+        );
+      } finally {
+        await chmod(`${lockPath}.queue`, 0o755);
+        await rm(lockPath);
+      }
+    }
+  );
 
   it("passes a waiter of this machine whose process is dead", async () => {
     const filePath = join(testDir, "data.md");
@@ -787,6 +915,61 @@ describe("withFileLock across processes", () => {
       expect((await readFile(`${target}.order`, "utf-8")).trim()).toBe("0 1 2 3 4 5");
     } finally {
       workers.forEach((w) => w.stop());
+    }
+  }, 60_000);
+});
+
+describe("a stopped process at the head of the queue", () => {
+  it("does not hold up the others, and takes its turn once it runs again", async () => {
+    const target = join(testDir, "data.md");
+    const lockPath = `${target}.lock`;
+    const script = join(testDir, "stopped.mjs");
+    await writeFile(
+      script,
+      `
+      import { appendFileSync } from "node:fs";
+      const { withFileLock } = await import(${JSON.stringify(new URL("../dist/safe-io.js", import.meta.url).href)});
+      await withFileLock(process.argv[2], async () => {
+        appendFileSync(process.argv[2] + ".log", "in " + Date.now() + "\\n");
+      }, { timeout: 60_000 });
+      `,
+      "utf-8"
+    );
+    // The helper queues up behind a lock this process holds, then is stopped
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, createdAt: "x" }), "utf-8");
+    const child = spawn(process.execPath, [script, target], { stdio: "inherit" });
+    try {
+      for (let i = 0; i < 500 && !existsSync(`${lockPath}.queue`); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect((await readdir(`${lockPath}.queue`)).length).toBe(1);
+      child.kill("SIGSTOP");
+      await new Promise((r) => setTimeout(r, 100));
+      await rm(lockPath);
+
+      const waits: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const startedAt = Date.now();
+        await withFileLock(target, async () => {}, { timeout: 8000 });
+        waits.push(Date.now() - startedAt);
+      }
+      expect(Math.max(...waits)).toBeLessThan(1500);
+      expect(waits[1]).toBeLessThan(300); // only the first caller pays for passing it
+
+      // Woken up while the lock is held, it waits; released, it gets the lock
+      let releasedAt = 0;
+      await withFileLock(target, async () => {
+        child.kill("SIGCONT");
+        await new Promise((r) => setTimeout(r, 400));
+        expect(existsSync(`${target}.log`)).toBe(false);
+        releasedAt = Date.now();
+      });
+      const [code] = await once(child, "exit");
+      expect(code).toBe(0);
+      const enteredAt = Number((await readFile(`${target}.log`, "utf-8")).split(" ")[1]);
+      expect(enteredAt).toBeGreaterThanOrEqual(releasedAt);
+    } finally {
+      child.kill("SIGKILL");
     }
   }, 60_000);
 });

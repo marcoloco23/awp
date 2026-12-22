@@ -118,12 +118,14 @@ function readMachineId(path: string): string | undefined {
  * created; lock files then carry the host name only.
  */
 export function getMachineId(): string | undefined {
+  // `||`, not `??`: a variable set to the empty string counts as unset, or the
+  // file would land in the current directory
   const path =
-    process.env.AWP_MACHINE_ID_FILE ??
+    process.env.AWP_MACHINE_ID_FILE ||
     join(
       process.platform === "win32"
-        ? (process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"))
-        : (process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config")),
+        ? process.env.APPDATA || join(homedir(), "AppData", "Roaming")
+        : process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
       "awp",
       "machine-id"
     );
@@ -301,6 +303,15 @@ async function removeLeftoverTempFiles(lockPath: string): Promise<void> {
 /** A ticket this long (ms) past the time its waiter gives up belongs to nobody */
 const TICKET_GRACE_MS = 2_000;
 
+/** No ticket is honoured for longer than this (ms) after it was queued, whatever deadline it names */
+const TICKET_MAX_MS = 60_000;
+
+/**
+ * The first waiter looks every few ms. One that leaves a free lock alone for this
+ * long (ms) is not running (stopped, paused in a debugger) and is passed.
+ */
+const IDLE_HEAD_MS = 500;
+
 function machineTag(): string {
   return createHash("sha256")
     .update(getMachineId() ?? hostname())
@@ -310,8 +321,9 @@ function machineTag(): string {
 
 /** Does the ticket belong to a process that is no longer waiting? */
 function isTicketAbandoned(name: string): boolean {
-  const [, deadline, pid, tag] = name.split(".");
-  if (!(Date.now() <= Number(deadline) + TICKET_GRACE_MS)) return true;
+  const [queuedAt, deadline, pid, tag] = name.split(".");
+  const until = Math.min(Number(deadline), Number(queuedAt) + TICKET_MAX_MS);
+  if (!(Date.now() <= until + TICKET_GRACE_MS)) return true;
   return tag === machineTag() && !isProcessAlive(Number(pid));
 }
 
@@ -327,22 +339,36 @@ async function enqueueTicket(queueDir: string, deadline: number, name?: string):
       await writeFile(join(queueDir, ticket), "");
       return ticket;
     } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException).code;
       // The last waiter to leave removed the directory just now, under either call
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= 20) throw err;
+      if (code === "ENOENT" && attempt < 20) continue;
+      if (code === "EEXIST" || code === "ENOTDIR") {
+        throw new Error(
+          `Cannot wait for the lock: ${queueDir} is not a directory. Move that file away, then try again.`
+        );
+      }
+      if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+        throw new Error(`Cannot wait for the lock: ${queueDir} cannot be written (${code}).`);
+      }
+      throw err;
     }
   }
 }
 
 /**
- * Count the waiters that are in the queue ahead of `ticket` (ahead of everybody
- * still to come, without one), removing abandoned tickets on the way.
+ * Look at the queue: how many waiters are ahead of `ticket` (ahead of everybody
+ * still to come, without one) and which is first. Abandoned tickets are removed on
+ * the way, and a ticket of the caller that somebody removed is put back.
  */
-async function countWaitersAhead(queueDir: string, ticket?: string): Promise<number> {
+async function waitersAhead(
+  queueDir: string,
+  ticket?: string
+): Promise<{ ahead: number; first?: string }> {
   const names = await readdir(queueDir).catch(() => [] as string[]);
   if (ticket !== undefined && !names.includes(ticket)) {
     await enqueueTicket(queueDir, 0, ticket);
   }
-  let ahead = 0;
+  const live: string[] = [];
   let removed = false;
   for (const name of names.sort()) {
     if (ticket !== undefined && name >= ticket) break;
@@ -350,17 +376,18 @@ async function countWaitersAhead(queueDir: string, ticket?: string): Promise<num
       await unlink(join(queueDir, name)).catch(() => {});
       removed = true;
     } else {
-      ahead += 1;
+      live.push(name);
     }
   }
   if (removed) await rmdir(queueDir).catch(() => {}); // Succeeds only when it is empty now
-  return ahead;
+  return { ahead: live.length, first: live[0] };
 }
 
 /**
  * Wait until the lock file can be created for `token`, breaking it only when stale.
  * A caller that finds the lock taken, or others waiting for it, queues up; the first
- * in the queue is the only one that tries for the lock.
+ * in the queue is the only one that tries for the lock. A first waiter that leaves a
+ * free lock untaken for `IDLE_HEAD_MS` is passed.
  */
 async function acquireLockFile(
   lockPath: string,
@@ -371,9 +398,23 @@ async function acquireLockFile(
   const startedAt = Date.now();
   const queueDir = `${lockPath}.queue`;
   let ticket: string | undefined;
+  let idleHead: { name: string; since: number } | undefined;
   try {
     for (;;) {
-      const ahead = await countWaitersAhead(queueDir, ticket);
+      const { ahead, first } = await waitersAhead(queueDir, ticket);
+      if (first !== undefined) {
+        // Tickets only order the waiters, so passing one never costs exclusion. Its
+        // ticket is removed: a waiter that is running puts it back at its next look
+        // and keeps its place, one that is not no longer holds up every hand-over.
+        const free = !existsSync(lockPath) || (await isLockStale(lockPath, staleThreshold));
+        if (!free || idleHead?.name !== first) {
+          idleHead = { name: first, since: Date.now() };
+        } else if (Date.now() - idleHead.since > IDLE_HEAD_MS) {
+          await unlink(join(queueDir, first)).catch(() => {});
+          idleHead = undefined;
+          continue;
+        }
+      }
       if (ahead === 0) {
         // A fresh payload per attempt: `createdAt` is when the lock was taken, not when the wait began
         const payload = JSON.stringify(
