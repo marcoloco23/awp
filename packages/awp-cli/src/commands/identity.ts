@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { createPrivateKey, generateKeyPairSync } from "node:crypto";
 import bs58 from "bs58";
 import { MANIFEST_PATH, type AgentCard } from "@agent-workspace/core";
-import { atomicWriteFile, keyPairFromPrivatePem, type AgentKeyPair } from "@agent-workspace/utils";
+import {
+  atomicWriteFile,
+  decodeWorkspaceText,
+  keyPairFromPrivatePem,
+  parseDocument,
+  type AgentKeyPair,
+} from "@agent-workspace/utils";
 import { loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile, writeWorkspaceFile } from "../lib/frontmatter.js";
@@ -92,10 +98,37 @@ export async function identityGenerateCommand(): Promise<void> {
   const { did, publicKeyMultibase, privateKeyPem } = keyPair;
 
   let identityFile: WorkspaceFile<IdentityFrontmatter> | null = null;
+  const identityPath = join(root, "IDENTITY.md");
+  let identityBytes: Buffer | null = null;
   try {
-    identityFile = await parseWorkspaceFile<IdentityFrontmatter>(join(root, "IDENTITY.md"));
-  } catch {
-    // Reported below, when IDENTITY.md cannot be updated
+    identityBytes = await readFile(identityPath);
+  } catch (err) {
+    // A missing IDENTITY.md is reported below, when it cannot be updated
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (identityBytes) {
+    // IDENTITY.md is rewritten below: only when it is what it is expected to be
+    let problem: string | undefined;
+    try {
+      const { data, content } = parseDocument(decodeWorkspaceText(identityBytes));
+      if (data.type !== "identity") {
+        problem = "its frontmatter type is not \"identity\"";
+      } else {
+        identityFile = {
+          frontmatter: data as unknown as IdentityFrontmatter,
+          body: content,
+          filePath: identityPath,
+        };
+      }
+    } catch (err) {
+      problem = (err instanceof Error ? err.message : String(err)).split("\n")[0].replace(/:$/, "");
+    }
+    if (problem) {
+      console.error(
+        `Error: IDENTITY.md exists but is not a readable AWP identity document (${problem}). Fix or move the file, then try again.`
+      );
+      process.exit(1);
+    }
   }
   const identityDid = identityFile?.frontmatter.did;
   if (identityDid && identityDid !== did) {

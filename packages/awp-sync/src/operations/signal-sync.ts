@@ -5,7 +5,7 @@
  * signals from remote workspaces with deduplication.
  */
 
-import { readFile, readdir, mkdir } from "node:fs/promises";
+import { lstat, readFile, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { REPUTATION_DIR, MANIFEST_PATH } from "@agent-workspace/core";
 import {
@@ -136,12 +136,29 @@ async function importSignalsLocked(workspace: string, batch: ExportedSignalBatch
       const firstSignal = signals[0];
       const slug = subjectDid.replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
       const newPath = join(repDir, `${slug}.md`);
+      // No readable profile declares this DID, yet the file a new one would be written
+      // to is there: it could not be read, or belongs to someone else. Never replace it.
+      if (await entryExists(newPath)) {
+        throw new Error(
+          `Refusing to overwrite ${REPUTATION_DIR}/${slug}.md: the file exists but is not a readable reputation profile for ${subjectDid}. Fix or move the file, then pull again.`
+        );
+      }
       const imported = await createProfileWithSignals(newPath, firstSignal, signals);
       totalImported += imported;
     }
   }
 
   return totalImported;
+}
+
+/** Whether `path` has a directory entry, including a symlink whose target is gone. */
+async function entryExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Find a reputation profile file by agent DID */

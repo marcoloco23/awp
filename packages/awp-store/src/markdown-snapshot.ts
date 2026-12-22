@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, stat, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
@@ -24,13 +25,16 @@ import {
   assertPathSegment,
   assertRelativeKey,
   atomicWriteFile,
+  hasFrontmatter,
   loadJsonFile,
   parseDocument,
+  readWorkspaceText,
   safeWriteJson,
   stringifyDocument,
   UnsafeNameError,
 } from "@agent-workspace/utils";
 import { verifyEventChain } from "./event-hash.js";
+import { SqliteStore } from "./sqlite-store.js";
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -105,6 +109,18 @@ export interface MarkdownSnapshotOptions {
   sections?: SnapshotSection[];
   /** Custom societies root directory (defaults to `<workspaceRoot>/societies`) */
   societiesRoot?: string;
+  /**
+   * `exportMarkdown` only: files a preceding `importMarkdown` found but could not load
+   * (its `summary.skipped`). The export refuses to write any of them and keeps their
+   * sidecar metadata.
+   */
+  protectedFiles?: SkippedFile[];
+  /**
+   * `exportMarkdown` only: keys of the documents the session loaded. When given, a
+   * document is written only to a path that is free or that one of these keys already
+   * owns, so a document key can never replace another record's file or a stray file.
+   */
+  knownDocuments?: string[];
 }
 
 /**
@@ -129,8 +145,9 @@ export interface SnapshotSummary {
   experiments: number;
   events: number;
   /**
-   * Files `importMarkdown` found but could not import because their name (or the id
-   * they declare) is not a safe path segment. Always empty for `exportMarkdown`.
+   * Files `importMarkdown` found on disk but could not load: unparseable frontmatter,
+   * a missing or unexpected `type`, an id another file already uses, a name that is
+   * not a safe path segment. Always empty for `exportMarkdown`.
    */
   skipped: SkippedFile[];
 }
@@ -142,6 +159,11 @@ export interface SkippedFile {
   /** Path relative to the workspace root (or absolute, under a custom societies root) */
   path: string;
   reason: string;
+  /**
+   * True for a file in a record directory that has no frontmatter at all (a README, a
+   * notes file): not a damaged record, just not a record. It is protected like the rest.
+   */
+  notRecord?: boolean;
 }
 
 const STORE_META_DIR = ".awp/store";
@@ -301,12 +323,223 @@ function pairedName(
 }
 
 /**
- * Record a file that was left out of an import because of its name. Other failures
- * (unreadable or unparseable files) keep being skipped silently, as before.
+ * Record a file that exists but was left out of an import, whatever the cause. Only a
+ * path with no directory entry at all (an optional root document, or a file deleted
+ * since the listing) is not a skip; a dangling symlink is an entry and is recorded.
  */
-function noteSkipped(summary: SnapshotSummary, path: string, err: unknown): void {
+async function noteSkipped(
+  summary: SnapshotSummary,
+  sourceDir: string,
+  path: string,
+  err: unknown
+): Promise<void> {
+  if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+    if (!(await entryExists(resolve(sourceDir, path)))) return;
+    summary.skipped.push({ path, reason: "dangling symbolic link: its target does not exist" });
+    return;
+  }
+  if (err instanceof NotARecordError) {
+    summary.skipped.push({ path, reason: err.message, notRecord: true });
+    return;
+  }
   if (err instanceof UnsafeNameError) {
     summary.skipped.push({ path, reason: err.message });
+    return;
+  }
+  // First line only: a YAML error continues with a code excerpt after "...:"
+  const text = err instanceof Error ? err.message : String(err);
+  const message = text.split("\n")[0].replace(/:$/, "");
+  const reason = /UNIQUE constraint failed|duplicate key/i.test(message)
+    ? "duplicate id: another file already uses the id in its frontmatter"
+    : /cannot be bound|NOT NULL constraint|null value in column/i.test(message)
+      ? `required frontmatter fields are missing or have the wrong type (${message})`
+      : message;
+  summary.skipped.push({ path, reason });
+}
+
+/** Whether `path` has a directory entry, including a symlink whose target is gone. */
+async function entryExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A file in a record directory that has no frontmatter at all. */
+class NotARecordError extends Error {}
+
+/**
+ * The error for a file in a record directory whose frontmatter does not declare the
+ * type that directory holds, or that has no frontmatter at all.
+ */
+function unexpectedType(raw: string, data: Record<string, unknown>, expected: string): Error {
+  if (!hasFrontmatter(raw)) {
+    return new NotARecordError(`no frontmatter: not an AWP record (expected type "${expected}")`);
+  }
+  const found = typeof data.type === "string" ? `"${data.type}"` : "missing";
+  return new Error(`frontmatter type is ${found}, expected "${expected}"`);
+}
+
+/**
+ * Thrown when a session tries to write a file that exists but could not be read on
+ * import: writing it would replace content nobody has seen.
+ */
+export class UnreadableFileError extends Error {
+  constructor(
+    readonly path: string,
+    readonly reason: string
+  ) {
+    super(
+      `Refusing to overwrite ${path}: the file exists but could not be read (${reason}). ` +
+        "Fix or move the file, then try again."
+    );
+    this.name = "UnreadableFileError";
+  }
+}
+
+/**
+ * Refuse an export that would write any file the preceding import could not load.
+ * A record can only sit at such a path because the session created it: the import
+ * left that key empty. Runs before anything is written.
+ */
+async function assertProtectedFilesUntouched(
+  store: SocietyStore,
+  targetDir: string,
+  societiesDir: string,
+  sections: ReadonlySet<SnapshotSection>,
+  taskDirs: ReadonlyMap<string, string>,
+  protectedFiles: SkippedFile[]
+): Promise<void> {
+  if (protectedFiles.length === 0) return;
+  const byPath = new Map(protectedFiles.map((file) => [resolve(targetDir, file.path), file]));
+  const check = (...segments: string[]) => {
+    const file = byPath.get(resolve(targetDir, ...segments));
+    if (file) throw new UnreadableFileError(file.path, file.reason);
+  };
+
+  if (sectionEnabled(sections, "documents") || sectionEnabled(sections, "memory")) {
+    for (const doc of await store.documents.list()) {
+      const isMemory = doc.key.startsWith(`${MEMORY_DIR}/`);
+      if (sectionEnabled(sections, isMemory ? "memory" : "documents")) check(doc.key);
+    }
+  }
+  const flat: [SnapshotSection, string, () => Promise<{ slug: string }[]>][] = [
+    ["orgs", ORGANIZATIONS_DIR, () => store.orgs.list()],
+    ["artifacts", ARTIFACTS_DIR, () => store.artifacts.list({ includeRetracted: true })],
+    ["contracts", CONTRACTS_DIR, () => store.contracts.list()],
+    ["reputation", REPUTATION_DIR, () => store.reputation.list()],
+    ["projects", PROJECTS_DIR, () => store.projects.list()],
+    ["swarms", SWARMS_DIR, () => store.swarms.list()],
+  ];
+  for (const [section, dir, list] of flat) {
+    if (!sectionEnabled(sections, section)) continue;
+    for (const { slug } of await list()) check(dir, `${slug}.md`);
+  }
+  if (sectionEnabled(sections, "tasks")) {
+    for (const task of await store.tasks.list()) {
+      const dir = taskDirs.get(task.projectSlug) ?? task.projectSlug;
+      check(PROJECTS_DIR, dir, "tasks", `${task.taskSlug}.md`);
+    }
+  }
+  if (sectionEnabled(sections, "societies") || sectionEnabled(sections, "experiments")) {
+    const societies = await store.societies.list();
+    const societiesById = new Map(societies.map((s) => [s.id, s]));
+    if (sectionEnabled(sections, "societies")) {
+      for (const soc of societies) {
+        check(societyExportDir(societiesDir, soc.id, soc.path), "society.json");
+      }
+    }
+    if (sectionEnabled(sections, "experiments")) {
+      for (const exp of await store.experiments.list()) {
+        const soc = societiesById.get(exp.societyId);
+        const socDir = societyExportDir(societiesDir, exp.societyId, soc?.path);
+        check(socDir, "metrics", `${exp.experimentId}.json`);
+      }
+    }
+  }
+}
+
+/** Top-level directories that hold tool state, never workspace documents. */
+const RESERVED_DOCUMENT_DIRS = new Set([".awp", ".git"]);
+
+/** Top-level directories whose files belong to a record section, not to documents. */
+const RECORD_DIRS = new Set(
+  [ARTIFACTS_DIR, CONTRACTS_DIR, REPUTATION_DIR, PROJECTS_DIR, ORGANIZATIONS_DIR, SWARMS_DIR].concat(
+    "societies"
+  )
+);
+
+/**
+ * Whether the file at `path` is a free-form workspace document (POLICY.md, a notes
+ * file an agent wrote earlier): readable text, outside the record directories, with
+ * AWP frontmatter. A plain file without frontmatter is somebody's file, not a document.
+ */
+async function isDocumentFile(path: string, key: string): Promise<boolean> {
+  if (RECORD_DIRS.has(key.split(/[\\/]/)[0].toLowerCase())) return false;
+  try {
+    const { data } = parseDocument(await readWorkspaceText(path));
+    return typeof data.awp === "string";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Refuse an export that would write a document over something that is not a document:
+ * a key under `.awp/` or `.git/`, or (in a session, where `knownDocuments` says what
+ * was loaded) a key whose path is taken by a file that the session did not load and
+ * that is not a document either: another record's file, a stray file, anything
+ * unreadable. A key whose path is free, a document the session loaded, and an existing
+ * free-form document are written as before.
+ */
+async function assertDocumentTargetsFree(
+  store: SocietyStore,
+  targetDir: string,
+  sections: ReadonlySet<SnapshotSection>,
+  knownDocuments: string[] | undefined
+): Promise<void> {
+  if (!sectionEnabled(sections, "documents") && !sectionEnabled(sections, "memory")) return;
+  const known = knownDocuments ? new Set(knownDocuments) : undefined;
+  for (const doc of await store.documents.list()) {
+    const isMemory = doc.key.startsWith(`${MEMORY_DIR}/`);
+    if (!sectionEnabled(sections, isMemory ? "memory" : "documents")) continue;
+    const top = doc.key.split(/[\\/]/)[0].toLowerCase();
+    if (RESERVED_DOCUMENT_DIRS.has(top)) {
+      throw new Error(
+        `Refusing to write document "${doc.key}": ${top}/ holds tool state, not workspace documents.`
+      );
+    }
+    if (!known || known.has(doc.key)) continue;
+    const path = join(targetDir, doc.key);
+    if ((await entryExists(path)) && !(await isDocumentFile(path, doc.key))) {
+      throw new Error(
+        `Refusing to overwrite ${doc.key}: the file exists and is not a workspace document. ` +
+          "Use the command for that kind of record, or move the file, then try again."
+      );
+    }
+  }
+}
+
+/**
+ * Carry the sidecar metadata of protected files in `dir` over into `meta`, which is
+ * about to replace the sidecar file at `metaPath`. Their records are not in the
+ * store, so the entries would otherwise be dropped.
+ */
+async function keepProtectedMeta<T>(
+  meta: Record<string, T>,
+  metaPath: string,
+  dir: string,
+  protectedFiles: SkippedFile[]
+): Promise<void> {
+  const slugs = protectedFiles
+    .filter((file) => file.path.startsWith(`${dir}/`) && file.path.endsWith(".md"))
+    .map((file) => file.path.slice(dir.length + 1, -".md".length));
+  if (slugs.length === 0) return;
+  const existing = await loadMetaMap<T>(metaPath);
+  for (const slug of slugs) {
+    if (existing[slug] !== undefined && meta[slug] === undefined) meta[slug] = existing[slug];
   }
 }
 
@@ -334,6 +567,10 @@ interface ExportPlan {
   files: Map<string, string>;
   /** Sidecar metadata maps under `.awp/store/`: absolute path -> entry per record slug */
   metaMaps: Map<string, Record<string, unknown>>;
+  /** Per sidecar map: the slugs of all records of its section, with or without an entry */
+  metaSlugs: Map<string, Set<string>>;
+  /** The paths in `files` that hold workspace documents */
+  documentPaths: Set<string>;
 }
 
 /** The text `safeWriteJson` writes for `data` */
@@ -348,6 +585,8 @@ async function planExport(
 ): Promise<ExportPlan> {
   const files = new Map<string, string>();
   const metaMaps = new Map<string, Record<string, unknown>>();
+  const metaSlugs = new Map<string, Set<string>>();
+  const documentPaths = new Set<string>();
   const sections = resolveSections(options);
   const societiesDir = options?.societiesRoot ?? join(targetDir, "societies");
   const metaDir = join(targetDir, STORE_META_DIR);
@@ -373,6 +612,9 @@ async function planExport(
   };
 
   const taskDirs = await assertExportNamesSafe(store, targetDir, sections);
+  const kept = options?.protectedFiles ?? [];
+  await assertProtectedFilesUntouched(store, targetDir, societiesDir, sections, taskDirs, kept);
+  await assertDocumentTargetsFree(store, targetDir, sections, options?.knownDocuments);
 
   // Manifest
   if (sectionEnabled(sections, "manifest")) {
@@ -393,6 +635,7 @@ async function planExport(
       assertRelativeKey(doc.key, "document key");
       const outPath = join(targetDir, doc.key);
       files.set(outPath, stringifyDocument(doc.body, doc.frontmatter));
+      documentPaths.add(outPath);
       summary.documents += 1;
     }
   }
@@ -413,7 +656,9 @@ async function planExport(
       }
       summary.orgs += 1;
     }
+    await keepProtectedMeta(orgMeta, join(metaDir, "org-meta.json"), ORGANIZATIONS_DIR, kept);
     metaMaps.set(join(metaDir, "org-meta.json"), orgMeta);
+    metaSlugs.set(join(metaDir, "org-meta.json"), new Set(orgs.map((record) => record.slug)));
   }
 
   // Artifacts (SMP + provenance blackboard metadata)
@@ -451,7 +696,9 @@ async function planExport(
       }
       summary.artifacts += 1;
     }
+    await keepProtectedMeta(artifactMeta, join(metaDir, "artifact-meta.json"), ARTIFACTS_DIR, kept);
     metaMaps.set(join(metaDir, "artifact-meta.json"), artifactMeta);
+    metaSlugs.set(join(metaDir, "artifact-meta.json"), new Set(artifacts.map((record) => record.slug)));
   }
 
   // Contracts (RDP)
@@ -469,7 +716,9 @@ async function planExport(
       }
       summary.contracts += 1;
     }
+    await keepProtectedMeta(contractMeta, join(metaDir, "contract-meta.json"), CONTRACTS_DIR, kept);
     metaMaps.set(join(metaDir, "contract-meta.json"), contractMeta);
+    metaSlugs.set(join(metaDir, "contract-meta.json"), new Set(contracts.map((record) => record.slug)));
   }
 
   // Reputation profiles (RDP + optional Track B integrity)
@@ -489,7 +738,9 @@ async function planExport(
       }
       summary.reputation += 1;
     }
+    await keepProtectedMeta(repMeta, join(metaDir, "reputation-meta.json"), REPUTATION_DIR, kept);
     metaMaps.set(join(metaDir, "reputation-meta.json"), repMeta);
+    metaSlugs.set(join(metaDir, "reputation-meta.json"), new Set(profiles.map((record) => record.slug)));
   }
 
   // Projects (CDP)
@@ -613,7 +864,7 @@ async function planExport(
     }
   }
 
-  return { summary, files, metaMaps };
+  return { summary, files, metaMaps, metaSlugs, documentPaths };
 }
 
 /**
@@ -643,7 +894,7 @@ export async function exportMarkdown(
 
 /**
  * Thrown by `MarkdownSession.commit` when a file the session has to write or delete
- * is not in the state the session loaded it in. Nothing has been written.
+ * changed on disk after the session first saw it. Nothing has been written.
  */
 export class MarkdownConflictError extends Error {
   constructor(
@@ -665,27 +916,33 @@ export interface MarkdownSession {
   /**
    * Write what changed in the store since the import: the files of records that were
    * created or modified, minus the files of records that were deleted. Every other
-   * file is left exactly as it is on disk. Throws `MarkdownConflictError`, before
-   * writing anything, when one of those files was changed on disk meanwhile or holds
-   * something the import did not load. Call it once, at the end of the session.
+   * file is left exactly as it is on disk. Before writing anything it throws
+   * `MarkdownConflictError` when one of those files changed on disk since the session
+   * first saw it, and `UnreadableFileError` when a file the import could not load is
+   * in the way. Call it once, at the end of the session.
    */
   commit(): Promise<{ written: string[]; deleted: string[] }>;
 }
 
-/** What identifies one version of a file on disk without reading it */
-type FileStamp = string;
+/** The content of a file reduced to a hash; undefined when there is no file */
+type Fingerprint = string | undefined;
 
-async function stampOf(path: string): Promise<FileStamp | undefined> {
+async function fingerprintOf(path: string): Promise<Fingerprint> {
   try {
-    const info = await stat(path, { bigint: true });
-    return info.isFile() ? `${info.ino}:${info.size}:${info.mtimeNs}` : `not a file:${info.ino}`;
-  } catch {
-    return undefined;
+    return createHash("sha256").update(await readFile(path)).digest("hex");
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && !(await entryExists(path))) return undefined;
+    return `unreadable: ${code}`;
   }
 }
 
-/** Stamp every file in `dir`, and in its subdirectories down to `depth` levels */
-async function stampDir(stamps: Map<string, FileStamp>, dir: string, depth: number): Promise<void> {
+/** Fingerprint every file in `dir`, and in its subdirectories down to `depth` levels */
+async function fingerprintDir(
+  seen: Map<string, Fingerprint>,
+  dir: string,
+  depth: number
+): Promise<void> {
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -695,24 +952,24 @@ async function stampDir(stamps: Map<string, FileStamp>, dir: string, depth: numb
   for (const entry of entries) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (depth > 0) await stampDir(stamps, path, depth - 1);
+      if (depth > 0) await fingerprintDir(seen, path, depth - 1);
       continue;
     }
-    const stamp = await stampOf(path);
-    if (stamp) stamps.set(path, stamp);
+    seen.set(path, await fingerprintOf(path));
   }
 }
 
 /**
- * Stamp the files the selected sections live in. Taken before the import reads them,
- * so a file that is edited at any later moment no longer matches its stamp.
+ * Fingerprint the files the selected sections live in. Taken before the import reads
+ * them: a file that changes at any later moment, even while it is being imported, no
+ * longer matches, whatever its size and timestamps say.
  */
-async function stampSectionFiles(
+async function fingerprintSectionFiles(
   root: string,
   sections: ReadonlySet<SnapshotSection>,
   societiesDir: string
-): Promise<Map<string, FileStamp>> {
-  const stamps = new Map<string, FileStamp>();
+): Promise<Map<string, Fingerprint>> {
+  const seen = new Map<string, Fingerprint>();
   const dirs: [SnapshotSection, string, number][] = [
     ["manifest", join(MANIFEST_PATH, ".."), 0],
     ["documents", ".", 0],
@@ -726,16 +983,16 @@ async function stampSectionFiles(
     ["swarms", SWARMS_DIR, 0],
   ];
   for (const [section, dir, depth] of dirs) {
-    if (sectionEnabled(sections, section)) await stampDir(stamps, join(root, dir), depth);
+    if (sectionEnabled(sections, section)) await fingerprintDir(seen, join(root, dir), depth);
   }
-  await stampDir(stamps, join(root, STORE_META_DIR), 0);
+  await fingerprintDir(seen, join(root, STORE_META_DIR), 0);
   if (sectionEnabled(sections, "societies") || sectionEnabled(sections, "experiments")) {
     for (const name of await listDirNames(societiesDir)) {
-      await stampDir(stamps, join(societiesDir, name), 0);
-      await stampDir(stamps, join(societiesDir, name, "metrics"), 0);
+      await fingerprintDir(seen, join(societiesDir, name), 0);
+      await fingerprintDir(seen, join(societiesDir, name, "metrics"), 0);
     }
   }
-  return stamps;
+  return seen;
 }
 
 /** An existing file that holds an empty collection: no record is lost by replacing it */
@@ -766,10 +1023,7 @@ async function readMetaMapStrict(path: string, label: string): Promise<Record<st
     parsed = undefined;
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new MarkdownConflictError(
-      label,
-      "the file is not a JSON object, so it cannot be merged."
-    );
+    throw new UnreadableFileError(label, "it is not a JSON object, so nothing can be merged into it");
   }
   return Object.assign(Object.create(null), parsed);
 }
@@ -782,6 +1036,11 @@ async function readMetaMapStrict(path: string, label: string): Promise<Record<st
  * (`withWorkspaceStore` does). Files of records the session did not change are never
  * rewritten, so comments in them and edits made to them meanwhile survive. A file
  * the import could not load is never written or deleted.
+ *
+ * The import loads only the root documents and `memory/`. Any other document
+ * (`POLICY.md`, `docs/plan.md`) is not in the store, so the session wraps
+ * `store.documents` to fingerprint such a file the first time its key is read or
+ * written; from then on it is watched for changes like a loaded one.
  */
 export async function openMarkdownSession(
   store: SocietyStore,
@@ -795,55 +1054,75 @@ export async function openMarkdownSession(
     return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
   };
 
-  const stamps = await stampSectionFiles(workspaceRoot, sections, societiesDir);
+  const seen = await fingerprintSectionFiles(workspaceRoot, sections, societiesDir);
   const imported = await importMarkdown(workspaceRoot, store, options);
-  const baseline = await planExport(store, workspaceRoot, options);
-  const skipped = new Map(
-    imported.skipped.map((file) => [resolve(workspaceRoot, file.path), file.reason])
-  );
-  /** A file the import reported as not loaded is not ours to write or delete, whatever the store says */
-  const assertLoadable = (path: string): void => {
-    const reason = skipped.get(resolve(path));
-    if (reason !== undefined) {
-      throw new MarkdownConflictError(label(path), `the file was not loaded (${reason}).`);
-    }
+  // Both plans run the same guards with the same inputs: the files the import could
+  // not load are protected, and only the documents it did load count as known
+  const planOptions: MarkdownSnapshotOptions = {
+    ...options,
+    protectedFiles: imported.skipped,
+    knownDocuments: (await store.documents.list()).map((doc) => doc.key),
   };
-  // A record loaded from a place the stamps above do not cover is stamped now
+  const baseline = await planExport(store, workspaceRoot, planOptions);
+  // A record loaded from a place the walk above does not cover is fingerprinted now
   for (const path of baseline.files.keys()) {
-    if (stamps.has(path)) continue;
-    const stamp = await stampOf(path);
-    if (stamp) stamps.set(path, stamp);
+    if (!seen.has(path)) seen.set(path, await fingerprintOf(path));
+  }
+
+  if (sectionEnabled(sections, "documents") || sectionEnabled(sections, "memory")) {
+    const documents = store.documents;
+    const { get, upsert, delete: remove } = documents;
+    const observe = async (key: unknown): Promise<void> => {
+      if (typeof key !== "string" || isAbsolute(key)) return;
+      const path = join(workspaceRoot, key);
+      if (!seen.has(path)) seen.set(path, await fingerprintOf(path));
+    };
+    documents.get = async (key) => {
+      await observe(key);
+      return get.call(documents, key);
+    };
+    documents.upsert = async (record) => {
+      await observe((record as { key?: unknown } | null)?.key);
+      return upsert.call(documents, record);
+    };
+    documents.delete = async (key) => {
+      await observe(key);
+      return remove.call(documents, key);
+    };
   }
 
   const commit = async (): Promise<{ written: string[]; deleted: string[] }> => {
-    const current = await planExport(store, workspaceRoot, options);
+    const current = await planExport(store, workspaceRoot, planOptions);
 
-    // Decide everything before the first write, so a conflict leaves the workspace untouched
+    // Decide everything before the first write, so a refusal leaves the workspace untouched.
+    // Each file to be replaced or removed is read here and compared by content.
     const writes: [string, string][] = [];
     for (const [path, content] of current.files) {
       const loaded = baseline.files.has(path);
       if (loaded && baseline.files.get(path) === content) continue;
-      assertLoadable(path);
-      const before = stamps.get(path);
-      const now = await stampOf(path);
-      if (loaded ? now !== before : now !== undefined) {
-        const onDisk =
-          now === undefined ? undefined : await readFile(path, "utf-8").catch(() => undefined);
-        if (onDisk === content) continue;
-        if (loaded) {
-          throw new MarkdownConflictError(
-            label(path),
-            now === undefined
-              ? "the file was removed from disk while the session was open."
+      const now = await fingerprintOf(path);
+      const onDisk =
+        now === undefined ? undefined : await readFile(path, "utf-8").catch(() => undefined);
+      if (onDisk === content) continue;
+      if (now !== seen.get(path)) {
+        throw new MarkdownConflictError(
+          label(path),
+          now === undefined
+            ? "the file was removed from disk while the session was open."
+            : seen.get(path) === undefined
+              ? "the file was created on disk while the session was open."
               : "the file was changed on disk while the session was open."
-          );
-        }
-        if (now !== before || onDisk === undefined || !isEmptyCollection(path, onDisk)) {
-          throw new MarkdownConflictError(
-            label(path),
-            "a file that the session did not load is in the way (it cannot be read as a record, or it was created while the session was open)."
-          );
-        }
+        );
+      }
+      // Unchanged, but not loaded either: only a document that passed the plan's
+      // document guard, or an empty collection, may be replaced
+      if (
+        !loaded &&
+        now !== undefined &&
+        !current.documentPaths.has(path) &&
+        !(onDisk !== undefined && isEmptyCollection(path, onDisk))
+      ) {
+        throw new UnreadableFileError(label(path), "it could not be loaded");
       }
       writes.push([path, content]);
     }
@@ -851,10 +1130,9 @@ export async function openMarkdownSession(
     const deletes: string[] = [];
     for (const path of baseline.files.keys()) {
       if (current.files.has(path)) continue;
-      assertLoadable(path);
-      const now = await stampOf(path);
+      const now = await fingerprintOf(path);
       if (now === undefined) continue;
-      if (now !== stamps.get(path)) {
+      if (now !== seen.get(path)) {
         throw new MarkdownConflictError(
           label(path),
           "the record was deleted, but its file was changed on disk while the session was open."
@@ -870,11 +1148,21 @@ export async function openMarkdownSession(
         (slug) => JSON.stringify(entries[slug]) !== JSON.stringify(loaded[slug])
       );
       const removed = Object.keys(loaded).filter((slug) => !(slug in entries));
-      if (changed.length === 0 && removed.length === 0) continue;
+      // A record created without metadata must not inherit a leftover entry of its name
+      const slugs = current.metaSlugs.get(path) ?? new Set<string>();
+      const before = baseline.metaSlugs.get(path) ?? new Set<string>();
+      const created = [...slugs].filter((slug) => !before.has(slug) && !(slug in entries));
+      if (changed.length === 0 && removed.length === 0 && created.length === 0) continue;
       // Merge into what is on disk now, so entries of other records are kept as they are
       const merged = await readMetaMapStrict(path, label(path));
+      if (changed.length === 0 && removed.length === 0 && !created.some((slug) => slug in merged)) {
+        continue;
+      }
       for (const slug of changed) merged[slug] = entries[slug];
-      for (const slug of removed) delete merged[slug];
+      // Entries that belong to no record and to no protected file go, as in a full export
+      for (const slug of Object.keys(merged)) {
+        if (!(slug in entries) && (!slugs.has(slug) || created.includes(slug))) delete merged[slug];
+      }
       merges.push([path, merged]);
     }
 
@@ -944,7 +1232,7 @@ export async function importMarkdown(
   if (sectionEnabled(sections, "documents")) {
     for (const filename of ALL_WORKSPACE_FILES) {
       try {
-        const raw = await readFile(join(sourceDir, filename), "utf-8");
+        const raw = await readWorkspaceText(join(sourceDir, filename));
         const { data, content } = parseDocument(raw);
         const doc: WorkspaceDocRecord = {
           key: filename,
@@ -955,8 +1243,9 @@ export async function importMarkdown(
         };
         await store.documents.upsert(doc);
         summary.documents += 1;
-      } catch {
-        // Optional or missing file
+      } catch (err) {
+        // Optional or missing file; one that is there but unparseable is reported
+        await noteSkipped(summary, sourceDir, filename, err);
       }
     }
   }
@@ -966,7 +1255,7 @@ export async function importMarkdown(
     const memDir = join(sourceDir, MEMORY_DIR);
     for (const file of await listMdFiles(memDir)) {
       try {
-        const raw = await readFile(join(memDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(memDir, file));
         const { data, content } = parseDocument(raw);
         const doc: WorkspaceDocRecord = {
           key: `${MEMORY_DIR}/${file}`,
@@ -978,8 +1267,8 @@ export async function importMarkdown(
         await store.documents.upsert(doc);
         summary.documents += 1;
       } catch (err) {
-        // Skip unparseable memory file; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${MEMORY_DIR}/${file}`, err);
+        // A memory file that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${MEMORY_DIR}/${file}`, err);
       }
     }
   }
@@ -992,9 +1281,9 @@ export async function importMarkdown(
     const orgsDir = join(sourceDir, ORGANIZATIONS_DIR);
     for (const file of await listMdFiles(orgsDir)) {
       try {
-        const raw = await readFile(join(orgsDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(orgsDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "organization") continue;
+        if (data.type !== "organization") throw unexpectedType(raw, data, "organization");
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as OrganizationFrontmatter;
         const record: OrgRecord = {
@@ -1007,8 +1296,8 @@ export async function importMarkdown(
         await store.orgs.upsert(record);
         summary.orgs += 1;
       } catch (err) {
-        // Skip unparseable org file; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${ORGANIZATIONS_DIR}/${file}`, err);
+        // An org file that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${ORGANIZATIONS_DIR}/${file}`, err);
       }
     }
   }
@@ -1024,9 +1313,9 @@ export async function importMarkdown(
     const artDir = join(sourceDir, ARTIFACTS_DIR);
     for (const file of await listMdFiles(artDir)) {
       try {
-        const raw = await readFile(join(artDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(artDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "knowledge-artifact") continue;
+        if (data.type !== "knowledge-artifact") throw unexpectedType(raw, data, "knowledge-artifact");
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as ArtifactFrontmatter;
         const meta = artMeta[slug] ?? {};
@@ -1045,8 +1334,8 @@ export async function importMarkdown(
         await store.artifacts.upsert(record);
         summary.artifacts += 1;
       } catch (err) {
-        // Skip unparseable artifact file; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${ARTIFACTS_DIR}/${file}`, err);
+        // An artifact file that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${ARTIFACTS_DIR}/${file}`, err);
       }
     }
   }
@@ -1059,9 +1348,9 @@ export async function importMarkdown(
     const conDir = join(sourceDir, CONTRACTS_DIR);
     for (const file of await listMdFiles(conDir)) {
       try {
-        const raw = await readFile(join(conDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(conDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "delegation-contract") continue;
+        if (data.type !== "delegation-contract") throw unexpectedType(raw, data, "delegation-contract");
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as ContractFrontmatterRecord;
         const record: ContractRecord = {
@@ -1074,8 +1363,8 @@ export async function importMarkdown(
         await store.contracts.upsert(record);
         summary.contracts += 1;
       } catch (err) {
-        // Skip unparseable contract file; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${CONTRACTS_DIR}/${file}`, err);
+        // A contract file that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${CONTRACTS_DIR}/${file}`, err);
       }
     }
   }
@@ -1088,9 +1377,9 @@ export async function importMarkdown(
     const repDir = join(sourceDir, REPUTATION_DIR);
     for (const file of await listMdFiles(repDir)) {
       try {
-        const raw = await readFile(join(repDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(repDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "reputation-profile") continue;
+        if (data.type !== "reputation-profile") throw unexpectedType(raw, data, "reputation-profile");
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as ReputationProfileFrontmatter;
         const resolvedIntegrity = repMeta[slug]?.integrity ?? fm.reporterIntegrity;
@@ -1106,8 +1395,8 @@ export async function importMarkdown(
         await store.reputation.upsert(record);
         summary.reputation += 1;
       } catch (err) {
-        // Skip unparseable reputation profile; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${REPUTATION_DIR}/${file}`, err);
+        // A reputation profile that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${REPUTATION_DIR}/${file}`, err);
       }
     }
   }
@@ -1119,9 +1408,9 @@ export async function importMarkdown(
 
     for (const file of await listMdFiles(projDir)) {
       try {
-        const raw = await readFile(join(projDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(projDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "project") continue;
+        if (data.type !== "project") throw unexpectedType(raw, data, "project");
         const slug = file.replace(/\.md$/, "");
         projectSlugs.add(slug);
         if (sectionEnabled(sections, "projects")) {
@@ -1136,8 +1425,8 @@ export async function importMarkdown(
           summary.projects += 1;
         }
       } catch (err) {
-        // Skip unparseable project; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${PROJECTS_DIR}/${file}`, err);
+        // A project that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${PROJECTS_DIR}/${file}`, err);
       }
     }
 
@@ -1157,9 +1446,9 @@ export async function importMarkdown(
         const taskDir = join(projDir, dirName, "tasks");
         for (const file of await listMdFiles(taskDir)) {
           try {
-            const raw = await readFile(join(taskDir, file), "utf-8");
+            const raw = await readWorkspaceText(join(taskDir, file));
             const { data, content } = parseDocument(raw);
-            if (data.type !== "task") continue;
+            if (data.type !== "task") throw unexpectedType(raw, data, "task");
             const taskSlug = file.replace(/\.md$/, "");
             const fm = data as unknown as TaskFrontmatter;
             const record: TaskRecord = {
@@ -1172,8 +1461,8 @@ export async function importMarkdown(
             await store.tasks.upsert(record);
             summary.tasks += 1;
           } catch (err) {
-            // Skip unparseable task; an unsafe name is reported, not hidden
-            noteSkipped(summary, `${PROJECTS_DIR}/${dirName}/tasks/${file}`, err);
+            // A task that cannot be loaded is reported, not hidden
+            await noteSkipped(summary, sourceDir, `${PROJECTS_DIR}/${dirName}/tasks/${file}`, err);
           }
         }
       }
@@ -1185,9 +1474,9 @@ export async function importMarkdown(
     const swarmsDir = join(sourceDir, SWARMS_DIR);
     for (const file of await listMdFiles(swarmsDir)) {
       try {
-        const raw = await readFile(join(swarmsDir, file), "utf-8");
+        const raw = await readWorkspaceText(join(swarmsDir, file));
         const { data, content } = parseDocument(raw);
-        if (data.type !== "swarm") continue;
+        if (data.type !== "swarm") throw unexpectedType(raw, data, "swarm");
         const slug = file.replace(/\.md$/, "");
         const fm = data as unknown as SwarmFrontmatter;
         const record: SwarmRecord = {
@@ -1199,8 +1488,8 @@ export async function importMarkdown(
         await store.swarms.upsert(record);
         summary.swarms += 1;
       } catch (err) {
-        // Skip unparseable swarm; an unsafe name is reported, not hidden
-        noteSkipped(summary, `${SWARMS_DIR}/${file}`, err);
+        // A swarm that cannot be loaded is reported, not hidden
+        await noteSkipped(summary, sourceDir, `${SWARMS_DIR}/${file}`, err);
       }
     }
   }
@@ -1382,4 +1671,59 @@ export class MarkdownSnapshotIO {
   ): Promise<SnapshotSummary> {
     return importMarkdown(sourceDir, store, options);
   }
+}
+
+/** Sections whose files `listUnloadableFiles` checks by default: everything file-per-record. */
+const FILE_SECTIONS: SnapshotSection[] = [
+  "documents",
+  "memory",
+  "orgs",
+  "artifacts",
+  "contracts",
+  "reputation",
+  "projects",
+  "tasks",
+  "swarms",
+  "societies",
+  "experiments",
+];
+
+/**
+ * Load a workspace the way every session does and return the files that exist but
+ * were left out (`summary.skipped`), without keeping anything.
+ */
+export async function listUnloadableFiles(
+  workspaceRoot: string,
+  sections: SnapshotSection[] = FILE_SECTIONS
+): Promise<SkippedFile[]> {
+  const store = new SqliteStore({ path: ":memory:" });
+  await store.initialize();
+  try {
+    return (await importMarkdown(workspaceRoot, store, { sections })).skipped;
+  } finally {
+    await store.close();
+  }
+}
+
+/**
+ * Health warnings for skipped files, shared by `awp status` and the MCP status tool.
+ */
+export function describeUnloadableFiles(skipped: SkippedFile[]): string[] {
+  const count = (n: number) => (n === 1 ? "1 file" : `${n} files`);
+  const paths = (files: SkippedFile[]) => files.map((f) => f.path).join(", ");
+  const unreadable = skipped.filter((f) => !f.notRecord);
+  const notRecords = skipped.filter((f) => f.notRecord);
+  const warnings: string[] = [];
+  if (unreadable.length > 0) {
+    warnings.push(
+      `${count(unreadable.length)} could not be read and will not be overwritten (${paths(unreadable)}) — run "awp validate" for details`
+    );
+  }
+  if (notRecords.length > 0) {
+    const are = notRecords.length === 1 ? "is not an AWP record" : "are not AWP records";
+    warnings.push(
+      `${count(notRecords.length)} in record directories ${are} and will not be overwritten (${paths(notRecords)})`
+    );
+  }
+  return warnings;
 }

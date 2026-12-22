@@ -3,7 +3,11 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MarkdownConflictError, type SnapshotSection } from "./markdown-snapshot.js";
+import {
+  MarkdownConflictError,
+  UnreadableFileError,
+  type SnapshotSection,
+} from "./markdown-snapshot.js";
 import type { ApprovalRecord, ArtifactRecord, SocietyStore } from "./types.js";
 import { withWorkspaceStore } from "./workspace-session.js";
 
@@ -193,7 +197,7 @@ describe("a mutating Markdown session writes only what it changed", () => {
     // A session that creates a record of that name is refused, not allowed to replace them
     for (const slug of ["broken", "note"]) {
       await expect(mutate((store) => store.artifacts.upsert(artifact(slug)))).rejects.toThrow(
-        new RegExp(`${slug}\\.md: a file that the session did not load is in the way`)
+        new RegExp(`Refusing to overwrite artifacts/${slug}\\.md: the file exists but could not be read`)
       );
     }
     expect(await read("artifacts", "broken.md")).toBe(unreadable);
@@ -218,7 +222,7 @@ describe("a mutating Markdown session writes only what it changed", () => {
           }),
         ["societies"]
       )
-    ).rejects.toThrow(/societies[\\/]odd[\\/]society\.json: the file was not loaded \(/);
+    ).rejects.toThrow(/Refusing to overwrite societies\/odd\/society\.json: the file exists but could not be read \(/);
     expect(await read("societies", "odd", "society.json")).toBe(incomplete);
   });
 
@@ -228,7 +232,7 @@ describe("a mutating Markdown session writes only what it changed", () => {
         await store.artifacts.upsert(artifact("delta"));
         await writeFile(at("artifacts", "delta.md"), handWritten("delta"), "utf-8");
       })
-    ).rejects.toThrow(/delta\.md: a file that the session did not load is in the way/);
+    ).rejects.toThrow(/delta\.md: the file was created on disk while the session was open/);
     expect(await read("artifacts", "delta.md")).toBe(handWritten("delta"));
   });
 
@@ -275,9 +279,9 @@ describe("sidecar metadata under .awp/store", () => {
     });
     expect(await readMeta()).toEqual({
       alpha: { scope: "society", retracted: true, retractedReason: "superseded" },
-      "not-loaded": { scope: "private" },
       gamma: { channel: "by-hand" },
     });
+    // "not-loaded" names no record and no file: a rewrite drops it, as a full export does
   });
 
   it("refuses to merge into a metadata file that cannot be parsed", async () => {
@@ -287,7 +291,7 @@ describe("sidecar metadata under .awp/store", () => {
         const alpha = await loaded(store, "alpha");
         await store.artifacts.upsert({ ...alpha, scope: "team" });
       })
-    ).rejects.toThrow(/artifact-meta\.json: the file is not a JSON object/);
+    ).rejects.toThrow(/artifact-meta\.json: the file exists but could not be read \(it is not a JSON object/);
     expect(await readFile(metaPath(), "utf-8")).toBe("{ not json");
     expect(await read("artifacts", "alpha.md")).toBe(handWritten("alpha"));
   });
@@ -318,7 +322,7 @@ describe("collections kept as one file under .awp/store", () => {
     await writeFile(approvalsPath(), "[ not json", "utf-8");
     await expect(
       mutate((store) => store.approvals.create(approval("appr-2")), ["approvals"])
-    ).rejects.toThrow(/approvals\.json: a file that the session did not load is in the way/);
+    ).rejects.toThrow(/approvals\.json: the file exists but could not be read \(it could not be loaded\)/);
     expect(await readFile(approvalsPath(), "utf-8")).toBe("[ not json");
   });
 });

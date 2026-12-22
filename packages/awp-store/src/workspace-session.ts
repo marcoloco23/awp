@@ -185,6 +185,9 @@ export async function withWorkspaceStore<T>(
         await importMarkdown(workspaceRoot, store, snapshotOptions);
         return await fn(store);
       }
+      // The session refuses to write over a file the import could not read
+      // (UnreadableFileError), over a file that is not a document, and over a file
+      // that changed on disk since the session saw it (MarkdownConflictError).
       const session = await openMarkdownSession(store, workspaceRoot, snapshotOptions);
       const result = await fn(store);
       await session.commit();

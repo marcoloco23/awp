@@ -1,6 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MEMORY_DIR } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import {
+  describeUnloadableFiles,
+  listUnloadableFiles,
+  withWorkspaceStore,
+} from "@agent-workspace/store";
 import { getWorkspaceRoot } from "@agent-workspace/utils";
 
 /**
@@ -132,6 +136,9 @@ export function registerStatusTools(server: McpServer): void {
               }
             }
           }
+
+          // Files that exist but could not be loaded are missing from everything above
+          warnings.push(...describeUnloadableFiles(await listUnloadableFiles(root)));
 
           out.health = {
             warnings,

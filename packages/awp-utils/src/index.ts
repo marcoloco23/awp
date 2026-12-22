@@ -110,6 +110,9 @@ export {
   writeWorkspaceFile,
   getFrontmatterType,
   stripUndefined,
+  hasFrontmatter,
+  decodeWorkspaceText,
+  readWorkspaceText,
 } from "./frontmatter.js";
 
 // Workspace utilities

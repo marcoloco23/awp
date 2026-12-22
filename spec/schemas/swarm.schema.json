@@ -51,8 +51,7 @@
       "description": "Roles needed for this swarm with reputation requirements",
       "items": {
         "$ref": "#/$defs/swarmRole"
-      },
-      "minItems": 1
+      }
     },
     "projectId": {
       "type": "string",
