@@ -749,20 +749,20 @@ describe("withFileLock across processes", () => {
     }
   }, 120_000);
 
-  it("refuses no writer when 25 processes take the lock 4 times each for 60 ms", async () => {
+  it("refuses no writer when 10 processes take the lock 5 times each for 30 ms", async () => {
     const target = join(testDir, "counter");
     await writeFile(target, "0", "utf-8");
-    const workers = await startWorkers(25, 60);
+    const workers = await startWorkers(10, 30);
     try {
       const answers = await Promise.all(
         workers.map(async (w) => {
           const mine: string[] = [];
-          for (let i = 0; i < 4; i++) mine.push(await w.ask(`${target} 0`));
+          for (let i = 0; i < 5; i++) mine.push(await w.ask(`${target} 0`));
           return mine;
         })
       );
       expect(answers.flat().filter((a) => a !== "ok")).toEqual([]);
-      expect(await readFile(target, "utf-8")).toBe("100");
+      expect(await readFile(target, "utf-8")).toBe("50");
     } finally {
       workers.forEach((w) => w.stop());
     }

@@ -322,13 +322,13 @@ async function enqueueTicket(queueDir: string, deadline: number, name?: string):
     name ??
     [pad(Date.now()), pad(deadline), process.pid, machineTag(), randomUUID().slice(0, 8)].join(".");
   for (let attempt = 0; ; attempt++) {
-    await mkdir(queueDir, { recursive: true });
     try {
+      await mkdir(queueDir, { recursive: true });
       await writeFile(join(queueDir, ticket), "");
       return ticket;
     } catch (err: unknown) {
-      // The last waiter to leave removed the directory just now
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= 5) throw err;
+      // The last waiter to leave removed the directory just now, under either call
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= 20) throw err;
     }
   }
 }
