@@ -86,6 +86,7 @@ export {
   type MarkdownSnapshotOptions,
   type SnapshotSummary,
   type SkippedFile,
+  UnreadableFileError,
 } from "./markdown-snapshot.js";
 
 export {

@@ -100,15 +100,18 @@ export async function withWorkspaceStore<T>(
     const store = new SqliteStore({ path: ":memory:" });
     await store.initialize();
     try {
-      await importMarkdown(workspaceRoot, store, {
+      const imported = await importMarkdown(workspaceRoot, store, {
         sections: options.sections,
         societiesRoot: options.societiesRoot,
       });
       const result = await fn(store);
       if (options.mutate) {
+        // A file the import could not read is absent from the store, not from disk:
+        // the export refuses to write over it (UnreadableFileError).
         await exportMarkdown(store, workspaceRoot, {
           sections: options.sections,
           societiesRoot: options.societiesRoot,
+          protectedFiles: imported.skipped,
         });
       }
       return result;

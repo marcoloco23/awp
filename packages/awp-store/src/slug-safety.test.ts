@@ -377,7 +377,7 @@ describe("legacy names that are a safe path segment keep working", () => {
 });
 
 describe("importMarkdown reports files it cannot import (M3, F2)", () => {
-  it("lists files whose name is not a safe segment, and stays silent for unparseable ones", async () => {
+  it("lists files whose name is not a safe segment, and unparseable ones", async () => {
     const { ws } = await makeWorkspace();
     await mkdir(join(ws, "artifacts"), { recursive: true });
     const fm = { type: "knowledge-artifact", id: "artifact:x", title: "x", version: 1 };
@@ -392,6 +392,7 @@ describe("importMarkdown reports files it cannot import (M3, F2)", () => {
       expect(summary.artifacts).toBe(1);
       expect(summary.skipped).toEqual([
         { path: "artifacts/..md", reason: expect.stringMatching(/Invalid artifact slug/) },
+        { path: "artifacts/broken.md", reason: expect.any(String) },
       ]);
     } finally {
       await store.close();
