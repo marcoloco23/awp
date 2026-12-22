@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadSyncState, saveSyncState, computeArtifactDiff } from "./sync-state.js";
@@ -156,5 +157,23 @@ describe("computeArtifactDiff", () => {
     const diff = computeArtifactDiff(local, remote, emptyState, "pull");
     const remoteOnly = diff.find((d) => d.slug === "remote-only");
     expect(remoteOnly?.action).toBe("import");
+  });
+});
+
+describe("remote name validation", () => {
+  const state: SyncState = {
+    version: 1,
+    remote: "x",
+    lastSync: ts,
+    artifacts: {},
+    signals: { lastSyncedTimestamp: ts, signalCount: 0 },
+  };
+
+  it("saveSyncState and loadSyncState reject names that would leave the state directory", async () => {
+    for (const name of ["../escape", "/abs", "a/b", "..", ""]) {
+      await expect(saveSyncState(testDir, name, state)).rejects.toThrow(/Invalid remote name/);
+      await expect(loadSyncState(testDir, name)).rejects.toThrow(/Invalid remote name/);
+    }
+    expect(existsSync(join(testDir, ".awp", "sync", "escape.json"))).toBe(false);
   });
 });

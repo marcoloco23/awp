@@ -4,11 +4,13 @@ import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, ReputationDimension } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertSlug,
   getWorkspaceRoot,
   getAgentDid,
   computeDecayedScore,
   stripUndefined,
 } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register artifact-related tools: read, write, list, search, merge.
@@ -75,10 +77,15 @@ export function registerArtifactTools(server: McpServer): void {
       const did = await getAgentDid(root);
       const now = new Date().toISOString();
 
-      const { isNew, version } = await withWorkspaceStore(
+      const outcome = await withWorkspaceStore(
         root,
         async (store) => {
           const existing = await store.artifacts.get(slug);
+          if (!existing) {
+            // New names must be schema slugs; existing (legacy) names stay updatable.
+            const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
+            if (invalid) return { invalid };
+          }
           let nextVersion = 1;
           let created = false;
           let frontmatter: ArtifactFrontmatter;
@@ -159,6 +166,8 @@ export function registerArtifactTools(server: McpServer): void {
         },
         { mutate: true, sections: ["artifacts"] }
       );
+      if (outcome.invalid) return outcome.invalid;
+      const { isNew, version } = outcome;
 
       return {
         content: [

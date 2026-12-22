@@ -222,6 +222,75 @@ export function sanitizeSlug(slug: string): string {
 }
 
 /**
+ * Thrown by `assertSlug`, `assertPathSegment` and `assertRelativeKey` when a
+ * caller-supplied name is rejected, so callers can tell a bad name from other failures.
+ */
+export class UnsafeNameError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeNameError";
+  }
+}
+
+/**
+ * Assert that a slug is exactly a valid slug, without rewriting it.
+ *
+ * Enforces the slug pattern the AWP JSON schemas define (`^[a-z0-9][a-z0-9-]*$`).
+ * Unlike `sanitizeSlug` nothing is trimmed or lowercased, so two different inputs
+ * can never resolve to the same file.
+ *
+ * @param slug - The slug to check
+ * @param label - What the slug names, for the error message (e.g. "artifact slug")
+ * @throws Error if the slug does not match the pattern
+ */
+export function assertSlug(slug: string, label = "slug"): void {
+  if (typeof slug !== "string" || !SLUG_PATTERN.test(slug)) {
+    throw new UnsafeNameError(
+      `Invalid ${label}: ${JSON.stringify(slug)}. Must be lowercase alphanumeric with hyphens, not starting with a hyphen.`
+    );
+  }
+}
+
+/**
+ * Assert that a caller-supplied name is a single, safe path segment: non-empty,
+ * not `.` or `..`, and free of path separators and NUL bytes.
+ *
+ * @param segment - The name to check
+ * @param label - What the name is, for the error message (e.g. "experiment id")
+ * @throws Error if the name could change the directory a path resolves to
+ */
+export function assertPathSegment(segment: string, label = "name"): void {
+  if (
+    typeof segment !== "string" ||
+    segment === "" ||
+    segment === "." ||
+    segment === ".." ||
+    /[/\\\0]/.test(segment)
+  ) {
+    throw new UnsafeNameError(
+      `Invalid ${label}: ${JSON.stringify(segment)}. Must be a single path segment without separators.`
+    );
+  }
+}
+
+/**
+ * Assert that a key is a relative path made only of safe segments
+ * (e.g. `IDENTITY.md`, `memory/2026-01-30.md`), so it cannot leave its root.
+ *
+ * @param key - The slash-separated relative key to check
+ * @param label - What the key is, for the error message
+ * @throws Error if the key is empty, absolute, or contains `.`/`..`/empty segments
+ */
+export function assertRelativeKey(key: string, label = "key"): void {
+  if (typeof key !== "string" || key === "") {
+    throw new UnsafeNameError(`Invalid ${label}: ${JSON.stringify(key)}. Must be a relative path.`);
+  }
+  for (const segment of key.split("/")) {
+    assertPathSegment(segment, label);
+  }
+}
+
+/**
  * Validate that a path is within a root directory (prevents directory traversal).
  *
  * @param root - The root directory path

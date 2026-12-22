@@ -9,6 +9,7 @@ import {
   PROJECTS_DIR,
   ORGANIZATIONS_DIR,
 } from "@agent-workspace/core";
+import { SqliteStore, importMarkdown } from "@agent-workspace/store";
 import { loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile } from "../lib/frontmatter.js";
@@ -90,6 +91,34 @@ async function validateProjectTasks(root: string): Promise<{ errors: number; che
   }
 
   return { errors: totalErrors, checked: totalChecked };
+}
+
+/**
+ * Load the workspace the way every command does and return the files that were
+ * left out because their name is not a safe path segment.
+ */
+async function findUnloadableFiles(root: string): Promise<{ path: string; reason: string }[]> {
+  const store = new SqliteStore({ path: ":memory:" });
+  await store.initialize();
+  try {
+    const summary = await importMarkdown(root, store, {
+      sections: [
+        "memory",
+        "orgs",
+        "artifacts",
+        "contracts",
+        "reputation",
+        "projects",
+        "tasks",
+        "swarms",
+        "societies",
+        "experiments",
+      ],
+    });
+    return summary.skipped;
+  } finally {
+    await store.close();
+  }
 }
 
 export async function validateCommand(options?: { quick?: boolean }): Promise<void> {
@@ -206,6 +235,13 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
     if (totalScanned > 0) {
       console.log(`\n  Scanned ${totalScanned} content file(s).`);
     }
+
+    // Files the store cannot load because of their name would otherwise be invisible
+    const skipped = await findUnloadableFiles(root);
+    for (const { path, reason } of skipped) {
+      console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
+    }
+    if (skipped.length > 0) hasErrors = true;
   }
 
   console.log("");

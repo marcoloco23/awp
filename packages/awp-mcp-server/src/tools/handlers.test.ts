@@ -5,10 +5,11 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdir, writeFile, rm, access } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, writeFile, rm, access, cp, mkdtemp, readdir, readFile } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
+import { openSocietyStore } from "@agent-workspace/store";
 
 import { registerIdentityTools } from "./identity.js";
 import { registerMemoryTools } from "./memory.js";
@@ -1065,5 +1066,316 @@ describe("experiment tools", () => {
     expect(parsed.experimentA).toBe("exp-1");
     expect(parsed.experimentB).toBe("exp-2");
     expect(parsed.metrics).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Path traversal via caller-supplied slugs and names
+// ---------------------------------------------------------------------------
+
+describe("path-unsafe slugs and names are refused", () => {
+  let OUTER: string;
+  let NESTED: string;
+
+  /** Every file under `dir` (relative path -> content), ignoring lock files. */
+  async function snapshotTree(dir: string, root = dir): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        Object.assign(out, await snapshotTree(full, root));
+      } else if (!entry.name.endsWith(".lock") && !entry.name.endsWith(".sync")) {
+        out[relative(root, full)] = await readFile(full, "utf-8");
+      }
+    }
+    return out;
+  }
+
+  function registerAll(): Map<string, Handler> {
+    const { handlers, server } = createFakeServer();
+    registerMemoryTools(server as never);
+    registerArtifactTools(server as never);
+    registerReputationTools(server as never);
+    registerContractTools(server as never);
+    registerProjectTools(server as never);
+    registerTaskTools(server as never);
+    registerSwarmTools(server as never);
+    registerOrganizationTools(server as never);
+    registerSyncTools(server as never);
+    registerExperimentTools(server as never);
+    return handlers;
+  }
+
+  // Nest the workspace two levels deep so "../../x" still lands inside OUTER,
+  // where the test can see it (and clean it up).
+  beforeEach(async () => {
+    OUTER = await mkdtemp(join(tmpdir(), "awp-mcp-traversal-"));
+    NESTED = join(OUTER, "inner", "ws");
+    await cp(WS, NESTED, { recursive: true });
+    vi.stubEnv("AWP_WORKSPACE", NESTED);
+  });
+  afterEach(async () => {
+    await rm(OUTER, { recursive: true, force: true });
+  });
+
+  const BAD_SLUGS = ["../../escape", "../IDENTITY", "/abs/escape", "nested/slug", "..", "Not_A_Slug"];
+
+  const WRITES: Record<string, (bad: string) => [string, Record<string, unknown>]> = {
+    artifact: (bad) => ["awp_artifact_write", { slug: bad, title: "x", content: "pwn" }],
+    project: (bad) => ["awp_project_create", { slug: bad }],
+    "task slug": (bad) => ["awp_task_create", { projectSlug: "p1", taskSlug: bad }],
+    "task project slug": (bad) => ["awp_task_create", { projectSlug: bad, taskSlug: "t1" }],
+    swarm: (bad) => ["awp_swarm_create", { slug: bad, name: "x", goal: "g" }],
+    org: (bad) => ["awp_org_create", { slug: bad, kind: "org", mission: "m" }],
+    contract: (bad) => [
+      "awp_contract_create",
+      { slug: bad, delegate: "did:awp:x", delegateSlug: "x", description: "d" },
+    ],
+    reputation: (bad) => [
+      "awp_reputation_signal",
+      { slug: bad, dimension: "reliability", score: 0.5, agentDid: "did:awp:x", agentName: "x" },
+    ],
+    "sync remote name": (bad) => ["awp_sync_remote_add", { name: bad, url: "/tmp/nowhere" }],
+    "sync resolve slug": (bad) => ["awp_sync_resolve", { slug: bad, mode: "remote" }],
+  };
+
+  for (const [label, makeCall] of Object.entries(WRITES)) {
+    it(`${label}: returns a tool error and writes nothing`, async () => {
+      const handlers = registerAll();
+      const created = await call(handlers, "awp_project_create", { slug: "p1" });
+      expect(created.isError).toBe(false);
+      const before = await snapshotTree(OUTER);
+
+      for (const bad of BAD_SLUGS) {
+        // Remote names and conflict slugs are not schema slugs: mixed case and "_" are
+        // allowed there (legacy artifact names can be in conflict).
+        if (label.startsWith("sync ") && bad === "Not_A_Slug") continue;
+        const [tool, args] = makeCall(bad);
+        const res = await call(handlers, tool, args);
+        expect(res.isError, `${tool} ${JSON.stringify(bad)} -> ${res.text}`).toBe(true);
+        // A task's project must already exist, so a bad project slug is simply "not found".
+        expect(res.text).toMatch(label === "task project slug" ? /not found/i : /invalid/i);
+        expect(await snapshotTree(OUTER)).toEqual(before);
+      }
+    });
+  }
+
+  it("a pull through a traversal remote name writes no state file outside", async () => {
+    const handlers = registerAll();
+    const remote = await makeWorkspace();
+    try {
+      const before = await snapshotTree(OUTER);
+      const add = await call(handlers, "awp_sync_remote_add", {
+        name: "../../../../ESCREMOTE",
+        url: remote,
+        transport: "local-fs",
+      });
+      expect(add.isError).toBe(true);
+      await expect(
+        call(handlers, "awp_sync_pull", { remote: "../../../../ESCREMOTE" }),
+      ).rejects.toThrow();
+      expect(await snapshotTree(OUTER)).toEqual(before);
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+    }
+  });
+
+  it("reads with a traversal slug report not-found and expose no outside file", async () => {
+    const handlers = registerAll();
+    const before = await snapshotTree(OUTER);
+
+    const art = await call(handlers, "awp_artifact_read", { slug: "../IDENTITY" });
+    expect(art.isError).toBe(true);
+    expect(art.text).toContain("not found");
+    expect(art.text).not.toContain("Test Agent");
+
+    const mem = await call(handlers, "awp_read_memory", { target: "../SOUL" });
+    expect(mem.text).toContain("No memory entry");
+    expect(mem.text).not.toContain("accuracy");
+
+    const exp = await call(handlers, "awp_experiment_show", {
+      societyId: "../..",
+      experimentId: "../../x",
+    });
+    expect(exp.isError).toBe(true);
+
+    expect(await snapshotTree(OUTER)).toEqual(before);
+  });
+
+  it("valid slugs keep working", async () => {
+    const handlers = registerAll();
+    const art = await call(handlers, "awp_artifact_write", {
+      slug: "llm-context-research",
+      content: "ok",
+    });
+    expect(art.isError).toBe(false);
+    await access(join(NESTED, "artifacts", "llm-context-research.md"));
+    const remote = await call(handlers, "awp_sync_remote_add", { name: "origin", url: "/tmp/x" });
+    expect(remote.isError).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Legacy (non-slug) names of existing records keep working
+// ---------------------------------------------------------------------------
+
+describe("existing records with legacy names", () => {
+  function registerAll(): Map<string, Handler> {
+    const { handlers, server } = createFakeServer();
+    registerArtifactTools(server as never);
+    registerReputationTools(server as never);
+    registerContractTools(server as never);
+    registerProjectTools(server as never);
+    registerTaskTools(server as never);
+    return handlers;
+  }
+
+  async function seed(dir: string, name: string, fm: Record<string, unknown>, body = "body"): Promise<void> {
+    await mkdir(join(WS, dir), { recursive: true });
+    await writeFile(join(WS, dir, `${name}.md`), stringifyDocument(`\n${body}\n`, { awp: "1.0.0", ...fm }));
+  }
+  const artifactFm = (slug: string) => ({
+    smp: "1.0.0",
+    type: "knowledge-artifact",
+    id: `artifact:${slug}`,
+    title: slug,
+    authors: ["did:awp:test-agent"],
+    version: 1,
+    created: "2026-01-01T00:00:00.000Z",
+    provenance: [],
+  });
+
+  it("list, read, update and merge an artifact named Legacy_Art", async () => {
+    await seed("artifacts", "Legacy_Art", artifactFm("Legacy_Art"), "PRECIOUS");
+    await seed("artifacts", "other-art", artifactFm("other-art"), "OTHER");
+    const handlers = registerAll();
+
+    expect((await call(handlers, "awp_artifact_list")).text).toContain("Legacy_Art");
+    expect((await call(handlers, "awp_artifact_read", { slug: "Legacy_Art" })).text).toContain("PRECIOUS");
+
+    const upd = await call(handlers, "awp_artifact_write", { slug: "Legacy_Art", content: "EDITED" });
+    expect(upd.isError).toBe(false);
+    expect(upd.text).toContain("Updated artifacts/Legacy_Art.md (version 2)");
+
+    const merged = await call(handlers, "awp_artifact_merge", {
+      targetSlug: "Legacy_Art",
+      sourceSlug: "other-art",
+    });
+    expect(merged.isError, merged.text).toBe(false);
+    expect(await readFile(join(WS, "artifacts", "Legacy_Art.md"), "utf-8")).toContain("OTHER");
+  });
+
+  it("signal an existing profile My_Agent, add a task under My_Project, rewrite contract Old_Contract", async () => {
+    await seed("reputation", "My_Agent", {
+      rdp: "1.0.0",
+      type: "reputation-profile",
+      id: "reputation:My_Agent",
+      agentDid: "did:awp:m",
+      agentName: "M",
+      lastUpdated: "2026-01-01T00:00:00.000Z",
+      dimensions: {},
+      signals: [],
+    });
+    await seed("projects", "My_Project", {
+      cdp: "1.0.0",
+      type: "project",
+      id: "project:My_Project",
+      title: "Legacy",
+      status: "active",
+      owner: "did:awp:test-agent",
+      created: "2026-01-01T00:00:00.000Z",
+      members: [],
+      taskCount: 0,
+      completedCount: 0,
+    });
+    await seed("contracts", "Old_Contract", {
+      rdp: "1.0.0",
+      type: "delegation-contract",
+      id: "contract:Old_Contract",
+      status: "active",
+      delegator: "did:awp:test-agent",
+      delegate: "did:awp:m",
+      delegateSlug: "My_Agent",
+      created: "2026-01-01T00:00:00.000Z",
+      task: { description: "d" },
+      evaluation: { criteria: { reliability: 1 }, result: null },
+    });
+    const handlers = registerAll();
+
+    const sig = await call(handlers, "awp_reputation_signal", {
+      slug: "My_Agent",
+      dimension: "reliability",
+      score: 0.9,
+    });
+    expect(sig.isError, sig.text).toBe(false);
+    expect(sig.text).toContain("Updated reputation/My_Agent.md");
+
+    const task = await call(handlers, "awp_task_create", { projectSlug: "My_Project", taskSlug: "t-1" });
+    expect(task.isError, task.text).toBe(false);
+    await access(join(WS, "projects", "My_Project", "tasks", "t-1.md"));
+
+    const contract = await call(handlers, "awp_contract_create", {
+      slug: "Old_Contract",
+      delegate: "did:awp:m",
+      delegateSlug: "My_Agent",
+      description: "again",
+    });
+    expect(contract.isError, contract.text).toBe(false);
+
+    // New names are still held to the schema pattern.
+    for (const [tool, args] of [
+      ["awp_artifact_write", { slug: "New_Art", content: "x" }],
+      ["awp_task_create", { projectSlug: "My_Project", taskSlug: "New_Task" }],
+      ["awp_contract_create", { slug: "New_C", delegate: "did:awp:m", delegateSlug: "My_Agent", description: "d" }],
+      ["awp_reputation_signal", { slug: "New_Agent", dimension: "reliability", score: 0.5, agentDid: "did:awp:n", agentName: "N" }],
+    ] as const) {
+      const res = await call(handlers, tool, args);
+      expect(res.isError, `${tool} -> ${res.text}`).toBe(true);
+      expect(res.text).toMatch(/invalid/i);
+    }
+  });
+
+  it("refuses to create my-caps next to My-Caps.md instead of replacing it (F5)", async () => {
+    await seed("artifacts", "My-Caps", artifactFm("My-Caps"), "ORIGINAL");
+    const original = await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8");
+    const handlers = registerAll();
+
+    await expect(
+      call(handlers, "awp_artifact_write", { slug: "my-caps", title: "new", content: "REPLACEMENT" }),
+    ).rejects.toThrow(/differs only by case/);
+    expect(await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8")).toBe(original);
+  });
+
+  it("live-store mode: a legacy record stays writable and mergeable (F1)", async () => {
+    const dbDir = await mkdtemp(join(tmpdir(), "awp-mcp-live-"));
+    const url = `sqlite://${join(dbDir, "live.db")}`;
+    try {
+      const store = await openSocietyStore({ url });
+      for (const slug of ["Legacy_Art", "other-art"]) {
+        await store.artifacts.upsert({
+          slug,
+          frontmatter: { awp: "1.0.0", ...artifactFm(slug) } as never,
+          body: `\n${slug} body\n`,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
+      await store.close();
+      vi.stubEnv("AWP_STORE_URL", url);
+      const handlers = registerAll();
+
+      const upd = await call(handlers, "awp_artifact_write", { slug: "Legacy_Art", content: "EDITED" });
+      expect(upd.isError, upd.text).toBe(false);
+      const merged = await call(handlers, "awp_artifact_merge", {
+        targetSlug: "Legacy_Art",
+        sourceSlug: "other-art",
+      });
+      expect(merged.isError, merged.text).toBe(false);
+      const read = await call(handlers, "awp_artifact_read", { slug: "Legacy_Art" });
+      expect(read.text).toContain("EDITED");
+      expect(read.text).toContain("other-art body");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dbDir, { recursive: true, force: true });
+    }
   });
 });

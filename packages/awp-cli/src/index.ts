@@ -810,4 +810,8 @@ sync
   .option("--accept <mode>", "Resolution mode (local, remote, merged)", "local")
   .action(syncResolveCommand);
 
-program.parse();
+// A failing command prints one "Error: ..." line and exits 1, like the per-command handlers.
+program.parseAsync().catch((err: unknown) => {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});

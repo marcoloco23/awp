@@ -27,7 +27,13 @@ export type {
 } from "./types.js";
 
 // Remote registry
-export { addRemote, removeRemote, listRemotes, getRemote } from "./remote-registry.js";
+export {
+  addRemote,
+  removeRemote,
+  listRemotes,
+  getRemote,
+  assertRemoteName,
+} from "./remote-registry.js";
 
 // Sync state
 export { loadSyncState, saveSyncState, computeArtifactDiff } from "./sync-state.js";

@@ -206,6 +206,32 @@ describe("Minimal 7-tool worker kernel & strict JSON-schema validation", () => {
     );
     expect(w.isError).toBeFalsy();
 
+    // New names must be schema slugs; an existing legacy name stays updatable.
+    for (const slug of ["New_Memo", "Upper", "a/b"]) {
+      const bad = await executeKernelToolCall(
+        "artifact_write",
+        { slug, content: "x", confidence: 0.5 },
+        ctx
+      );
+      expect(bad.isError, `${slug} -> ${bad.result}`).toBe(true);
+      expect(bad.result).toMatch(/Invalid artifact slug/);
+      expect(await store.artifacts.get(slug)).toBeNull();
+    }
+    const memo = await store.artifacts.get("memo-1");
+    if (!memo) throw new Error("memo-1 was not written");
+    await store.artifacts.upsert({
+      ...memo,
+      slug: "Legacy_Memo",
+      frontmatter: { ...memo.frontmatter, id: "artifact:Legacy_Memo" },
+    });
+    const legacy = await executeKernelToolCall(
+      "artifact_write",
+      { slug: "Legacy_Memo", title: "Legacy", content: "Edited legacy", confidence: 0.6 },
+      ctx
+    );
+    expect(legacy.isError, legacy.result).toBeFalsy();
+    expect((await store.artifacts.get("Legacy_Memo"))?.body).toContain("Edited legacy");
+
     // 2. artifact_read
     const r = await executeKernelToolCall("artifact_read", { slug: "memo-1" }, ctx);
     expect(r.isError).toBeFalsy();

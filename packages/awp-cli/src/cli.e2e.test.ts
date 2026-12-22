@@ -79,6 +79,64 @@ describe("CLI E2E — workspace bootstrap", () => {
     expect(r.stdout).toContain("Validation PASSED");
   });
 
+  it("validate fails and names a file the store cannot load because of its name", async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    // A legacy name that is still a safe path segment is loaded and listed as before.
+    await writeFile(
+      join(WS, "artifacts", "My_Notes.md"),
+      example.replace("artifact:example-research", "artifact:My_Notes"),
+    );
+    const list = await runCli(["artifact", "list"], WS);
+    expect(list.stdout).toContain("My_Notes");
+
+    // "..md" would be the slug "." — not a safe segment, so it cannot be loaded.
+    await writeFile(join(WS, "artifacts", "..md"), example);
+    const r = await runCli(["validate"], WS);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/\.\.md — not loaded: Invalid artifact slug/);
+    expect(r.stdout).toContain("Validation FAILED");
+    expect(r.code).not.toBe(0);
+  });
+
+  it("a case-colliding create prints a one-line error, not a stack trace", async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    await writeFile(
+      join(WS, "artifacts", "My-Caps.md"),
+      example.replace("artifact:example-research", "artifact:My-Caps"),
+    );
+    const r = await runCli(["artifact", "create", "my-caps"], WS);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/^Error: Cannot create "my-caps\.md".*differs only by case\.$/m);
+    expect(r.stderr).not.toMatch(/^\s+at /m);
+    expect(await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8")).toContain("artifact:My-Caps");
+  });
+
+  it("sync status and pull work for remote names registered before the name pattern", async () => {
+    await runCli(["init", "."], WS);
+    const remote = join(WS, "remote-ws");
+    await mkdir(remote, { recursive: true });
+    await runCli(["init", "."], remote);
+    await mkdir(join(WS, ".awp", "sync"), { recursive: true });
+    const entry = { url: remote, transport: "local-fs", added: new Date().toISOString(), lastSync: null };
+    await writeFile(
+      join(WS, ".awp", "sync", "remotes.json"),
+      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } }),
+    );
+
+    const all = await runCli(["sync", "status"], WS);
+    expect(all.code, all.stderr).toBe(0);
+    expect(all.stdout).toContain("Remote: team prod");
+    expect(all.stdout).toContain("Remote: @eu");
+    expect((await runCli(["sync", "status", "@eu"], WS)).code).toBe(0);
+    expect((await runCli(["sync", "pull", "team prod"], WS)).code).toBe(0);
+
+    const add = await runCli(["sync", "remote", "add", "team staging", remote], WS);
+    expect(add.code).toBe(1);
+    expect(add.stderr).toMatch(/^Error: Invalid remote name/m);
+    expect(add.stderr).not.toMatch(/^\s+at /m);
+  });
+
   it("inspect prints workspace summary", async () => {
     await runCli(["init", "."], WS);
     const r = await runCli(["inspect"], WS);

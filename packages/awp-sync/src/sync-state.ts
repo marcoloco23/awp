@@ -8,7 +8,7 @@
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { SYNC_STATE_DIR } from "@agent-workspace/core";
-import { safeWriteJson, loadJsonFile, withFileLock } from "@agent-workspace/utils";
+import { assertPathSegment, safeWriteJson, loadJsonFile, withFileLock } from "@agent-workspace/utils";
 import type {
   SyncState,
   SyncDiffEntry,
@@ -24,6 +24,8 @@ export interface LocalArtifactInfo {
 
 /** Compute the state file path for a remote */
 function stateFilePath(workspace: string, remoteName: string): string {
+  // Containment only: remotes registered before the name pattern existed keep working.
+  assertPathSegment(remoteName, "remote name");
   return join(workspace, SYNC_STATE_DIR, `${remoteName}.json`);
 }
 

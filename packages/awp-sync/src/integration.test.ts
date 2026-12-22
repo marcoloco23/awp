@@ -11,7 +11,8 @@ import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
 import { stringifyDocument } from "@agent-workspace/utils";
 
-import { addRemote, listRemotes } from "./remote-registry.js";
+import { addRemote, listRemotes, removeRemote } from "./remote-registry.js";
+import { loadSyncState } from "./sync-state.js";
 import { SyncEngine } from "./sync-engine.js";
 import { LocalFsTransport } from "./transport/local-fs.js";
 import { GitRemoteTransport } from "./transport/git-remote.js";
@@ -196,6 +197,106 @@ describe("SyncEngine pull/push (local-fs)", () => {
 
     const pushDiff = await engine.diff("peer", "push");
     expect(pushDiff.some((e) => e.slug === "local-only")).toBe(true);
+  });
+});
+
+describe("SyncEngine pull with non-slug artifact names (legacy workspaces)", () => {
+  it("imports new files and stashes the conflict instead of aborting midway", async () => {
+    await writeArtifact(wsB, "Remote_Notes", "remote notes", artifactFm("Remote_Notes", 1));
+    await writeArtifact(wsB, "Shared_Doc", "remote shared", artifactFm("Shared_Doc", 3));
+    await writeArtifact(wsB, "zz-last", "remote last", artifactFm("zz-last", 1));
+    await writeArtifact(wsA, "Shared_Doc", "local shared", artifactFm("Shared_Doc", 1));
+
+    await addRemote(wsA, "peer", { url: wsB, transport: "local-fs" });
+    const engine = new SyncEngine(wsA);
+    const result = await engine.pull("peer");
+
+    expect(result.imported.sort()).toEqual(["Remote_Notes", "zz-last"]);
+    expect(result.conflicts).toEqual(["Shared_Doc"]);
+    await access(join(wsA, "artifacts", "Remote_Notes.md"));
+    await access(join(wsA, "artifacts", "zz-last.md"));
+    expect(await readFile(join(wsA, "artifacts", "Shared_Doc.md"), "utf-8")).toContain("local shared");
+    expect(
+      await readFile(join(wsA, ".awp", "sync", "conflicts", "Shared_Doc.remote.md"), "utf-8"),
+    ).toContain("remote shared");
+
+    // A second pull is not stuck: nothing new to import, the conflict is still pending.
+    const again = await engine.pull("peer");
+    expect(again.imported).toEqual([]);
+  });
+});
+
+describe("remote names registered before the name pattern existed", () => {
+  it("status, pull and remove keep working; adding a new such name is refused", async () => {
+    await writeArtifact(wsB, "shared", "remote body", artifactFm("shared", 1));
+    await mkdir(join(wsA, ".awp", "sync"), { recursive: true });
+    const entry = { url: wsB, transport: "local-fs", added: new Date().toISOString(), lastSync: null };
+    await writeFile(
+      join(wsA, ".awp", "sync", "remotes.json"),
+      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } }),
+    );
+
+    for (const name of ["team prod", "@eu"]) {
+      expect((await loadSyncState(wsA, name)).remote).toBe(name);
+    }
+    const result = await new SyncEngine(wsA).pull("team prod");
+    expect(result.imported).toEqual(["shared"]);
+    expect((await loadSyncState(wsA, "team prod")).artifacts.shared).toBeDefined();
+
+    await removeRemote(wsA, "@eu");
+    expect(Object.keys(await listRemotes(wsA))).toEqual(["team prod"]);
+
+    await expect(addRemote(wsA, "team staging", { url: wsB, transport: "local-fs" })).rejects.toThrow(
+      /Invalid remote name/,
+    );
+    // Containment still holds for names that are not a single path segment.
+    await expect(loadSyncState(wsA, "../escape")).rejects.toThrow(/Invalid remote name/);
+  });
+});
+
+describe("SyncEngine.pushSignals target check", () => {
+  it("refuses a remote that is not an AWP workspace and creates nothing there", async () => {
+    const now = new Date().toISOString();
+    await writeFile(
+      join(wsA, "reputation", "subj.md"),
+      stringifyDocument("\n# Profile\n", {
+        awp: "1.0.0",
+        rdp: "1.0.0",
+        type: "reputation-profile",
+        id: "reputation:subj",
+        agentDid: "did:awp:subj",
+        agentName: "subj",
+        lastUpdated: now,
+        dimensions: {},
+        signals: [{ source: "did:awp:a", dimension: "reliability", score: 0.9, timestamp: now }],
+      }),
+    );
+    const victim = join(wsB, "not", "a", "workspace");
+    await addRemote(wsA, "vic", { url: victim, transport: "local-fs" });
+
+    await expect(new SyncEngine(wsA).pushSignals("vic")).rejects.toThrow(/Not a valid AWP workspace/);
+    await expect(access(join(wsB, "not"))).rejects.toThrow();
+  });
+
+  it("still pushes signals into a real workspace", async () => {
+    const now = new Date().toISOString();
+    await writeFile(
+      join(wsA, "reputation", "subj.md"),
+      stringifyDocument("\n# Profile\n", {
+        awp: "1.0.0",
+        rdp: "1.0.0",
+        type: "reputation-profile",
+        id: "reputation:subj",
+        agentDid: "did:awp:subj",
+        agentName: "subj",
+        lastUpdated: now,
+        dimensions: {},
+        signals: [{ source: "did:awp:a", dimension: "reliability", score: 0.9, timestamp: now }],
+      }),
+    );
+    await addRemote(wsA, "peer", { url: wsB, transport: "local-fs" });
+    expect(await new SyncEngine(wsA).pushSignals("peer")).toBeGreaterThan(0);
+    expect((await readdir(join(wsB, "reputation"))).some((f) => f.endsWith(".md"))).toBe(true);
   });
 });
 

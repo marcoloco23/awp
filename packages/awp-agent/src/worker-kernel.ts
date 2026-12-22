@@ -24,6 +24,8 @@ import type {
   StigmergicBlackboard,
 } from "@agent-workspace/store";
 import {
+  assertPathSegment,
+  assertSlug,
   buildOrgTree,
   isConstitutionPath,
   resolveEscalationPath,
@@ -1073,12 +1075,12 @@ async function executeKernelToolCallInner(
 
       case "artifact_write": {
         const slug = String(args.slug);
-        if (slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
-          return {
-            result: `Invalid artifact slug "${slug}": path traversal characters are forbidden`,
-            isError: true,
-            policyDecision,
-          };
+        try {
+          assertPathSegment(slug, "artifact slug");
+          // New names must be schema slugs; existing (legacy) names stay updatable.
+          if (!(await context.store.artifacts.get(slug))) assertSlug(slug, "artifact slug");
+        } catch (err) {
+          return { result: (err as Error).message, isError: true, policyDecision };
         }
         const channel = (args.channel as BlackboardChannelKind | undefined) ?? "shared-artifacts";
         const content = String(args.content);

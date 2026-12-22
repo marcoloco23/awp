@@ -14,6 +14,7 @@ import type {
 } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertSlug,
   getWorkspaceRoot,
   buildOrgTree,
   resolveCapabilities,
@@ -25,6 +26,7 @@ import {
   getOrgSummary,
   validateOrgStructure,
 } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 function ok(text: string): { content: Array<{ type: "text"; text: string }> } {
   return { content: [{ type: "text" as const, text }] };
@@ -91,6 +93,8 @@ export function registerOrganizationTools(server: McpServer): void {
       },
     },
     async ({ slug, name, kind, mission, parent, accountableAgent, humanOwner }) => {
+      const invalid = invalidInput(() => assertSlug(slug, "organization slug"));
+      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const parentId = parent ? `org:${parent}` : null;
 

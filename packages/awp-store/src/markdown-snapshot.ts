@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -21,11 +21,14 @@ import type {
   WorkspaceManifest,
 } from "@agent-workspace/core";
 import {
+  assertPathSegment,
+  assertRelativeKey,
   atomicWriteFile,
   loadJsonFile,
   parseDocument,
   safeWriteJson,
   stringifyDocument,
+  UnsafeNameError,
 } from "@agent-workspace/utils";
 import { verifyEventChain } from "./event-hash.js";
 import type {
@@ -125,6 +128,20 @@ export interface SnapshotSummary {
   societies: number;
   experiments: number;
   events: number;
+  /**
+   * Files `importMarkdown` found but could not import because their name (or the id
+   * they declare) is not a safe path segment. Always empty for `exportMarkdown`.
+   */
+  skipped: SkippedFile[];
+}
+
+/**
+ * A workspace file that `importMarkdown` left out, with the reason.
+ */
+export interface SkippedFile {
+  /** Path relative to the workspace root (or absolute, under a custom societies root) */
+  path: string;
+  reason: string;
 }
 
 const STORE_META_DIR = ".awp/store";
@@ -140,6 +157,165 @@ async function listMdFiles(dir: string): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+/**
+ * Build `<dir>/<slug>.md`, refusing any slug that is not a single safe path segment
+ * so a stored record can never make a write land outside its folder.
+ */
+function slugFilePath(dir: string, slug: string, label: string): string {
+  assertPathSegment(slug, label);
+  return join(dir, `${slug}.md`);
+}
+
+/**
+ * Directory a society is exported to. A record's `path` is honoured only when it
+ * lies inside `societiesDir`; anything else falls back to `<societiesDir>/<id>`,
+ * so a stored or planted `path` cannot redirect writes elsewhere.
+ */
+function societyExportDir(societiesDir: string, id: string, path?: string): string {
+  assertPathSegment(id, "society id");
+  if (path) {
+    const rel = relative(resolve(societiesDir), resolve(path));
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return resolve(path);
+    }
+  }
+  return join(societiesDir, id);
+}
+
+/**
+ * Refuse to create a file or directory whose name differs only by case from one
+ * that is already in `dir` (or from another name in the same batch). On a
+ * case-insensitive filesystem such a write would silently replace the other file.
+ * Names are compared directly, so the result does not depend on the filesystem.
+ */
+async function assertNoCaseCollision(dir: string, names: string[], label: string): Promise<void> {
+  let existing: string[] = [];
+  try {
+    existing = await readdir(dir);
+  } catch {
+    // Directory does not exist yet — only the batch can collide with itself
+  }
+  const exact = new Set(existing);
+  const byLower = new Map(existing.map((name) => [name.toLowerCase(), name]));
+  for (const name of names) {
+    if (exact.has(name)) continue;
+    const other = byLower.get(name.toLowerCase());
+    if (other !== undefined) {
+      throw new Error(
+        `Cannot create "${name}" (${label}): "${other}" already exists in ${dir} and differs only by case.`
+      );
+    }
+    exact.add(name);
+    byLower.set(name.toLowerCase(), name);
+  }
+}
+
+/**
+ * Check every record file `exportMarkdown` is about to write, before anything is
+ * written: each name must be a safe path segment and must not collide by case.
+ */
+async function assertExportNamesSafe(
+  store: SocietyStore,
+  targetDir: string,
+  sections: ReadonlySet<SnapshotSection>
+): Promise<Map<string, string>> {
+  /** Project slug -> name of the directory under projects/ its tasks are written to */
+  const taskDirs = new Map<string, string>();
+  const flat: [SnapshotSection, string, string, () => Promise<{ slug: string }[]>][] = [
+    ["orgs", ORGANIZATIONS_DIR, "organization slug", () => store.orgs.list()],
+    ["artifacts", ARTIFACTS_DIR, "artifact slug", () => store.artifacts.list({ includeRetracted: true })],
+    ["contracts", CONTRACTS_DIR, "contract slug", () => store.contracts.list()],
+    ["reputation", REPUTATION_DIR, "reputation slug", () => store.reputation.list()],
+    ["projects", PROJECTS_DIR, "project slug", () => store.projects.list()],
+    ["swarms", SWARMS_DIR, "swarm slug", () => store.swarms.list()],
+  ];
+  for (const [section, dir, label, list] of flat) {
+    if (!sectionEnabled(sections, section)) continue;
+    const slugs = (await list()).map((record) => record.slug);
+    slugs.forEach((slug) => assertPathSegment(slug, label));
+    await assertNoCaseCollision(
+      join(targetDir, dir),
+      slugs.map((slug) => `${slug}.md`),
+      label
+    );
+  }
+
+  if (sectionEnabled(sections, "tasks")) {
+    const byProject = new Map<string, string[]>();
+    for (const task of await store.tasks.list()) {
+      assertPathSegment(task.projectSlug, "project slug");
+      assertPathSegment(task.taskSlug, "task slug");
+      byProject.set(task.projectSlug, [...(byProject.get(task.projectSlug) ?? []), task.taskSlug]);
+    }
+    // A project's tasks may already live in a directory whose name differs from the
+    // project slug only by case (projects/alpha.md + projects/Alpha/). That existing
+    // pairing is kept; only a directory that belongs to a different project collides.
+    const projectsDir = join(targetDir, PROJECTS_DIR);
+    const existingDirs = await listDirNames(projectsDir);
+    const knownSlugs = new Set([
+      ...byProject.keys(),
+      ...(await store.projects.list()).map((project) => project.slug),
+    ]);
+    for (const projectSlug of byProject.keys()) {
+      const paired = pairedName(projectSlug, existingDirs, knownSlugs);
+      taskDirs.set(projectSlug, paired ?? projectSlug);
+    }
+    await assertNoCaseCollision(projectsDir, [...taskDirs.values()], "project slug");
+    for (const [projectSlug, taskSlugs] of byProject) {
+      await assertNoCaseCollision(
+        join(projectsDir, taskDirs.get(projectSlug) ?? projectSlug, "tasks"),
+        taskSlugs.map((slug) => `${slug}.md`),
+        "task slug"
+      );
+    }
+  }
+  return taskDirs;
+}
+
+async function listDirNames(dir: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Find the one name in `candidates` that differs from `name` only by case and is not
+ * claimed by anything in `claimed`. Returns undefined when `name` is itself a
+ * candidate, or when there is no such single unclaimed counterpart.
+ */
+function pairedName(
+  name: string,
+  candidates: string[],
+  claimed: ReadonlySet<string>
+): string | undefined {
+  if (candidates.includes(name)) return undefined;
+  const variants = candidates.filter(
+    (candidate) => candidate.toLowerCase() === name.toLowerCase() && !claimed.has(candidate)
+  );
+  return variants.length === 1 ? variants[0] : undefined;
+}
+
+/**
+ * Record a file that was left out of an import because of its name. Other failures
+ * (unreadable or unparseable files) keep being skipped silently, as before.
+ */
+function noteSkipped(summary: SnapshotSummary, path: string, err: unknown): void {
+  if (err instanceof UnsafeNameError) {
+    summary.skipped.push({ path, reason: err.message });
+  }
+}
+
+/**
+ * Load a sidecar metadata file as a null-prototype map, so a record named like an
+ * `Object.prototype` member ("__proto__", "constructor") is an ordinary key.
+ */
+async function loadMetaMap<T>(path: string): Promise<Record<string, T>> {
+  return Object.assign(Object.create(null), await loadJsonFile<Record<string, T>>(path));
 }
 
 function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<SnapshotSection> {
@@ -181,8 +357,10 @@ export async function exportMarkdown(
     societies: 0,
     experiments: 0,
     events: 0,
+    skipped: [],
   };
 
+  const taskDirs = await assertExportNamesSafe(store, targetDir, sections);
   await mkdir(targetDir, { recursive: true });
 
   // Manifest
@@ -201,6 +379,7 @@ export async function exportMarkdown(
       const isMemory = doc.key.startsWith(`${MEMORY_DIR}/`);
       if (isMemory && !sectionEnabled(sections, "memory")) continue;
       if (!isMemory && !sectionEnabled(sections, "documents")) continue;
+      assertRelativeKey(doc.key, "document key");
       const outPath = join(targetDir, doc.key);
       await atomicWriteFile(outPath, stringifyDocument(doc.body, doc.frontmatter));
       summary.documents += 1;
@@ -210,9 +389,10 @@ export async function exportMarkdown(
   // Organizations (OGP)
   if (sectionEnabled(sections, "orgs")) {
     const orgs = await store.orgs.list();
-    const orgMeta: Record<string, { policy?: Record<string, unknown>; updatedAt: string }> = {};
+    const orgMeta: Record<string, { policy?: Record<string, unknown>; updatedAt: string }> =
+      Object.create(null);
     for (const org of orgs) {
-      const outPath = join(targetDir, ORGANIZATIONS_DIR, `${org.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, ORGANIZATIONS_DIR), org.slug, "organization slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(org.body, org.frontmatter as unknown as Record<string, unknown>)
@@ -236,9 +416,9 @@ export async function exportMarkdown(
         ArtifactRecord,
         "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
       >
-    > = {};
+    > = Object.create(null);
     for (const art of artifacts) {
-      const outPath = join(targetDir, ARTIFACTS_DIR, `${art.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, ARTIFACTS_DIR), art.slug, "artifact slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(art.body, art.frontmatter as unknown as Record<string, unknown>)
@@ -270,9 +450,9 @@ export async function exportMarkdown(
   // Contracts (RDP)
   if (sectionEnabled(sections, "contracts")) {
     const contracts = await store.contracts.list();
-    const contractMeta: Record<string, { societyId?: string }> = {};
+    const contractMeta: Record<string, { societyId?: string }> = Object.create(null);
     for (const contract of contracts) {
-      const outPath = join(targetDir, CONTRACTS_DIR, `${contract.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, CONTRACTS_DIR), contract.slug, "contract slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(contract.body, contract.frontmatter as unknown as Record<string, unknown>)
@@ -290,9 +470,9 @@ export async function exportMarkdown(
   // Reputation profiles (RDP + optional Track B integrity)
   if (sectionEnabled(sections, "reputation")) {
     const profiles = await store.reputation.list();
-    const repMeta: Record<string, { integrity: ReporterIntegrityState }> = {};
+    const repMeta: Record<string, { integrity: ReporterIntegrityState }> = Object.create(null);
     for (const profile of profiles) {
-      const outPath = join(targetDir, REPUTATION_DIR, `${profile.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, REPUTATION_DIR), profile.slug, "reputation slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(profile.body, profile.frontmatter as unknown as Record<string, unknown>)
@@ -313,7 +493,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "projects")) {
     const projects = await store.projects.list();
     for (const project of projects) {
-      const outPath = join(targetDir, PROJECTS_DIR, `${project.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, PROJECTS_DIR), project.slug, "project slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(project.body, project.frontmatter as unknown as Record<string, unknown>)
@@ -326,12 +506,11 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "tasks")) {
     const tasks = await store.tasks.list();
     for (const task of tasks) {
-      const taskPath = join(
-        targetDir,
-        PROJECTS_DIR,
-        task.projectSlug,
-        "tasks",
-        `${task.taskSlug}.md`
+      assertPathSegment(task.projectSlug, "project slug");
+      const taskPath = slugFilePath(
+        join(targetDir, PROJECTS_DIR, taskDirs.get(task.projectSlug) ?? task.projectSlug, "tasks"),
+        task.taskSlug,
+        "task slug"
       );
       await atomicWriteFile(
         taskPath,
@@ -345,7 +524,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "swarms")) {
     const swarms = await store.swarms.list();
     for (const swarm of swarms) {
-      const outPath = join(targetDir, SWARMS_DIR, `${swarm.slug}.md`);
+      const outPath = slugFilePath(join(targetDir, SWARMS_DIR), swarm.slug, "swarm slug");
       await atomicWriteFile(
         outPath,
         stringifyDocument(swarm.body, swarm.frontmatter as unknown as Record<string, unknown>)
@@ -358,7 +537,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "societies")) {
     const societies = await store.societies.list();
     for (const soc of societies) {
-      const socDir = soc.path ?? join(societiesDir, soc.id);
+      const socDir = societyExportDir(societiesDir, soc.id, soc.path);
       await safeWriteJson(join(socDir, "society.json"), soc);
       summary.societies += 1;
     }
@@ -367,8 +546,9 @@ export async function exportMarkdown(
     const societiesById = new Map((await store.societies.list()).map((s) => [s.id, s]));
     const experiments = await store.experiments.list();
     for (const exp of experiments) {
+      assertPathSegment(exp.experimentId, "experiment id");
       const soc = societiesById.get(exp.societyId);
-      const socDir = soc?.path ?? join(societiesDir, exp.societyId);
+      const socDir = societyExportDir(societiesDir, exp.societyId, soc?.path);
       const metricsPath = join(socDir, "metrics", `${exp.experimentId}.json`);
       await safeWriteJson(metricsPath, exp.data);
       summary.experiments += 1;
@@ -465,6 +645,7 @@ export async function importMarkdown(
     societies: 0,
     experiments: 0,
     events: 0,
+    skipped: [],
   };
 
   // Manifest
@@ -513,18 +694,18 @@ export async function importMarkdown(
         };
         await store.documents.upsert(doc);
         summary.documents += 1;
-      } catch {
-        // Skip unparseable memory file
+      } catch (err) {
+        // Skip unparseable memory file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${MEMORY_DIR}/${file}`, err);
       }
     }
   }
 
   // Organizations
   if (sectionEnabled(sections, "orgs")) {
-    const orgMeta =
-      (await loadJsonFile<Record<string, { policy?: Record<string, unknown>; updatedAt?: string }>>(
-        join(metaDir, "org-meta.json")
-      )) ?? {};
+    const orgMeta = await loadMetaMap<{ policy?: Record<string, unknown>; updatedAt?: string }>(
+      join(metaDir, "org-meta.json")
+    );
     const orgsDir = join(sourceDir, ORGANIZATIONS_DIR);
     for (const file of await listMdFiles(orgsDir)) {
       try {
@@ -542,24 +723,21 @@ export async function importMarkdown(
         };
         await store.orgs.upsert(record);
         summary.orgs += 1;
-      } catch {
-        // Skip unparseable org file
+      } catch (err) {
+        // Skip unparseable org file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${ORGANIZATIONS_DIR}/${file}`, err);
       }
     }
   }
 
   // Artifacts
   if (sectionEnabled(sections, "artifacts")) {
-    const artMeta =
-      (await loadJsonFile<
-        Record<
-          string,
-          Pick<
-            ArtifactRecord,
-            "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
-          >
-        >
-      >(join(metaDir, "artifact-meta.json"))) ?? {};
+    const artMeta = await loadMetaMap<
+      Pick<
+        ArtifactRecord,
+        "scope" | "channel" | "ttlExpiresAt" | "retracted" | "retractedReason" | "envelope"
+      >
+    >(join(metaDir, "artifact-meta.json"));
     const artDir = join(sourceDir, ARTIFACTS_DIR);
     for (const file of await listMdFiles(artDir)) {
       try {
@@ -583,18 +761,18 @@ export async function importMarkdown(
         };
         await store.artifacts.upsert(record);
         summary.artifacts += 1;
-      } catch {
-        // Skip unparseable artifact file
+      } catch (err) {
+        // Skip unparseable artifact file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${ARTIFACTS_DIR}/${file}`, err);
       }
     }
   }
 
   // Contracts
   if (sectionEnabled(sections, "contracts")) {
-    const contractMeta =
-      (await loadJsonFile<Record<string, { societyId?: string }>>(
-        join(metaDir, "contract-meta.json")
-      )) ?? {};
+    const contractMeta = await loadMetaMap<{ societyId?: string }>(
+      join(metaDir, "contract-meta.json")
+    );
     const conDir = join(sourceDir, CONTRACTS_DIR);
     for (const file of await listMdFiles(conDir)) {
       try {
@@ -612,18 +790,18 @@ export async function importMarkdown(
         };
         await store.contracts.upsert(record);
         summary.contracts += 1;
-      } catch {
-        // Skip unparseable contract file
+      } catch (err) {
+        // Skip unparseable contract file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${CONTRACTS_DIR}/${file}`, err);
       }
     }
   }
 
   // Reputation profiles
   if (sectionEnabled(sections, "reputation")) {
-    const repMeta =
-      (await loadJsonFile<Record<string, { integrity?: ReporterIntegrityState }>>(
-        join(metaDir, "reputation-meta.json")
-      )) ?? {};
+    const repMeta = await loadMetaMap<{ integrity?: ReporterIntegrityState }>(
+      join(metaDir, "reputation-meta.json")
+    );
     const repDir = join(sourceDir, REPUTATION_DIR);
     for (const file of await listMdFiles(repDir)) {
       try {
@@ -644,8 +822,9 @@ export async function importMarkdown(
         };
         await store.reputation.upsert(record);
         summary.reputation += 1;
-      } catch {
-        // Skip unparseable reputation profile
+      } catch (err) {
+        // Skip unparseable reputation profile; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${REPUTATION_DIR}/${file}`, err);
       }
     }
   }
@@ -673,24 +852,26 @@ export async function importMarkdown(
           await store.projects.upsert(record);
           summary.projects += 1;
         }
-      } catch {
-        // Skip unparseable project
+      } catch (err) {
+        // Skip unparseable project; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${PROJECTS_DIR}/${file}`, err);
       }
     }
 
     if (sectionEnabled(sections, "tasks")) {
-      // Also discover task directories even if parent project file wasn't listed
-      try {
-        const dirEntries = await readdir(projDir, { withFileTypes: true });
-        for (const entry of dirEntries) {
-          if (entry.isDirectory()) projectSlugs.add(entry.name);
-        }
-      } catch {
-        // No projects dir
-      }
+      // Task directories are discovered from the directory listing (also when the parent
+      // project file is missing). A directory that differs only by case from a project
+      // file's slug (projects/alpha.md + projects/Alpha/) belongs to that project, so
+      // its tasks are imported once, under the project's slug.
+      const taskDirNames = await listDirNames(projDir);
+      const dirNameSet = new Set(taskDirNames);
+      const fileSlugs = [...projectSlugs];
 
-      for (const projectSlug of projectSlugs) {
-        const taskDir = join(projDir, projectSlug, "tasks");
+      for (const dirName of taskDirNames) {
+        const projectSlug = projectSlugs.has(dirName)
+          ? dirName
+          : (pairedName(dirName, fileSlugs, dirNameSet) ?? dirName);
+        const taskDir = join(projDir, dirName, "tasks");
         for (const file of await listMdFiles(taskDir)) {
           try {
             const raw = await readFile(join(taskDir, file), "utf-8");
@@ -707,8 +888,9 @@ export async function importMarkdown(
             };
             await store.tasks.upsert(record);
             summary.tasks += 1;
-          } catch {
-            // Skip unparseable task
+          } catch (err) {
+            // Skip unparseable task; an unsafe name is reported, not hidden
+            noteSkipped(summary, `${PROJECTS_DIR}/${dirName}/tasks/${file}`, err);
           }
         }
       }
@@ -733,8 +915,9 @@ export async function importMarkdown(
         };
         await store.swarms.upsert(record);
         summary.swarms += 1;
-      } catch {
-        // Skip unparseable swarm
+      } catch (err) {
+        // Skip unparseable swarm; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${SWARMS_DIR}/${file}`, err);
       }
     }
   }
@@ -747,38 +930,55 @@ export async function importMarkdown(
         if (!entry.isDirectory()) continue;
         const socDir = join(societiesDir, entry.name);
 
+        const relSocDir = options?.societiesRoot ? socDir : `societies/${entry.name}`;
+
         if (sectionEnabled(sections, "societies")) {
           const config = await loadJsonFile<SocietyRecord>(join(socDir, "society.json"));
           if (config) {
-            await store.societies.upsert(config);
-            summary.societies += 1;
+            try {
+              await store.societies.upsert(config);
+              summary.societies += 1;
+            } catch (err) {
+              // One bad society must not hide the ones after it, whatever went wrong
+              summary.skipped.push({
+                path: `${relSocDir}/society.json`,
+                reason: err instanceof Error ? err.message : String(err),
+              });
+            }
           }
         }
 
         if (sectionEnabled(sections, "experiments")) {
           const metricsDir = join(socDir, "metrics");
+          let metricFiles: string[] = [];
           try {
-            const metricFiles = (await readdir(metricsDir)).filter((f) => f.endsWith(".json")).sort();
-            for (const mf of metricFiles) {
-              const expData = await loadJsonFile<Record<string, unknown>>(join(metricsDir, mf));
-              if (!expData || typeof expData.experimentId !== "string") continue;
-              const record: ExperimentRecord = {
-                experimentId: expData.experimentId,
-                societyId:
-                  typeof expData.societyId === "string" ? expData.societyId : entry.name,
-                manifestoId:
-                  typeof expData.manifestoId === "string" ? expData.manifestoId : "unknown",
-                startedAt:
-                  typeof expData.startedAt === "string" ? expData.startedAt : nowIso,
-                endedAt: typeof expData.endedAt === "string" ? expData.endedAt : nowIso,
-                totalCycles: typeof expData.totalCycles === "number" ? expData.totalCycles : 0,
-                data: expData,
-              };
-              await store.experiments.upsert(record);
-              summary.experiments += 1;
-            }
+            metricFiles = (await readdir(metricsDir)).filter((f) => f.endsWith(".json")).sort();
           } catch {
             // No metrics dir
+          }
+          for (const mf of metricFiles) {
+            const expData = await loadJsonFile<Record<string, unknown>>(join(metricsDir, mf));
+            if (!expData || typeof expData.experimentId !== "string") continue;
+            const record: ExperimentRecord = {
+              experimentId: expData.experimentId,
+              societyId: typeof expData.societyId === "string" ? expData.societyId : entry.name,
+              manifestoId:
+                typeof expData.manifestoId === "string" ? expData.manifestoId : "unknown",
+              startedAt: typeof expData.startedAt === "string" ? expData.startedAt : nowIso,
+              endedAt: typeof expData.endedAt === "string" ? expData.endedAt : nowIso,
+              totalCycles: typeof expData.totalCycles === "number" ? expData.totalCycles : 0,
+              data: expData,
+            };
+            try {
+              await store.experiments.upsert(record);
+              summary.experiments += 1;
+            } catch (err) {
+              // One bad metrics file must not hide the ones after it, whatever went wrong
+              summary.skipped.push({
+                path: `${relSocDir}/metrics/${mf}`,
+                reason: err instanceof Error ? err.message : String(err),
+              });
+            }
           }
         }
       }

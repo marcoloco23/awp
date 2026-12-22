@@ -11,11 +11,31 @@ import { SYNC_DIR, SYNC_REMOTES_FILE } from "@agent-workspace/core";
 import { safeWriteJson, loadJsonFile, withFileLock } from "@agent-workspace/utils";
 import type { SyncRemote, RemoteRegistry } from "./types.js";
 
+/** Pattern for remote names: one path segment of letters, digits, `.`, `_`, `-`, not starting with punctuation */
+const REMOTE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * Assert that a remote name is safe to use as a file name under `.awp/sync/state/`.
+ * @throws if the name is empty or contains path separators or other unsafe characters
+ */
+export function assertRemoteName(name: string): void {
+  if (typeof name !== "string" || !REMOTE_NAME_PATTERN.test(name)) {
+    throw new Error(
+      `Invalid remote name: ${JSON.stringify(name)}. Use letters, digits, ".", "_" or "-", starting with a letter or digit.`
+    );
+  }
+}
+
 /** Load the remote registry from a workspace, returning an empty registry if none exists */
 async function loadRegistry(workspace: string): Promise<RemoteRegistry> {
   const filePath = join(workspace, SYNC_REMOTES_FILE);
   const data = await loadJsonFile<RemoteRegistry>(filePath);
-  return data ?? { version: 1, remotes: {} };
+  // Null-prototype map: a remote named "constructor" or "toString" must not
+  // resolve to an inherited Object.prototype member.
+  return {
+    version: data?.version ?? 1,
+    remotes: Object.assign(Object.create(null), data?.remotes),
+  };
 }
 
 /** Save the remote registry to a workspace */
@@ -28,13 +48,14 @@ async function saveRegistry(workspace: string, registry: RemoteRegistry): Promis
 
 /**
  * Add a remote workspace.
- * @throws if a remote with the same name already exists
+ * @throws if the name is invalid or a remote with the same name already exists
  */
 export async function addRemote(
   workspace: string,
   name: string,
   remote: Omit<SyncRemote, "added" | "lastSync">
 ): Promise<SyncRemote> {
+  assertRemoteName(name);
   const filePath = join(workspace, SYNC_REMOTES_FILE);
 
   return withFileLock(filePath, async () => {

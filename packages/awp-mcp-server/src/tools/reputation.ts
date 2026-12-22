@@ -2,7 +2,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import type { ReputationDimension, ReputationSignal } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
-import { getWorkspaceRoot, getAgentDid, computeDecayedScore } from "@agent-workspace/utils";
+import { assertSlug, getWorkspaceRoot, getAgentDid, computeDecayedScore } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 /**
  * Register reputation-related tools: query, signal.
@@ -140,6 +141,11 @@ export function registerReputationTools(server: McpServer): void {
         root,
         async (store) => {
           const existing = await store.reputation.get(slug);
+          if (!existing) {
+            // New names must be schema slugs; existing (legacy) profiles stay writable.
+            const invalid = invalidInput(() => assertSlug(slug, "reputation slug"));
+            if (invalid) return { error: invalid.content[0].text };
+          }
           if (!existing && (!newDid || !newName)) {
             return { error: "Error: agentDid and agentName required for new profiles." };
           }
