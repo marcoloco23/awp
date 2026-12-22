@@ -6,8 +6,10 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 
 ### Upgrade notes
 
-- Node.js 22 or later is required; the packages on npm at 0.9.0 accepted Node.js 18.
+- Node.js 22.13 or later is required, because the store uses the built-in `node:sqlite` module. The packages on npm at 0.9.0 accepted Node.js 18.
 - Upgrade all `@agent-workspace/*` packages together. They now depend on each other as `^0.11.0`, no longer on any version.
+- The default models of `@agent-workspace/agent` and `awp experiment` changed, which changes cost and behaviour: OpenAI from `gpt-4o-mini` to `gpt-6-luna`, Anthropic from `claude-sonnet-4-20250514` to `claude-3-5-haiku-latest`. Pass a model to keep the old one. (#10, #14)
+- `@agent-workspace/agent` no longer exports `PRICING`, the price table per provider. Use `MODEL_PRICING`, which is keyed by model. (#10)
 - The format version stays `0.4.0`. Existing workspace files need no migration.
 - `awp init` no longer overwrites. In an existing workspace it adds what is missing and keeps every file that is there.
 - `awp task create`, `awp project create` and `awp contract create` refuse a name that already exists, and a file that exists but cannot be read. `awp contract create` used to replace the contract.
@@ -28,7 +30,7 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `awp run-experiment` runs a YAML experiment config without a UI and writes a manifest, results, events and traces. It comes with verifiable task suites, a red-team attack pack and a Dockerfile. (#11)
 - The MCP server can run over Streamable HTTP and offer a reduced tool set per role (`worker`, `arbiter`, `accountable`, `admin`). (#11)
 - OpenTelemetry traces for workflows, agents, tools and policy decisions, enabled by the `OTEL_*` environment variables. (#11)
-- An approvals page in the dashboard, connected to the policy engine. (#11) Matching requests are grouped, and each decision still applies to one request. (#22)
+- An approvals page in the dashboard, connected to the policy engine. (#11) Matching requests are grouped, and each decision still applies to one request. (#22) The dashboard is not published to npm: it, and `awp dashboard`, run from a repository checkout.
 - Red-team runs against live models, with a required spend limit in USD that is checked before every call. (#13)
 - A fleet observatory in the dashboard for following a fleet from team to single worker, over recorded or live studies. (#17, #18, #19)
 - `aggregateEvidence` in `@agent-workspace/utils`: combines reports from several sources, counts relayed reports once, drops stale ones and abstains when evidence is weak or conflicting. (#20)
@@ -46,7 +48,7 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `awp validate`, `awp status` and the MCP status tool list files that could not be loaded, with path and reason. (#25, #26)
 - A swarm without roles is valid. (#26)
 - The dashboard records its decisions on behalf of the designated approver, marks them `decidedVia: "dashboard"` and shows requests it cannot decide. (#24)
-- Published packages no longer contain compiled test files.
+- Published packages no longer contain compiled test files, and the MCP server no longer depends on `ajv` and `ajv-formats`, which it did not use.
 
 ### Fixed
 
