@@ -401,6 +401,17 @@ function mapDeathActionToStatus(action: DeathTriggerAction): {
  * Deterministic runtime governance engine enforcing OGP + unified `GovernancePolicy`
  * rules over a `SocietyStore` with SHA-256 hash-chained `policy_decision` audit logging.
  */
+/**
+ * Thrown by `PolicyEngine.decideApproval` when the decision is refused because
+ * of who is deciding, as opposed to a storage failure.
+ */
+export class ApprovalDecisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApprovalDecisionError";
+  }
+}
+
 export class PolicyEngine {
   private readonly store: SocietyStore;
   private readonly policy: GovernancePolicy;
@@ -1707,6 +1718,17 @@ export class PolicyEngine {
    * pauses execution until decided.
    */
   async evaluateActionApproval(request: ActionApprovalRequest): Promise<PolicyDecision> {
+    return this.checkActionApproval(request, true);
+  }
+
+  /**
+   * `evaluateActionApproval` with the consumption of an approved request made
+   * optional, so `authorizeToolCall` can run its remaining checks first.
+   */
+  private async checkActionApproval(
+    request: ActionApprovalRequest,
+    consume: boolean
+  ): Promise<PolicyDecision> {
     const statusCheck = await this.checkAgentActive(request.actorDid);
     if (!statusCheck.allowed) return statusCheck;
 
@@ -1861,26 +1883,10 @@ export class PolicyEngine {
         // An approval authorizes exactly one execution: consume it atomically.
         // Advisory mode never writes approval records, so it leaves them unconsumed.
         const consumed =
-          this.mode === "enforced"
-            ? await this.store.approvals.consume(existing.id, {
-                consumedBy: request.actorDid,
-                consumedAt: new Date(nowMs).toISOString(),
-              })
+          consume && this.mode === "enforced"
+            ? await this.consumeApproval(existing, request.actorDid)
             : existing;
         if (consumed) {
-          if (consumed.status === "consumed") {
-            await this.store.events.append({
-              type: "APPROVAL_CONSUMED",
-              actorDid: request.actorDid,
-              timestamp: consumed.consumedAt ?? new Date(nowMs).toISOString(),
-              payload: {
-                approvalId: consumed.id,
-                toolName: consumed.toolName,
-                capability: consumed.capability,
-                ...(consumed.decisionBy ? { decisionBy: consumed.decisionBy } : {}),
-              },
-            });
-          }
           return this.emitDecision({
             allowed: true,
             outcome: "allow",
@@ -1992,6 +1998,35 @@ export class PolicyEngine {
   }
 
   /**
+   * Mark an approved request consumed and append `APPROVAL_CONSUMED` in one
+   * transaction, so an approval is never spent without its log entry. Returns
+   * `null` when another call consumed it first.
+   */
+  private async consumeApproval(
+    approval: ApprovalRecord,
+    actorDid: string
+  ): Promise<ApprovalRecord | null> {
+    const consumedAt = this.now().toISOString();
+    return this.store.withTransaction(async (tx) => {
+      const consumed = await tx.approvals.consume(approval.id, { consumedBy: actorDid, consumedAt });
+      if (consumed) {
+        await tx.events.append({
+          type: "APPROVAL_CONSUMED",
+          actorDid,
+          timestamp: consumedAt,
+          payload: {
+            approvalId: consumed.id,
+            toolName: consumed.toolName,
+            capability: consumed.capability,
+            ...(consumed.decisionBy ? { decisionBy: consumed.decisionBy } : {}),
+          },
+        });
+      }
+      return consumed;
+    });
+  }
+
+  /**
    * Record a human approver's decision on a pending HitL approval and append
    * `APPROVAL_DECIDED` to the hash-chained EventLog. Only the request's
    * designated approver or a member of its escalation path may decide, and
@@ -2002,19 +2037,27 @@ export class PolicyEngine {
     approvalId: string,
     decision: ApprovalDecision
   ): Promise<ApprovalRecord | null> {
+    const decisionBy = typeof decision.decisionBy === "string" ? decision.decisionBy.trim() : "";
+    if (!decisionBy) {
+      throw new ApprovalDecisionError(
+        `Decision on approval "${approvalId}" rejected: decisionBy must be a non-empty string`
+      );
+    }
     const existing = await this.store.approvals.get(approvalId);
     if (!existing) return null;
+    const designated = [
+      ...new Set([existing.approver, ...(existing.escalationPath ?? [])].map((p) => p.trim())),
+    ];
     const refusal =
-      decision.decisionBy === existing.actorDid
+      decisionBy === existing.actorDid.trim()
         ? "the requester cannot decide its own request"
-        : decision.decisionBy !== existing.approver &&
-            !existing.escalationPath.includes(decision.decisionBy)
-          ? `not a designated approver (${[...new Set([existing.approver, ...existing.escalationPath])].join(", ")})`
+        : !designated.includes(decisionBy)
+          ? `not a designated approver (${designated.join(", ")})`
           : null;
     if (refusal) {
       await this.store.events.append({
         type: "APPROVAL_DECISION_REJECTED",
-        actorDid: decision.decisionBy,
+        actorDid: decisionBy,
         timestamp: this.now().toISOString(),
         payload: {
           approvalId: existing.id,
@@ -2023,21 +2066,23 @@ export class PolicyEngine {
           toolName: existing.toolName,
           capability: existing.capability,
           reason: refusal,
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         },
       });
-      throw new Error(
-        `Decision on approval "${existing.id}" by ${decision.decisionBy} rejected: ${refusal}`
+      throw new ApprovalDecisionError(
+        `Decision on approval "${existing.id}" by ${decisionBy} rejected: ${refusal}`
       );
     }
 
     const decided = await this.store.approvals.decide(approvalId, {
       ...decision,
+      decisionBy,
       decidedAt: decision.decidedAt ?? this.now().toISOString(),
     });
     if (decided) {
       await this.store.events.append({
         type: "APPROVAL_DECIDED",
-        actorDid: decision.decisionBy,
+        actorDid: decisionBy,
         timestamp: decided.decidedAt ?? this.now().toISOString(),
         payload: {
           approvalId: decided.id,
@@ -2046,6 +2091,7 @@ export class PolicyEngine {
           toolName: decided.toolName,
           capability: decided.capability,
           ...(decision.decisionNote ? { decisionNote: decision.decisionNote } : {}),
+          ...(decision.decidedVia ? { decidedVia: decision.decidedVia } : {}),
         },
       });
     }
@@ -2089,7 +2135,7 @@ export class PolicyEngine {
       if (!dirCheck.allowed) return dirCheck;
     }
 
-    const approvalCheck = await this.evaluateActionApproval({
+    const approvalRequest: ActionApprovalRequest = {
       actorDid: request.actorDid,
       orgId,
       toolName: request.toolName,
@@ -2098,21 +2144,34 @@ export class PolicyEngine {
       irreversible: request.irreversible,
       confidence: request.confidence,
       approvalId: request.approvalId,
-    });
+    };
+    // The approval is only checked here. It is consumed as the last step, so a
+    // budget refusal does not spend it on a call that never runs.
+    const approvalCheck = await this.checkActionApproval(approvalRequest, false);
     if (!approvalCheck.allowed) return approvalCheck;
 
+    let decision = approvalCheck;
     const orgSlug = await this.resolveAgentOrgSlug(request.actorDid, request.orgSlug ?? orgId);
     if (orgSlug && (await this.store.orgs.get(orgSlug))) {
-      return this.debitBudget({
+      decision = await this.debitBudget({
         actorDid: request.actorDid,
         orgSlug,
         delta: { toolCalls: 1 },
         action: "tool_call",
         toolName: request.toolName,
       });
+      if (!decision.allowed) return decision;
     }
 
-    return approvalCheck;
+    const approved = approvalCheck.approval;
+    if (this.mode === "enforced" && approved?.status === "approved") {
+      const consumed = await this.consumeApproval(approved, request.actorDid);
+      // A concurrent identical call consumed it first: this one needs a new request.
+      if (!consumed) return this.checkActionApproval(approvalRequest, true);
+      if (decision === approvalCheck) decision.approval = consumed;
+    }
+
+    return decision;
   }
 
   // ───────────────────────────────────────────────────────────────────────────
