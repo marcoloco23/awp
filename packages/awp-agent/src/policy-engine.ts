@@ -1858,16 +1858,41 @@ export class PolicyEngine {
       }
 
       if (existing.status === "approved") {
-        return this.emitDecision({
-          allowed: true,
-          outcome: "allow",
-          rule: "capability_approval",
-          reason: `Action "${request.toolName}" approved via "${existing.id}" by ${existing.decisionBy ?? "approver"}`,
-          actorDid: request.actorDid,
-          orgId,
-          approval: existing,
-          metadata: { approvalId: existing.id, decisionBy: existing.decisionBy },
-        });
+        // An approval authorizes exactly one execution: consume it atomically.
+        // Advisory mode never writes approval records, so it leaves them unconsumed.
+        const consumed =
+          this.mode === "enforced"
+            ? await this.store.approvals.consume(existing.id, {
+                consumedBy: request.actorDid,
+                consumedAt: new Date(nowMs).toISOString(),
+              })
+            : existing;
+        if (consumed) {
+          if (consumed.status === "consumed") {
+            await this.store.events.append({
+              type: "APPROVAL_CONSUMED",
+              actorDid: request.actorDid,
+              timestamp: consumed.consumedAt ?? new Date(nowMs).toISOString(),
+              payload: {
+                approvalId: consumed.id,
+                toolName: consumed.toolName,
+                capability: consumed.capability,
+                ...(consumed.decisionBy ? { decisionBy: consumed.decisionBy } : {}),
+              },
+            });
+          }
+          return this.emitDecision({
+            allowed: true,
+            outcome: "allow",
+            rule: "capability_approval",
+            reason: `Action "${request.toolName}" approved via "${existing.id}" by ${existing.decisionBy ?? "approver"}`,
+            actorDid: request.actorDid,
+            orgId,
+            approval: consumed,
+            metadata: { approvalId: existing.id, decisionBy: existing.decisionBy },
+          });
+        }
+        // A concurrent identical call consumed it first: fall through to a new request.
       }
 
       if (existing.status === "denied") {
@@ -1884,18 +1909,20 @@ export class PolicyEngine {
         });
       }
 
-      // Still pending
-      const steps = orgId && orgNode ? resolveEscalationPath(tree, orgId) : [];
-      return this.emitDecision({
-        allowed: false,
-        outcome: "require_approval",
-        rule: "capability_approval",
-        reason: `Approval "${existing.id}" is still pending decision from ${existing.approver}`,
-        actorDid: request.actorDid,
-        orgId,
-        approval: existing,
-        escalationPath: steps,
-      });
+      if (existing.status === "pending") {
+        const steps = orgId && orgNode ? resolveEscalationPath(tree, orgId) : [];
+        return this.emitDecision({
+          allowed: false,
+          outcome: "require_approval",
+          rule: "capability_approval",
+          reason: `Approval "${existing.id}" is still pending decision from ${existing.approver}`,
+          actorDid: request.actorDid,
+          orgId,
+          approval: existing,
+          escalationPath: steps,
+        });
+      }
+      // Already consumed: it behaves as no approval, so a new request is created below.
     }
 
     // Create a new pending HitL approval routed via OGP resolveEscalationPath()
@@ -1966,12 +1993,43 @@ export class PolicyEngine {
 
   /**
    * Record a human approver's decision on a pending HitL approval and append
-   * `APPROVAL_DECIDED` to the hash-chained EventLog.
+   * `APPROVAL_DECIDED` to the hash-chained EventLog. Only the request's
+   * designated approver or a member of its escalation path may decide, and
+   * never the requesting agent; a refused decision appends
+   * `APPROVAL_DECISION_REJECTED` and throws.
    */
   async decideApproval(
     approvalId: string,
     decision: ApprovalDecision
   ): Promise<ApprovalRecord | null> {
+    const existing = await this.store.approvals.get(approvalId);
+    if (!existing) return null;
+    const refusal =
+      decision.decisionBy === existing.actorDid
+        ? "the requester cannot decide its own request"
+        : decision.decisionBy !== existing.approver &&
+            !existing.escalationPath.includes(decision.decisionBy)
+          ? `not a designated approver (${[...new Set([existing.approver, ...existing.escalationPath])].join(", ")})`
+          : null;
+    if (refusal) {
+      await this.store.events.append({
+        type: "APPROVAL_DECISION_REJECTED",
+        actorDid: decision.decisionBy,
+        timestamp: this.now().toISOString(),
+        payload: {
+          approvalId: existing.id,
+          status: decision.status,
+          actorDid: existing.actorDid,
+          toolName: existing.toolName,
+          capability: existing.capability,
+          reason: refusal,
+        },
+      });
+      throw new Error(
+        `Decision on approval "${existing.id}" by ${decision.decisionBy} rejected: ${refusal}`
+      );
+    }
+
     const decided = await this.store.approvals.decide(approvalId, {
       ...decision,
       decidedAt: decision.decidedAt ?? this.now().toISOString(),

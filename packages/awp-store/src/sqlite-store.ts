@@ -10,6 +10,7 @@ import type {
   AgentFilter,
   AgentRecord,
   AgentStatus,
+  ApprovalConsumption,
   ApprovalDecision,
   ApprovalFilter,
   ApprovalRecord,
@@ -1118,6 +1119,27 @@ export class SqliteStore implements SocietyStore {
           .prepare("UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ?")
           .run(updated.status, JSON.stringify(updated), id);
         return updated;
+      });
+    },
+    consume: async (
+      id: string,
+      consumption: ApprovalConsumption
+    ): Promise<ApprovalRecord | null> => {
+      return this.withTransaction(async () => {
+        const existing = await this.approvals.get(id);
+        if (!existing || existing.status !== "approved") return null;
+        const updated: ApprovalRecord = {
+          ...existing,
+          status: "consumed",
+          consumedBy: consumption.consumedBy,
+          consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+        };
+        const res = this.requireDb()
+          .prepare(
+            "UPDATE awp_approvals SET status = ?, record_json = ? WHERE id = ? AND status = 'approved'"
+          )
+          .run(updated.status, JSON.stringify(updated), id);
+        return Number(res.changes) > 0 ? updated : null;
       });
     },
   };

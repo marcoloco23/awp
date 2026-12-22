@@ -44,6 +44,7 @@ export type {
   ApprovalRecord,
   ApprovalFilter,
   ApprovalDecision,
+  ApprovalConsumption,
   ProjectRecord,
   TaskRecord,
   TaskFilter,

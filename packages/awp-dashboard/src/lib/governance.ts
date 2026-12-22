@@ -40,6 +40,7 @@ export interface LiveGovernanceOverview {
     approved: number;
     denied: number;
     expired: number;
+    consumed: number;
     items: ApprovalRecord[];
   };
   proposals: {
@@ -88,7 +89,8 @@ export async function readLiveApprovals(
 /**
  * Record a human operator's HitL approval decision (`approved` or `denied`)
  * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
- * the SHA-256 hash-chained `EventLog`.
+ * the SHA-256 hash-chained `EventLog`. `decisionBy` must be the request's
+ * designated approver or a member of its escalation path.
  */
 export async function decideLiveApproval(
   params: {
@@ -99,18 +101,27 @@ export async function decideLiveApproval(
   },
   storeOverride?: SocietyStore
 ): Promise<ApprovalRecord | null> {
-  return withWorkspaceStore(
+  const outcome = await withWorkspaceStore(
     getWorkspaceRoot(),
     async (store) => {
       const engine = new PolicyEngine({ store });
-      return engine.decideApproval(params.approvalId, {
-        status: params.status,
-        decisionBy: params.decisionBy,
-        decisionNote: params.decisionNote,
-      });
+      try {
+        const approval = await engine.decideApproval(params.approvalId, {
+          status: params.status,
+          decisionBy: params.decisionBy,
+          decisionNote: params.decisionNote,
+        });
+        return { approval };
+      } catch (error) {
+        // Rethrown below, after a file-backed session has persisted the refusal event
+        return { error };
+      }
     },
-    { store: storeOverride }
+    // File-backed workspaces only persist sessions opened with `mutate`
+    { store: storeOverride, mutate: true, sections: ["approvals", "events"] }
   );
+  if ("error" in outcome) throw outcome.error;
+  return outcome.approval;
 }
 
 /**
@@ -149,6 +160,7 @@ export async function readLiveGovernanceOverview(
           approved: approvals.filter((a) => a.status === "approved").length,
           denied: approvals.filter((a) => a.status === "denied").length,
           expired: approvals.filter((a) => a.status === "expired").length,
+          consumed: approvals.filter((a) => a.status === "consumed").length,
           items: approvals,
         },
         proposals: {

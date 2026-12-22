@@ -7,6 +7,7 @@ import type {
   AgentFilter,
   AgentRecord,
   AgentStatus,
+  ApprovalConsumption,
   ApprovalDecision,
   ApprovalFilter,
   ApprovalRecord,
@@ -1100,6 +1101,28 @@ export class PostgresStore implements SocietyStore {
           [updated.status, JSON.stringify(updated), id]
         );
         return updated;
+      });
+    },
+    consume: async (
+      id: string,
+      consumption: ApprovalConsumption
+    ): Promise<ApprovalRecord | null> => {
+      return this.withTransaction(async (tx) => {
+        const pgTx = tx as PostgresStore;
+        const existing = await tx.approvals.get(id);
+        if (!existing || existing.status !== "approved") return null;
+        const updated: ApprovalRecord = {
+          ...existing,
+          status: "consumed",
+          consumedBy: consumption.consumedBy,
+          consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+        };
+        // The status guard makes a concurrent second consumer update zero rows.
+        const res = await pgTx.execQuery(
+          "UPDATE awp_approvals SET status = $1, record_json = $2 WHERE id = $3 AND status = 'approved'",
+          [updated.status, JSON.stringify(updated), id]
+        );
+        return (res.rowCount ?? 0) > 0 ? updated : null;
       });
     },
   };

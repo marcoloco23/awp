@@ -535,6 +535,31 @@ function runSocietyStoreContractSuite(
         expect(decided?.status).toBe("approved");
         expect(decided?.toolArgs).toEqual({ name: "SubAgent", orgCell: "org:research-cell" });
 
+        // An approved record is consumed exactly once; anything else is not consumable
+        await h.store.approvals.create({ ...approval, id: "appr-2" });
+        expect(
+          await h.store.approvals.consume("appr-2", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        expect(
+          await h.store.approvals.consume("appr-missing", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        const consumed = await h.store.approvals.consume("appr-1", {
+          consumedBy: "did:awp:agent-a",
+          consumedAt: "2026-06-01T00:06:00.000Z",
+        });
+        expect(consumed).toMatchObject({
+          status: "consumed",
+          decisionBy: "did:awp:human-owner",
+          consumedBy: "did:awp:agent-a",
+          consumedAt: "2026-06-01T00:06:00.000Z",
+        });
+        expect(await h.store.approvals.get("appr-1")).toEqual(consumed);
+        expect(
+          await h.store.approvals.consume("appr-1", { consumedBy: "did:awp:agent-a" })
+        ).toBeNull();
+        expect(await h.store.approvals.list({ status: "approved" })).toHaveLength(0);
+        expect(await h.store.approvals.list({ status: "consumed" })).toHaveLength(1);
+
         // Projects, tasks, swarms, societies, experiments
         const project: ProjectRecord = {
           slug: "gov-v1",
@@ -777,6 +802,41 @@ runSocietyStoreContractSuite("PostgresStore (pg SQL + tx)", async () => {
       await store.close();
     },
   };
+});
+
+describe("SqliteStore approval consumption under concurrency", () => {
+  it("lets exactly one of many concurrent consumers use an approved record", async () => {
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      await store.approvals.create({
+        id: "appr-race",
+        actorDid: "did:awp:agent-a",
+        capability: "payments.wire",
+        toolName: "wire_money",
+        toolArgs: { amount: 100 },
+        irreversible: true,
+        approver: "did:awp:human-owner",
+        escalationPath: ["did:awp:human-owner"],
+        status: "pending",
+        createdAt: "2026-06-01T00:00:00.000Z",
+      });
+      await store.approvals.decide("appr-race", {
+        status: "approved",
+        decisionBy: "did:awp:human-owner",
+      });
+
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          store.approvals.consume("appr-race", { consumedBy: "did:awp:agent-a" })
+        )
+      );
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect((await store.approvals.get("appr-race"))?.status).toBe("consumed");
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 describe("PostgresStore-specific SQL & batch flush guarantees", () => {

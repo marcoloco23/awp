@@ -4,7 +4,7 @@ Monitor agent workspaces, replay fleet experiments and review live requests. Thi
 
 ## Human oversight
 
-Open `/approvals` to compare matching requests from different actors. The queue groups identical serialized arguments, tool, capability, organization, approver, escalation path, reason and expiry. Irreversible actions always appear separately. Inspect the full arguments and actor before deciding. Each decision writes one request ID through the policy engine.
+Open `/approvals` to compare matching requests from different actors. The queue groups identical serialized arguments, tool, capability, organization, approver, escalation path, reason and expiry. Irreversible actions always appear separately. Inspect the full arguments and actor before deciding. Each decision writes one request ID through the policy engine. The page decides as the request's designated approver. The policy engine rejects a decision from anyone outside the approver and escalation path, and from the requesting agent. An approval authorizes one execution of the exact call and is then marked `consumed`. The API trusts the `decisionBy` it is sent, so keep the dashboard in a trusted environment.
 
 Open `/observatory?view=weights` for the [source reliability study](../../examples/experiments/learning.md). The observatory only reads snapshots. Its isolated study queue is separate from the active workspace.
 

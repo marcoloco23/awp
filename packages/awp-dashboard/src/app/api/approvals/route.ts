@@ -4,7 +4,13 @@ import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 
 export const dynamic = "force-dynamic";
 
-const VALID_STATUSES = new Set<ApprovalStatus>(["pending", "approved", "denied", "expired"]);
+const VALID_STATUSES = new Set<ApprovalStatus>([
+  "pending",
+  "approved",
+  "denied",
+  "expired",
+  "consumed",
+]);
 
 export async function GET(request: Request) {
   try {

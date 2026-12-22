@@ -4,9 +4,12 @@
  * Tests for live `SocietyStore` read view and HitL approval triage in `awp-dashboard`.
  */
 
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
 import { PolicyEngine } from "@agent-workspace/agent";
-import { SqliteStore } from "@agent-workspace/store";
+import { SqliteStore, withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
 import { createGovernancePolicy } from "@agent-workspace/utils";
 import {
   decideLiveApproval,
@@ -17,10 +20,13 @@ import {
 
 describe("Dashboard live SocietyStore & HitL approval triage", () => {
   const originalStoreUrl = process.env.AWP_STORE_URL;
+  const originalWorkspace = process.env.AWP_WORKSPACE;
 
   afterEach(() => {
     if (originalStoreUrl === undefined) delete process.env.AWP_STORE_URL;
     else process.env.AWP_STORE_URL = originalStoreUrl;
+    if (originalWorkspace === undefined) delete process.env.AWP_WORKSPACE;
+    else process.env.AWP_WORKSPACE = originalWorkspace;
   });
 
   it("reports workspace-files mode when AWP_STORE_URL is unset and live-store mode when configured", () => {
@@ -77,13 +83,13 @@ describe("Dashboard live SocietyStore & HitL approval triage", () => {
         {
           approvalId: decision.approval!.id,
           status: "approved",
-          decisionBy: "user:marc",
+          decisionBy: "user:owner",
           decisionNote: "Verified rollback plan",
         },
         store
       );
       expect(decided?.status).toBe("approved");
-      expect(decided?.decisionBy).toBe("user:marc");
+      expect(decided?.decisionBy).toBe("user:owner");
 
       const after = await readLiveGovernanceOverview(store);
       expect(after.approvals.pending).toBe(0);
@@ -92,6 +98,90 @@ describe("Dashboard live SocietyStore & HitL approval triage", () => {
       expect(after.events.recent.some((e) => e.type === "APPROVAL_DECIDED")).toBe(true);
     } finally {
       await store.close();
+    }
+  });
+
+  it("persists a decision and its event to the workspace files when AWP_STORE_URL is unset", async () => {
+    const root = await mkdtemp(join(tmpdir(), "awp-dashboard-approvals-"));
+    delete process.env.AWP_STORE_URL;
+    process.env.AWP_WORKSPACE = root;
+    const now = new Date().toISOString();
+    const sections = ["agents", "approvals", "events"] as const;
+
+    try {
+      const approvalId = await withWorkspaceStore(
+        root,
+        async (store) => {
+          await store.agents.upsert({
+            id: "worker-1",
+            did: "did:awp:worker-1",
+            name: "Worker 1",
+            status: "active",
+            createdAt: now,
+            updatedAt: now,
+          });
+          const engine = new PolicyEngine({
+            store,
+            policy: createGovernancePolicy({
+              mode: "enforced",
+              approvals: { highBlastRadiusTools: ["deploy_production"] },
+            }),
+          });
+          const paused = await engine.evaluateActionApproval({
+            actorDid: "did:awp:worker-1",
+            toolName: "deploy_production",
+            toolArgs: { region: "eu-central-1" },
+          });
+          return paused.approval!.id;
+        },
+        { mutate: true, sections: [...sections] }
+      );
+      const onDisk = async () => ({
+        approvals: JSON.parse(
+          await readFile(join(root, ".awp", "store", "approvals.json"), "utf8")
+        ) as ApprovalRecord[],
+        events: (await readFile(join(root, ".awp", "store", "events.jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { type: string; actorDid: string }),
+      });
+      expect((await onDisk()).approvals[0].status).toBe("pending");
+
+      // A refused decision leaves the request pending but its refusal is logged
+      await expect(
+        decideLiveApproval({ approvalId, status: "approved", decisionBy: "did:awp:worker-1" })
+      ).rejects.toThrow(/requester cannot decide its own request/);
+      const refused = await onDisk();
+      expect(refused.approvals[0].status).toBe("pending");
+      expect(refused.events.at(-1)).toMatchObject({
+        type: "APPROVAL_DECISION_REJECTED",
+        actorDid: "did:awp:worker-1",
+      });
+
+      const decided = await decideLiveApproval({
+        approvalId,
+        status: "denied",
+        decisionBy: "user:owner",
+        decisionNote: "No rollback plan",
+      });
+      expect(decided?.status).toBe("denied");
+
+      const after = await onDisk();
+      expect(after.approvals).toHaveLength(1);
+      expect(after.approvals[0]).toMatchObject({
+        id: approvalId,
+        status: "denied",
+        decisionBy: "user:owner",
+        decisionNote: "No rollback plan",
+      });
+      expect(after.events.at(-1)).toMatchObject({
+        type: "APPROVAL_DECIDED",
+        actorDid: "user:owner",
+      });
+      expect(await readLiveApprovals("pending")).toHaveLength(0);
+      expect((await readLiveGovernanceOverview()).events.chainValid).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

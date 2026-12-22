@@ -496,7 +496,7 @@ export interface BallotRecord {
 /**
  * Lifecycle status of an action-level HitL approval request.
  */
-export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
+export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
 
 /**
  * Persisted HitL approval queue entry capturing parsed tool arguments.
@@ -534,6 +534,10 @@ export interface ApprovalRecord {
   expiresAt?: string;
   /** ISO 8601 decision timestamp */
   decidedAt?: string;
+  /** DID of the agent whose execution used up the approval */
+  consumedBy?: string;
+  /** ISO 8601 timestamp of the single authorized execution */
+  consumedAt?: string;
 }
 
 /**
@@ -554,6 +558,14 @@ export interface ApprovalDecision {
   decisionBy: string;
   decisionNote?: string;
   decidedAt?: string;
+}
+
+/**
+ * Single-use consumption of an approved HitL approval.
+ */
+export interface ApprovalConsumption {
+  consumedBy: string;
+  consumedAt?: string;
 }
 
 // ============================================================================
@@ -824,6 +836,11 @@ export interface SocietyStore {
     get(id: string): Promise<ApprovalRecord | null>;
     list(filter?: ApprovalFilter): Promise<ApprovalRecord[]>;
     decide(id: string, decision: ApprovalDecision): Promise<ApprovalRecord | null>;
+    /**
+     * Atomically mark an `approved` record `consumed`. Returns the consumed
+     * record, or `null` when it is missing or not (or no longer) `approved`.
+     */
+    consume(id: string, consumption: ApprovalConsumption): Promise<ApprovalRecord | null>;
   };
 
   /** CDP coordination projects */

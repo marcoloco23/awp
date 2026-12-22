@@ -16,7 +16,8 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  async function handleDecision(approvalId: string, status: "approved" | "denied") {
+  async function handleDecision(item: ApprovalRecord, status: "approved" | "denied") {
+    const approvalId = item.id;
     setBusyId(approvalId);
     setErrorMsg(null);
     try {
@@ -26,7 +27,8 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
         body: JSON.stringify({
           approvalId,
           status,
-          decisionBy: "user:dashboard-operator",
+          // The trusted dashboard operator acts as the request's designated approver
+          decisionBy: item.approver,
           decisionNote: notes[approvalId] || undefined,
         }),
       });
@@ -185,7 +187,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                             type="button"
                             disabled={busyId !== null}
                             aria-label={"Approve " + item.actorDid}
-                            onClick={() => handleDecision(item.id, "approved")}
+                            onClick={() => handleDecision(item, "approved")}
                             className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
                           >
                             <CheckCircle2 size={14} /> Approve
@@ -194,7 +196,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                             type="button"
                             disabled={busyId !== null}
                             aria-label={"Deny " + item.actorDid}
-                            onClick={() => handleDecision(item.id, "denied")}
+                            onClick={() => handleDecision(item, "denied")}
                             className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
                           >
                             <XCircle size={14} /> Deny
@@ -234,7 +236,7 @@ export function ApprovalTriageClient({ initialOverview }: Props) {
                   </span>
                   <span
                     className={`rounded-full px-2 py-0.5 font-mono uppercase ${
-                      item.status === "approved"
+                      item.status === "approved" || item.status === "consumed"
                         ? "bg-emerald-500/20 text-emerald-300"
                         : "bg-rose-500/20 text-rose-300"
                     }`}
