@@ -313,6 +313,8 @@ describe("CLI — content is never dropped or replaced unseen", () => {
       const r = await runCli(["sync", "pull", "peer"], WS);
       expect(r.code).toBe(0);
       expect(r.stdout).toMatch(/Refused:\s+extra — Local artifacts\/extra\.md could not be read/);
+      expect(r.stdout).toContain("1 artifact(s) not pulled");
+      expect(r.stdout).not.toContain("Already up to date");
       expect(await readFile(join(WS, "artifacts/extra.md"), "utf-8")).toBe(BROKEN);
     } finally {
       await rm(remote, { recursive: true, force: true });
