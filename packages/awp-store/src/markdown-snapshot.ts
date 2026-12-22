@@ -937,11 +937,15 @@ async function fingerprintOf(path: string): Promise<Fingerprint> {
   }
 }
 
-/** Fingerprint every file in `dir`, and in its subdirectories down to `depth` levels */
+/**
+ * Fingerprint every file in `dir`, and in its subdirectories down to `depth` levels;
+ * with `suffix`, only the files whose name ends in it.
+ */
 async function fingerprintDir(
   seen: Map<string, Fingerprint>,
   dir: string,
-  depth: number
+  depth: number,
+  suffix = ""
 ): Promise<void> {
   let entries;
   try {
@@ -952,10 +956,10 @@ async function fingerprintDir(
   for (const entry of entries) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (depth > 0) await fingerprintDir(seen, path, depth - 1);
+      if (depth > 0) await fingerprintDir(seen, path, depth - 1, suffix);
       continue;
     }
-    seen.set(path, await fingerprintOf(path));
+    if (entry.name.endsWith(suffix)) seen.set(path, await fingerprintOf(path));
   }
 }
 
@@ -970,9 +974,10 @@ async function fingerprintSectionFiles(
   societiesDir: string
 ): Promise<Map<string, Fingerprint>> {
   const seen = new Map<string, Fingerprint>();
-  const dirs: [SnapshotSection, string, number][] = [
+  // The workspace root can hold anything; the import reads only its Markdown files
+  const dirs: [SnapshotSection, string, number, string?][] = [
     ["manifest", join(MANIFEST_PATH, ".."), 0],
-    ["documents", ".", 0],
+    ["documents", ".", 0, ".md"],
     ["memory", MEMORY_DIR, 0],
     ["orgs", ORGANIZATIONS_DIR, 0],
     ["artifacts", ARTIFACTS_DIR, 0],
@@ -982,8 +987,10 @@ async function fingerprintSectionFiles(
     ["tasks", PROJECTS_DIR, 2],
     ["swarms", SWARMS_DIR, 0],
   ];
-  for (const [section, dir, depth] of dirs) {
-    if (sectionEnabled(sections, section)) await fingerprintDir(seen, join(root, dir), depth);
+  for (const [section, dir, depth, suffix] of dirs) {
+    if (sectionEnabled(sections, section)) {
+      await fingerprintDir(seen, join(root, dir), depth, suffix);
+    }
   }
   await fingerprintDir(seen, join(root, STORE_META_DIR), 0);
   if (sectionEnabled(sections, "societies") || sectionEnabled(sections, "experiments")) {
