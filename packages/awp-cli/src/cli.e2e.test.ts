@@ -124,6 +124,29 @@ describe("CLI E2E — workspace bootstrap", () => {
     expect(await readFile(join(WS, "SOUL.md"), "utf-8")).toBe("my soul\n");
     await access(join(WS, ".awp", "workspace.json"));
   });
+
+  it("init reports an unreadable manifest without overwriting it", async () => {
+    await mkdir(join(WS, ".awp"));
+    for (const content of ["", "{ broken", "null"]) {
+      await writeFile(join(WS, ".awp", "workspace.json"), content);
+      const r = await runCli(["init", "."], WS);
+      expect(r.code).toBe(1);
+      expect(errorLines(r.stderr)).toEqual([
+        "Error: .awp/workspace.json exists but is not a readable manifest. Fix or remove it, then run init again.",
+      ]);
+      expect(await readFile(join(WS, ".awp", "workspace.json"), "utf-8")).toBe(content);
+    }
+  });
+
+  it("init reports a file that blocks a workspace directory", async () => {
+    await writeFile(join(WS, "memory"), "my notes\n");
+    const r = await runCli(["init", "."], WS);
+    expect(r.code).toBe(1);
+    expect(errorLines(r.stderr)).toEqual([
+      "Error: Cannot create directory memory/: a file is in the way.",
+    ]);
+    expect(await readFile(join(WS, "memory"), "utf-8")).toBe("my notes\n");
+  });
 });
 
 describe("CLI E2E — identity", () => {

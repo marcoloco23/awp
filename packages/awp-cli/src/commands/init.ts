@@ -413,9 +413,21 @@ async function createFile(root: string, relPath: string, content: string): Promi
   return true;
 }
 
+/** Create a directory. Returns false if it already exists; exits if a file is in the way. */
+async function ensureDir(root: string, relPath: string): Promise<boolean> {
+  try {
+    return (await mkdir(join(root, relPath), { recursive: true })) !== undefined;
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code !== "EEXIST" && code !== "ENOTDIR") throw err;
+    console.error(`Error: Cannot create directory ${relPath}/: a file is in the way.`);
+    process.exit(1);
+  }
+}
+
 /** Create a workspace directory unless it already exists. */
 async function createDir(root: string, relPath: string): Promise<void> {
-  const created = await mkdir(join(root, relPath), { recursive: true });
+  const created = await ensureDir(root, relPath);
   console.log(created ? `  Created ${relPath}/` : `  Kept ${relPath}/ (already exists)`);
 }
 
@@ -434,15 +446,20 @@ export async function initCommand(
   console.log(`Initializing AWP workspace in ${root}...`);
 
   // Create .awp directory and manifest
-  const awpDir = join(root, ".awp");
-  await mkdir(awpDir, { recursive: true });
+  await ensureDir(root, ".awp");
 
   const isNew = await createFile(
     root,
     MANIFEST_PATH,
     JSON.stringify(createDefaultManifest(name, agentName), null, 2) + "\n"
   );
-  const manifest = await loadManifest(root);
+  const manifest = await loadManifest(root).catch(() => null);
+  if (!manifest) {
+    console.error(
+      `Error: ${MANIFEST_PATH} exists but is not a readable manifest. Fix or remove it, then run init again.`
+    );
+    process.exit(1);
+  }
 
   // Create required files
   await createFile(root, "IDENTITY.md", IDENTITY_TEMPLATE);
@@ -472,7 +489,7 @@ export async function initCommand(
     await createFile(root, "artifacts/example-research.md", EXAMPLE_ARTIFACT(agentDid, now));
 
     // Example project
-    await mkdir(join(root, "projects", "example-project", "tasks"), { recursive: true });
+    await ensureDir(root, "projects/example-project/tasks");
     await createFile(
       root,
       "projects/example-project.md",
