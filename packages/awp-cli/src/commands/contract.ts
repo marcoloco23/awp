@@ -1,6 +1,10 @@
-import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
+import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
 import type { DelegationContractFrontmatter } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import {
+  listUnloadableFiles,
+  UnreadableFileError,
+  withWorkspaceStore,
+} from "@agent-workspace/store";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import {
   validateSlug,
@@ -228,6 +232,14 @@ export async function contractEvaluateCommand(
   const evaluatorDid = await getAgentDid(root);
   const now = new Date();
   const { weightedScore, signals } = evaluateContract(fm, scores, evaluatorDid, now);
+
+  // A delegate profile that exists but cannot be read must not be mistaken for a
+  // missing one: stop before the contract is marked evaluated and the signals are lost.
+  const profilePath = `${REPUTATION_DIR}/${fm.delegateSlug}.md`;
+  const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
+    (file) => file.path === profilePath
+  );
+  if (unreadable) throw new UnreadableFileError(unreadable.path, unreadable.reason);
 
   // Update contract
   fm.status = "evaluated";

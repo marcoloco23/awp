@@ -100,15 +100,23 @@ export async function withWorkspaceStore<T>(
     const store = new SqliteStore({ path: ":memory:" });
     await store.initialize();
     try {
-      await importMarkdown(workspaceRoot, store, {
+      const imported = await importMarkdown(workspaceRoot, store, {
         sections: options.sections,
         societiesRoot: options.societiesRoot,
       });
+      const knownDocuments = options.mutate
+        ? (await store.documents.list()).map((doc) => doc.key)
+        : [];
       const result = await fn(store);
       if (options.mutate) {
+        // A file the import could not read is absent from the store, not from disk:
+        // the export refuses to write over it (UnreadableFileError), and writes a
+        // document only where the path is free or the session loaded that document.
         await exportMarkdown(store, workspaceRoot, {
           sections: options.sections,
           societiesRoot: options.societiesRoot,
+          protectedFiles: imported.skipped,
+          knownDocuments,
         });
       }
       return result;

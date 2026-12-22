@@ -9,6 +9,8 @@ import {
   serializeWorkspaceFile,
   writeWorkspaceFile,
   getFrontmatterType,
+  hasFrontmatter,
+  decodeWorkspaceText,
 } from "./frontmatter.js";
 
 interface TestFM {
@@ -99,6 +101,99 @@ describe("parseDocument (cache safety)", () => {
     expect(parsed.data).toEqual({ type: "test" });
     expect(parsed.content).toContain("Line 1");
     expect(parsed.content).toContain("Line 2");
+  });
+
+  it("accepts blank lines and a BOM before the opening fence", () => {
+    const doc = "---\ntype: test\nn: 2\n---\n\n# Body\n\n---\n\nAfter a rule.\n";
+    const expected = parseDocument(doc);
+    expect(expected.data).toEqual({ type: "test", n: 2 });
+
+    for (const prefix of ["\n", "\n\n\n", " \t\n  \n", "\uFEFF\n", "\uFEFF \n\n", "\r\n", "\r\n\r\n"]) {
+      expect(parseDocument(prefix + doc), JSON.stringify(prefix)).toEqual(expected);
+    }
+
+    const crlf = "\r\n\r\n---\r\ntype: test\r\nn: 2\r\n---\r\nLine 1\r\n";
+    expect(parseDocument(crlf)).toEqual({ data: { type: "test", n: 2 }, content: "Line 1\r\n" });
+
+    expect(parseDocument("\n\n---\n---\nBody")).toEqual({ data: {}, content: "Body" });
+    expect(parseDocument("\uFEFF\r\n---\r\n---\r\nBody")).toEqual({ data: {}, content: "Body" });
+  });
+
+  it("an indented fence does not open frontmatter", () => {
+    for (const raw of ["  ---\na: 1\n---\nbody", "    ---\na: 1\n---\nbody", "\t---\na: 1\n---\nbody", "\n  ---\na: 1\n---\nbody"]) {
+      expect(parseDocument(raw), JSON.stringify(raw)).toEqual({ data: {}, content: raw });
+    }
+  });
+
+  it("a fenced block that is not a YAML mapping is body text and is kept", () => {
+    for (const raw of [
+      "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n",
+      "---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n",
+      "---\n- a\n- b\n---\nbody\n",
+      "---\n42\n---\nbody\n",
+      "---\n# only a comment\n---\nbody\n",
+      "\n\n---\n# Heading\n\nSome *prose* here\n\n---\nrest\n",
+    ]) {
+      const parsed = parseDocument(raw);
+      expect(parsed, JSON.stringify(raw)).toEqual({ data: {}, content: raw });
+      expect(stringifyDocument(parsed.content, parsed.data)).toBe(raw);
+      // Adding frontmatter keeps every line of the original text
+      const written = stringifyDocument(parsed.content, { type: "memory-daily" });
+      expect(parseDocument(written)).toEqual({ data: { type: "memory-daily" }, content: raw });
+    }
+    expect(parseDocument("---\n\n---\nbody")).toEqual({ data: {}, content: "body" });
+  });
+
+  it("reads the same after a write, also when the body opens with a fenced block", () => {
+    for (const raw of [
+      "---\na: 1\n---\nbody\n",
+      "\n\n---\na: 1\n---\n\nbody\n",
+      "---\n---\n\n---\nk: v\n---\nbody",
+      "---\n---\n---\nk: v\n---\nbody",
+      "---\n---\n\n---\nk: [broken\n---\nbody",
+      "\n---\nk: v\n---\nbody",
+      "plain\n",
+      "---\r\na: 1\r\n---\r\nb\r\nc\r\n",
+      "---\na: 1\n---\n---\nk: v\n---\nbody",
+    ]) {
+      const first = parseDocument(raw);
+      const written = stringifyDocument(first.content, first.data);
+      expect(parseDocument(written), JSON.stringify(raw)).toEqual(first);
+      expect(stringifyDocument(first.content, first.data)).toBe(written);
+    }
+    expect(parseDocument("---\n---\n\n---\nk: v\n---\nbody")).toEqual({
+      data: {},
+      content: "\n---\nk: v\n---\nbody",
+    });
+  });
+
+  it("hasFrontmatter tells a frontmatter block from body text", () => {
+    expect(hasFrontmatter("---\na: 1\n---\nbody")).toBe(true);
+    expect(hasFrontmatter("\n---\n---\nbody")).toBe(true);
+    expect(hasFrontmatter("Just notes.\n")).toBe(false);
+    expect(hasFrontmatter("")).toBe(false);
+    expect(hasFrontmatter("---\nprose\n---\nbody")).toBe(false);
+    expect(hasFrontmatter("---\na: [broken\n---\nbody")).toBe(false);
+  });
+
+  it("decodeWorkspaceText rejects lossy content and keeps valid UTF-8", () => {
+    const enc = new TextEncoder();
+    expect(decodeWorkspaceText(enc.encode("\uFEFF---\ntitle: Grüße 日本語 🎉\n---\nbody"))).toBe(
+      "---\ntitle: Grüße 日本語 🎉\n---\nbody"
+    );
+    expect(() => decodeWorkspaceText(Uint8Array.from([0x63, 0x61, 0x66, 0xe9]))).toThrow(/UTF-8/);
+    expect(() => decodeWorkspaceText(enc.encode("abc\0def"))).toThrow(/NUL/);
+  });
+
+  it("rewriting a document with offset frontmatter starts it at byte 0 and keeps its content", () => {
+    const { data, content } = parseDocument("\n\n---\ntype: test\ntitle: Kept\n---\n\nKept body.\n");
+    expect(stringifyDocument(content, data)).toBe("---\ntype: test\ntitle: Kept\n---\n\nKept body.\n");
+  });
+
+  it("leaves a document without frontmatter untouched, leading whitespace included", () => {
+    for (const raw of ["\n\nJust text.\n", "  indented text\n", "\n--- not a fence\n", "\ntext\n---\nmore\n---\n"]) {
+      expect(parseDocument(raw)).toEqual({ data: {}, content: raw });
+    }
   });
 
   it("round-trips via stringifyDocument without leaking mutations", () => {

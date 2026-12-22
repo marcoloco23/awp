@@ -107,12 +107,19 @@ export async function syncPullCommand(
     if (result.skipped.length > 0) {
       console.log(`  Skipped:  ${result.skipped.join(", ")}`);
     }
+    for (const { slug, reason } of result.refused ?? []) {
+      console.log(`  Refused:  ${slug} — ${reason}`);
+    }
 
     const total = result.imported.length + result.updated.length;
-    if (total === 0 && result.conflicts.length === 0) {
+    const refused = result.refused?.length ?? 0;
+    if (total === 0 && result.conflicts.length === 0 && refused === 0) {
       console.log("Already up to date.");
     } else if (!options.dryRun) {
       console.log(`\nPulled ${total} artifact(s) from "${remote}".`);
+      if (refused > 0) {
+        console.log(`${refused} artifact(s) not pulled — fix or move the local file, then pull again.`);
+      }
       if (result.conflicts.length > 0) {
         console.log(`${result.conflicts.length} conflict(s) — use 'awp sync conflicts' to review.`);
       }

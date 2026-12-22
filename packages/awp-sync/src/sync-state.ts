@@ -20,6 +20,8 @@ export interface LocalArtifactInfo {
   slug: string;
   version: number;
   lastModified: string;
+  /** Set when the local file exists but could not be read: why. Such a file is never written. */
+  unreadable?: string;
 }
 
 /** Compute the state file path for a remote */
@@ -89,6 +91,19 @@ export function computeArtifactDiff(
       const local = localMap.get(remote.slug);
       const watermark = syncState.artifacts[remote.slug];
 
+      if (local?.unreadable) {
+        // The local file exists but could not be read — never import over it
+        entries.push({
+          slug: remote.slug,
+          action: "skip",
+          localVersion: null,
+          remoteVersion: remote.version,
+          reason: `Local artifacts/${remote.slug}.md could not be read (${local.unreadable}); not overwritten`,
+          refused: true,
+        });
+        continue;
+      }
+
       if (!local) {
         // Artifact doesn't exist locally — import it
         entries.push({
@@ -156,6 +171,8 @@ export function computeArtifactDiff(
   } else {
     // Push direction: for each local artifact, determine if it should be pushed
     for (const local of localArtifacts) {
+      // A local file that could not be read is never pushed
+      if (local.unreadable) continue;
       const remote = remoteMap.get(local.slug);
       const watermark = syncState.artifacts[local.slug];
 
