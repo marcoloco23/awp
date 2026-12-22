@@ -92,7 +92,9 @@ const EVENT_APPEND_LOCK_KEY = 4_157_001;
 /**
  * Advisory lock key serializing write transactions (`withWriteTransaction`) on one
  * database. Lock order: this key first, `EVENT_APPEND_LOCK_KEY` second. An event
- * append never asks for this key, so the two cannot deadlock.
+ * append never asks for this key, so the two keys alone cannot deadlock. A write
+ * session that appends an event and then touches a row locked by a plain transaction
+ * which is itself about to append can: Postgres aborts one of them with 40P01.
  */
 const STORE_WRITE_LOCK_KEY = 4_157_002;
 

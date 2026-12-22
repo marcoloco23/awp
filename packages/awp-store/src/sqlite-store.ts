@@ -374,13 +374,17 @@ export class SqliteStore implements SocietyStore {
     await prev;
 
     const ctx = { depth: 1 };
-    db.exec("BEGIN IMMEDIATE;");
+    let begun = false;
     try {
+      // Inside the try: a BEGIN that fails (database locked past the busy timeout)
+      // must still release the queue, or every later transaction waits forever
+      db.exec("BEGIN IMMEDIATE;");
+      begun = true;
       const result = await this.txContext.run(ctx, () => fn(this));
       db.exec("COMMIT;");
       return result;
     } catch (err) {
-      db.exec("ROLLBACK;");
+      if (begun) db.exec("ROLLBACK;");
       throw err;
     } finally {
       ctx.depth = 0;

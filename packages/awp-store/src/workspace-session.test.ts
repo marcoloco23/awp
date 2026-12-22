@@ -180,31 +180,47 @@ describe("withWorkspaceStore on a live SQLite database (AWP_STORE_URL)", () => {
     }
   });
 
-  it("opens a database 20 processes are opening at the same moment", async () => {
-    const script = join(dir, "open.mjs");
+  it("waits for a writer that holds the database while it opens, instead of failing", async () => {
+    // A fresh database is not in WAL mode yet, so opening it has to take a lock
+    const holder = join(dir, "hold.mjs");
     await writeFile(
-      script,
+      holder,
       `
-      const { openSocietyStore } = await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
-      const [, , url, startAt] = process.argv;
-      await new Promise((r) => setTimeout(r, Math.max(0, Number(startAt) - Date.now())));
-      for (let i = 0; i < 20; i++) await (await openSocietyStore({ url })).close();
+      import { DatabaseSync } from "node:sqlite";
+      const db = new DatabaseSync(process.argv[2]);
+      db.exec("CREATE TABLE held (id INTEGER); BEGIN EXCLUSIVE;");
+      console.log("ready");
+      setTimeout(() => db.exec("COMMIT;"), 600);
       `,
       "utf-8"
     );
-    const startAt = String(Date.now() + 400);
-    const errors: string[] = [];
-    await Promise.all(
-      Array.from({ length: 20 }, async () => {
-        const child = spawn(process.execPath, ["--no-warnings", script, url, startAt], {
-          stdio: ["ignore", "ignore", "pipe"],
-        });
-        let stderr = "";
-        child.stderr.on("data", (chunk) => (stderr += chunk));
-        const [code] = await once(child, "exit");
-        if (code !== 0) errors.push(/database is locked/.exec(stderr)?.[0] ?? stderr.slice(0, 300));
-      })
-    );
-    expect(errors).toEqual([]);
-  }, 60_000);
+    const child = spawn(process.execPath, ["--no-warnings", holder, join(dir, "live.db")], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    await once(child.stdout, "data");
+    const startedAt = Date.now();
+    const store = await openSocietyStore({ url });
+    await store.close();
+    expect(Date.now() - startedAt).toBeGreaterThan(300);
+    await once(child, "exit");
+  }, 30_000);
+
+  it("runs the next transaction after one could not begin", async () => {
+    const store = await openSocietyStore({ url });
+    try {
+      const db = (store as unknown as { db: { exec(sql: string): void } }).db;
+      db.exec("BEGIN;");
+      await expect(store.withTransaction(async () => "ran")).rejects.toThrow(
+        /within a transaction/
+      );
+      db.exec("ROLLBACK;");
+      const next = await Promise.race([
+        store.withTransaction(async () => "ran"),
+        sleep(2000).then(() => "hung"),
+      ]);
+      expect(next).toBe("ran");
+    } finally {
+      await store.close();
+    }
+  });
 });
