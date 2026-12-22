@@ -16,6 +16,11 @@ import { scanLocalArtifacts, pullArtifacts, pushArtifacts, buildFilter } from ".
 import { exportSignals, importSignals } from "./operations/signal-sync.js";
 import type { SyncResult, SyncDiffEntry, SyncOptions } from "./types.js";
 
+/** Diff entries skipped to protect a local file that could not be read. */
+function refusedEntries(diffEntries: SyncDiffEntry[]): { slug: string; reason: string }[] {
+  return diffEntries.filter((e) => e.refused).map((e) => ({ slug: e.slug, reason: e.reason }));
+}
+
 export class SyncEngine {
   constructor(private readonly workspace: string) {}
 
@@ -87,6 +92,7 @@ export class SyncEngine {
           updated: diffEntries.filter((e) => e.action === "fast-forward" || e.action === "merge").map((e) => e.slug),
           conflicts: diffEntries.filter((e) => e.action === "conflict").map((e) => e.slug),
           skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+          refused: refusedEntries(diffEntries),
           signalsSynced: 0,
         };
       }
@@ -113,6 +119,7 @@ export class SyncEngine {
         updated,
         conflicts,
         skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+        refused: refusedEntries(diffEntries),
         signalsSynced: 0,
       };
     } finally {

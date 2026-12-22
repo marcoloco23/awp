@@ -128,6 +128,8 @@ export interface SyncDiffEntry {
   localVersion: number | null;
   remoteVersion: number;
   reason: string;
+  /** True for a skip that protects a local file which could not be read */
+  refused?: boolean;
 }
 
 /** Result of a sync operation */
@@ -139,6 +141,8 @@ export interface SyncResult {
   updated: string[];
   conflicts: string[];
   skipped: string[];
+  /** Artifacts left alone because the local file exists but could not be read, with the reason */
+  refused?: { slug: string; reason: string }[];
   signalsSynced: number;
 }
 

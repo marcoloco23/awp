@@ -107,6 +107,9 @@ export async function syncPullCommand(
     if (result.skipped.length > 0) {
       console.log(`  Skipped:  ${result.skipped.join(", ")}`);
     }
+    for (const { slug, reason } of result.refused ?? []) {
+      console.log(`  Refused:  ${slug} — ${reason}`);
+    }
 
     const total = result.imported.length + result.updated.length;
     if (total === 0 && result.conflicts.length === 0) {

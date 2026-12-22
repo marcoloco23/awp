@@ -13,6 +13,7 @@ import {
   withFileLock,
   loadJsonFile,
   parseDocument,
+  readWorkspaceText,
   stringifyDocument,
 } from "@agent-workspace/utils";
 import type { SyncTransport, SyncDiffEntry, ArtifactFilter, SyncOptions } from "../types.js";
@@ -38,15 +39,18 @@ export async function scanLocalArtifacts(workspace: string): Promise<LocalArtifa
     const slug = file.replace(/\.md$/, "");
 
     try {
-      const raw = await readFile(join(artifactsDir, file), "utf-8");
+      const raw = await readWorkspaceText(join(artifactsDir, file));
       const { data } = parseDocument(raw);
       artifacts.push({
         slug,
         version: (data.version as number) || 1,
         lastModified: (data.lastModified as string) || (data.created as string) || "",
       });
-    } catch {
-      // Skip unparseable files
+    } catch (err) {
+      // The file is there but cannot be read: recorded, so that a pull never takes the
+      // slug for a free one and writes over it
+      const reason = (err instanceof Error ? err.message : String(err)).split("\n")[0];
+      artifacts.push({ slug, version: 0, lastModified: "", unreadable: reason.replace(/:$/, "") });
     }
   }
 
