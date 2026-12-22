@@ -64,6 +64,10 @@ identity.frontmatter.lastModified = new Date().toISOString();
 await writeWorkspaceFile(identity);
 ```
 
+### File locks and the machine id
+
+`withFileLock` and `withStoreLock` write a lock file that names the process and the machine holding it. To tell lock holders on its own machine (judged by whether their process is alive) from foreign ones (judged by age), AWP stores a random machine id at `~/.config/awp/machine-id` (`$XDG_CONFIG_HOME/awp/machine-id`, `%APPDATA%\awp\machine-id` on Windows). Set `AWP_MACHINE_ID_FILE` to use another path. Never share that file between containers or machines with separate process namespaces: each would take the other's live lock holder for a dead local process. A workspace shared between two OS users on one machine treats the other user's holder as foreign, so its lock is broken after 30 seconds.
+
 ## Part of AWP
 
 This package is part of the [Agent Workspace Protocol](https://github.com/marcoloco23/awp) monorepo:

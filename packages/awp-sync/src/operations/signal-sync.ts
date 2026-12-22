@@ -11,6 +11,7 @@ import { REPUTATION_DIR, MANIFEST_PATH } from "@agent-workspace/core";
 import {
   atomicWriteFile,
   withFileLock,
+  withStoreLock,
   loadJsonFile,
   updateDimension,
   stripUndefined,
@@ -99,10 +100,12 @@ export async function exportSignals(
  * 3. Append new signals
  * 4. Recalculate dimension scores via EWMA
  */
-export async function importSignals(
-  workspace: string,
-  batch: ExportedSignalBatch
-): Promise<number> {
+export function importSignals(workspace: string, batch: ExportedSignalBatch): Promise<number> {
+  // One store-lock hold for the whole batch: find-or-create must not race a store session
+  return withStoreLock(workspace, () => importSignalsLocked(workspace, batch));
+}
+
+async function importSignalsLocked(workspace: string, batch: ExportedSignalBatch): Promise<number> {
   const repDir = join(workspace, REPUTATION_DIR);
   await mkdir(repDir, { recursive: true });
 

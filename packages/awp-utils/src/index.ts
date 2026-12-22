@@ -145,6 +145,7 @@ export {
 export {
   atomicWriteFile,
   withFileLock,
+  withStoreLock,
   safeWriteJson,
   loadJsonFile,
   type AtomicWriteOptions,

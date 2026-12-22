@@ -8,7 +8,8 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { MANIFEST_PATH, ARTIFACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import { atomicWriteFile, withFileLock, loadJsonFile, parseDocument } from "@agent-workspace/utils";
+import { atomicWriteFile, loadJsonFile, parseDocument } from "@agent-workspace/utils";
+import { withWorkspaceFileLock } from "../workspace-lock.js";
 import type {
   SyncTransport,
   SyncRemote,
@@ -103,7 +104,8 @@ export class LocalFsTransport implements SyncTransport {
 
   async writeArtifact(slug: string, content: string): Promise<void> {
     const filePath = join(this.remotePath, ARTIFACTS_DIR, `${slug}.md`);
-    await withFileLock(filePath, async () => {
+    // The remote is a workspace too: its own writers hold its store lock
+    await withWorkspaceFileLock(this.remotePath, filePath, async () => {
       await atomicWriteFile(filePath, content);
     });
   }

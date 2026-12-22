@@ -741,6 +741,14 @@ export interface SocietyStore {
    */
   withTransaction<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T>;
 
+  /**
+   * Like `withTransaction`, but holds the store's write lock from the first statement
+   * on, so a read-modify-write inside `fn` never interleaves with another writer's,
+   * in this process or any other. Optional: `withWorkspaceStore` falls back to
+   * `withTransaction` for a store that does not implement it.
+   */
+  withWriteTransaction?<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T>;
+
   /** Read the workspace manifest (`.awp/workspace.json`), if present */
   getManifest(): Promise<WorkspaceManifest | null>;
 

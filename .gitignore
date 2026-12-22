@@ -32,6 +32,8 @@ societies/
 # Safe I/O temp, lock, and backup files
 *.tmp
 *.lock
+*.queue/
+*.break
 *.bak
 *.bak.*
 

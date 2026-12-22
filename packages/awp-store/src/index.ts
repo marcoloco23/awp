@@ -81,9 +81,12 @@ export {
 export {
   MarkdownSnapshotIO,
   exportMarkdown,
+  openMarkdownSession,
+  MarkdownConflictError,
   importMarkdown,
   type SnapshotSection,
   type MarkdownSnapshotOptions,
+  type MarkdownSession,
   type SnapshotSummary,
   type SkippedFile,
   UnreadableFileError,

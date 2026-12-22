@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { SYNC_CONFLICTS_DIR, ARTIFACTS_DIR } from "@agent-workspace/core";
 import { assertPathSegment, atomicWriteFile, safeWriteJson, loadJsonFile } from "@agent-workspace/utils";
 import type { ConflictDescriptor } from "./types.js";
+import { withWorkspaceFileLock } from "./workspace-lock.js";
 
 /**
  * Stash a remote artifact copy and create a conflict descriptor.
@@ -97,7 +98,9 @@ export async function resolveConflict(
     // Overwrite local with the stashed remote copy
     const remoteContent = await readFile(remoteCopyPath, "utf-8");
     const localPath = join(workspace, ARTIFACTS_DIR, `${slug}.md`);
-    await atomicWriteFile(localPath, remoteContent);
+    await withWorkspaceFileLock(workspace, localPath, async () => {
+      await atomicWriteFile(localPath, remoteContent);
+    });
   }
   // "local" and "merged" both keep the current local file as-is
 
