@@ -1,8 +1,8 @@
-import { join } from "node:path";
-import { withFileLock } from "@agent-workspace/utils";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { withStoreLock } from "@agent-workspace/utils";
 import {
-  exportMarkdown,
   importMarkdown,
+  openMarkdownSession,
   type SnapshotSection,
 } from "./markdown-snapshot.js";
 import { PostgresStore, type PgPoolLike } from "./postgres-store.js";
@@ -50,6 +50,69 @@ export async function openSocietyStore(
   return store;
 }
 
+/** A live database: the store object the caller passed, or the `AWP_STORE_URL` it was opened from */
+type LiveStoreKey = SocietyStore | string;
+
+/** A write session and the transaction-scoped store it runs on */
+interface WriteSession {
+  tx: SocietyStore;
+  /** False once the transaction has ended; work that outlives the session must not join it */
+  open: boolean;
+}
+
+/**
+ * Write sessions open in the current async chain. A session nested in one of them
+ * joins its transaction (as a savepoint) instead of opening a second one that would
+ * wait for the first forever.
+ */
+const OPEN_WRITE_SESSIONS = new AsyncLocalStorage<Map<LiveStoreKey, WriteSession>>();
+
+/** Per-URL tail of the write sessions this process has queued */
+const WRITE_SESSION_QUEUES = new Map<string, Promise<void>>();
+
+/**
+ * Run `fn` against a live database. A mutating session is one write transaction:
+ * what it reads cannot change before it writes, and a throw rolls all of it back.
+ */
+function runOnLiveStore<T>(
+  key: LiveStoreKey,
+  store: SocietyStore,
+  fn: (store: SocietyStore) => Promise<T>,
+  mutate: boolean | undefined
+): Promise<T> {
+  if (!mutate) return fn(store);
+  const inSession = async (tx: SocietyStore): Promise<T> => {
+    const session: WriteSession = { tx, open: true };
+    const sessions = new Map(OPEN_WRITE_SESSIONS.getStore()).set(key, session);
+    try {
+      return await OPEN_WRITE_SESSIONS.run(sessions, () => fn(tx));
+    } finally {
+      session.open = false;
+    }
+  };
+  if (store.withWriteTransaction) return store.withWriteTransaction(inSession);
+  return store.withTransaction(inSession);
+}
+
+/**
+ * Let the write sessions one process opens on the same URL take turns. Each has its
+ * own connection, and SQLite waits for the write lock synchronously: without the
+ * queue a second session would block the event loop the first one needs to finish.
+ */
+async function inWriteSessionQueue<T>(url: string, run: () => Promise<T>): Promise<T> {
+  const prev = WRITE_SESSION_QUEUES.get(url) ?? Promise.resolve();
+  let release!: () => void;
+  const tail = prev.then(() => new Promise<void>((resolve) => (release = resolve)));
+  WRITE_SESSION_QUEUES.set(url, tail);
+  await prev;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (WRITE_SESSION_QUEUES.get(url) === tail) WRITE_SESSION_QUEUES.delete(url);
+  }
+}
+
 /**
  * Options for executing an operation against a workspace-scoped `SocietyStore`.
  */
@@ -72,53 +135,62 @@ export interface WorkspaceStoreSessionOptions {
  * Resolution order:
  * 1. Explicit `options.store` (live runtime DB — zero Markdown I/O).
  * 2. `process.env.AWP_STORE_URL` (live SQLite/Postgres DB when configured).
+ *    In both cases a `mutate: true` session runs as one write transaction.
  * 3. Backward-compatible file-backed workspace snapshot: imports canonical Markdown
  *    files into an ephemeral `SqliteStore`, executes `fn(store)`, and — when
- *    `mutate: true` — atomically exports modified sections back via `exportMarkdown`
- *    under a workspace-level file lock.
+ *    `mutate: true` — writes back the files of the records `fn` created, changed or
+ *    deleted (and no other file) under a workspace-level file lock. Fails with a
+ *    `MarkdownConflictError` if one of those files was edited on disk meanwhile.
  */
 export async function withWorkspaceStore<T>(
   workspaceRoot: string,
   fn: (store: SocietyStore) => Promise<T>,
   options: WorkspaceStoreSessionOptions = {}
 ): Promise<T> {
+  const liveKey: LiveStoreKey | undefined =
+    options.store ?? (!options.ignoreEnvStore ? process.env.AWP_STORE_URL : undefined);
+  if (liveKey) {
+    const joined = OPEN_WRITE_SESSIONS.getStore()?.get(liveKey);
+    if (joined?.open) {
+      return runOnLiveStore(liveKey, joined.tx, fn, options.mutate);
+    }
+  }
+
   if (options.store) {
-    return fn(options.store);
+    return runOnLiveStore(options.store, options.store, fn, options.mutate);
   }
 
   const envUrl = !options.ignoreEnvStore ? process.env.AWP_STORE_URL : undefined;
   if (envUrl) {
-    const store = await openSocietyStore({ url: envUrl });
-    try {
-      return await fn(store);
-    } finally {
-      await store.close();
-    }
+    const runSession = async (): Promise<T> => {
+      const store = await openSocietyStore({ url: envUrl });
+      try {
+        return await runOnLiveStore(envUrl, store, fn, options.mutate);
+      } finally {
+        await store.close();
+      }
+    };
+    return options.mutate ? inWriteSessionQueue(envUrl, runSession) : runSession();
   }
 
   const runSession = async (): Promise<T> => {
     const store = new SqliteStore({ path: ":memory:" });
     await store.initialize();
     try {
-      const imported = await importMarkdown(workspaceRoot, store, {
+      const snapshotOptions = {
         sections: options.sections,
         societiesRoot: options.societiesRoot,
-      });
-      const knownDocuments = options.mutate
-        ? (await store.documents.list()).map((doc) => doc.key)
-        : [];
-      const result = await fn(store);
-      if (options.mutate) {
-        // A file the import could not read is absent from the store, not from disk:
-        // the export refuses to write over it (UnreadableFileError), and writes a
-        // document only where the path is free or the session loaded that document.
-        await exportMarkdown(store, workspaceRoot, {
-          sections: options.sections,
-          societiesRoot: options.societiesRoot,
-          protectedFiles: imported.skipped,
-          knownDocuments,
-        });
+      };
+      if (!options.mutate) {
+        await importMarkdown(workspaceRoot, store, snapshotOptions);
+        return await fn(store);
       }
+      // The session refuses to write over a file the import could not read
+      // (UnreadableFileError), over a file that is not a document, and over a file
+      // that changed on disk since the session saw it (MarkdownConflictError).
+      const session = await openMarkdownSession(store, workspaceRoot, snapshotOptions);
+      const result = await fn(store);
+      await session.commit();
       return result;
     } finally {
       await store.close();
@@ -126,8 +198,7 @@ export async function withWorkspaceStore<T>(
   };
 
   if (options.mutate) {
-    const lockTarget = join(workspaceRoot, ".awp", "store.sync");
-    return withFileLock(lockTarget, runSession);
+    return withStoreLock(workspaceRoot, runSession);
   }
 
   return runSession();

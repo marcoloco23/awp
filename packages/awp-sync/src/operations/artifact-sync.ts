@@ -10,7 +10,6 @@ import { join } from "node:path";
 import { ARTIFACTS_DIR } from "@agent-workspace/core";
 import {
   atomicWriteFile,
-  withFileLock,
   loadJsonFile,
   parseDocument,
   readWorkspaceText,
@@ -19,6 +18,7 @@ import {
 import type { SyncTransport, SyncDiffEntry, ArtifactFilter, SyncOptions } from "../types.js";
 import type { LocalArtifactInfo } from "../sync-state.js";
 import { stashConflict } from "../conflict-resolver.js";
+import { withWorkspaceFileLock } from "../workspace-lock.js";
 
 /**
  * Scan local artifacts directory and return version info.
@@ -113,7 +113,7 @@ export async function pullArtifacts(
       const output = stringifyDocument(remote.content, frontmatter);
       const localPath = join(artifactsDir, `${entry.slug}.md`);
 
-      await withFileLock(localPath, async () => {
+      await withWorkspaceFileLock(workspace, localPath, async () => {
         await atomicWriteFile(localPath, output);
       });
 
@@ -144,7 +144,7 @@ export async function pullArtifacts(
       const remote = await transport.readArtifact(entry.slug);
       const localPath = join(artifactsDir, `${entry.slug}.md`);
 
-      await withFileLock(localPath, async () => {
+      await withWorkspaceFileLock(workspace, localPath, async () => {
         const localRaw = await readFile(localPath, "utf-8");
         const local = parseDocument(localRaw);
 
