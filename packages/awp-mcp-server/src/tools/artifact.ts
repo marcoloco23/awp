@@ -73,16 +73,19 @@ export function registerArtifactTools(server: McpServer): void {
       },
     },
     async ({ slug, title, content: bodyContent, tags, confidence, message }) => {
-      const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
-      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const did = await getAgentDid(root);
       const now = new Date().toISOString();
 
-      const { isNew, version } = await withWorkspaceStore(
+      const outcome = await withWorkspaceStore(
         root,
         async (store) => {
           const existing = await store.artifacts.get(slug);
+          if (!existing) {
+            // New names must be schema slugs; existing (legacy) names stay updatable.
+            const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
+            if (invalid) return { invalid };
+          }
           let nextVersion = 1;
           let created = false;
           let frontmatter: ArtifactFrontmatter;
@@ -163,6 +166,8 @@ export function registerArtifactTools(server: McpServer): void {
         },
         { mutate: true, sections: ["artifacts"] }
       );
+      if (outcome.invalid) return outcome.invalid;
+      const { isNew, version } = outcome;
 
       return {
         content: [

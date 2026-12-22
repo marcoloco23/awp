@@ -43,8 +43,6 @@ export function registerContractTools(server: McpServer): void {
       outputSlug,
       criteria,
     }) => {
-      const invalid = invalidInput(() => assertSlug(slug, "contract slug"));
-      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const delegatorDid = await getAgentDid(root);
       const now = new Date().toISOString();
@@ -66,9 +64,14 @@ export function registerContractTools(server: McpServer): void {
 
       const body = `\n# ${slug} — Delegation Contract\n\nDelegated to ${delegateSlug}: ${description}\n\n## Status\nActive — awaiting completion.\n`;
 
-      await withWorkspaceStore(
+      const invalid = await withWorkspaceStore(
         root,
         async (store) => {
+          if (!(await store.contracts.get(slug))) {
+            // New names must be schema slugs; existing (legacy) names stay writable.
+            const invalidSlug = invalidInput(() => assertSlug(slug, "contract slug"));
+            if (invalidSlug) return invalidSlug;
+          }
           await store.contracts.upsert({
             slug,
             frontmatter: {
@@ -88,9 +91,11 @@ export function registerContractTools(server: McpServer): void {
             body,
             updatedAt: now,
           });
+          return null;
         },
         { mutate: true, sections: ["contracts"] }
       );
+      if (invalid) return invalid;
 
       return {
         content: [

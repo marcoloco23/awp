@@ -51,10 +51,8 @@ export function registerTaskTools(server: McpServer): void {
       contractSlug,
       tags,
     }) => {
-      const invalid = invalidInput(() => {
-        assertSlug(projectSlug, "project slug");
-        assertSlug(taskSlug, "task slug");
-      });
+      // The project must already exist (and may carry a legacy name); only the new task name is checked.
+      const invalid = invalidInput(() => assertSlug(taskSlug, "task slug"));
       if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const did = await getAgentDid(root);

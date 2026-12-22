@@ -12,6 +12,7 @@ export {
   assertSlug,
   assertPathSegment,
   assertRelativeKey,
+  UnsafeNameError,
   validatePath,
   isValidDate,
   isValidTimestamp,

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { mkdir, rm, realpath, readFile, access } from "node:fs/promises";
+import { mkdir, rm, realpath, readFile, writeFile, access } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
@@ -53,6 +53,25 @@ describe("CLI E2E — workspace bootstrap", () => {
     const r = await runCli(["validate"], WS);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("Validation PASSED");
+  });
+
+  it("validate fails and names a file the store cannot load because of its name", async () => {
+    await runCli(["init", ".", "--with-examples"], WS);
+    const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
+    // A legacy name that is still a safe path segment is loaded and listed as before.
+    await writeFile(
+      join(WS, "artifacts", "My_Notes.md"),
+      example.replace("artifact:example-research", "artifact:My_Notes"),
+    );
+    const list = await runCli(["artifact", "list"], WS);
+    expect(list.stdout).toContain("My_Notes");
+
+    // "..md" would be the slug "." — not a safe segment, so it cannot be loaded.
+    await writeFile(join(WS, "artifacts", "..md"), example);
+    const r = await runCli(["validate"], WS);
+    expect(r.stdout).toMatch(/\[FAIL\] artifacts\/\.\.md — not loaded: Invalid artifact slug/);
+    expect(r.stdout).toContain("Validation FAILED");
+    expect(r.code).not.toBe(0);
   });
 
   it("inspect prints workspace summary", async () => {

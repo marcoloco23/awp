@@ -122,8 +122,6 @@ export function registerReputationTools(server: McpServer): void {
       agentDid: newDid,
       agentName: newName,
     }) => {
-      const invalid = invalidInput(() => assertSlug(slug, "reputation slug"));
-      if (invalid) return invalid;
       const root = getWorkspaceRoot();
       const sourceDid = await getAgentDid(root);
       const now = new Date();
@@ -143,6 +141,11 @@ export function registerReputationTools(server: McpServer): void {
         root,
         async (store) => {
           const existing = await store.reputation.get(slug);
+          if (!existing) {
+            // New names must be schema slugs; existing (legacy) profiles stay writable.
+            const invalid = invalidInput(() => assertSlug(slug, "reputation slug"));
+            if (invalid) return { error: invalid.content[0].text };
+          }
           if (!existing && (!newDid || !newName)) {
             return { error: "Error: agentDid and agentName required for new profiles." };
           }

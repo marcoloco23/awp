@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -23,12 +23,12 @@ import type {
 import {
   assertPathSegment,
   assertRelativeKey,
-  assertSlug,
   atomicWriteFile,
   loadJsonFile,
   parseDocument,
   safeWriteJson,
   stringifyDocument,
+  UnsafeNameError,
 } from "@agent-workspace/utils";
 import { verifyEventChain } from "./event-hash.js";
 import type {
@@ -128,6 +128,20 @@ export interface SnapshotSummary {
   societies: number;
   experiments: number;
   events: number;
+  /**
+   * Files `importMarkdown` found but could not import because their name (or the id
+   * they declare) is not a safe path segment. Always empty for `exportMarkdown`.
+   */
+  skipped: SkippedFile[];
+}
+
+/**
+ * A workspace file that `importMarkdown` left out, with the reason.
+ */
+export interface SkippedFile {
+  /** Path relative to the workspace root (or absolute, under a custom societies root) */
+  path: string;
+  reason: string;
 }
 
 const STORE_META_DIR = ".awp/store";
@@ -146,12 +160,112 @@ async function listMdFiles(dir: string): Promise<string[]> {
 }
 
 /**
- * Build `<dir>/<slug>.md`, refusing any slug that is not a plain schema slug so a
- * stored record can never make a write land outside its folder.
+ * Build `<dir>/<slug>.md`, refusing any slug that is not a single safe path segment
+ * so a stored record can never make a write land outside its folder.
  */
 function slugFilePath(dir: string, slug: string, label: string): string {
-  assertSlug(slug, label);
+  assertPathSegment(slug, label);
   return join(dir, `${slug}.md`);
+}
+
+/**
+ * Directory a society is exported to. A record's `path` is honoured only when it
+ * lies inside `societiesDir`; anything else falls back to `<societiesDir>/<id>`,
+ * so a stored or planted `path` cannot redirect writes elsewhere.
+ */
+function societyExportDir(societiesDir: string, id: string, path?: string): string {
+  assertPathSegment(id, "society id");
+  if (path) {
+    const rel = relative(resolve(societiesDir), resolve(path));
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return resolve(path);
+    }
+  }
+  return join(societiesDir, id);
+}
+
+/**
+ * Refuse to create a file or directory whose name differs only by case from one
+ * that is already in `dir` (or from another name in the same batch). On a
+ * case-insensitive filesystem such a write would silently replace the other file.
+ * Names are compared directly, so the result does not depend on the filesystem.
+ */
+async function assertNoCaseCollision(dir: string, names: string[], label: string): Promise<void> {
+  let existing: string[] = [];
+  try {
+    existing = await readdir(dir);
+  } catch {
+    // Directory does not exist yet — only the batch can collide with itself
+  }
+  const exact = new Set(existing);
+  const byLower = new Map(existing.map((name) => [name.toLowerCase(), name]));
+  for (const name of names) {
+    if (exact.has(name)) continue;
+    const other = byLower.get(name.toLowerCase());
+    if (other !== undefined) {
+      throw new Error(
+        `Cannot create "${name}" (${label}): "${other}" already exists in ${dir} and differs only by case.`
+      );
+    }
+    exact.add(name);
+    byLower.set(name.toLowerCase(), name);
+  }
+}
+
+/**
+ * Check every record file `exportMarkdown` is about to write, before anything is
+ * written: each name must be a safe path segment and must not collide by case.
+ */
+async function assertExportNamesSafe(
+  store: SocietyStore,
+  targetDir: string,
+  sections: ReadonlySet<SnapshotSection>
+): Promise<void> {
+  const flat: [SnapshotSection, string, string, () => Promise<{ slug: string }[]>][] = [
+    ["orgs", ORGANIZATIONS_DIR, "organization slug", () => store.orgs.list()],
+    ["artifacts", ARTIFACTS_DIR, "artifact slug", () => store.artifacts.list({ includeRetracted: true })],
+    ["contracts", CONTRACTS_DIR, "contract slug", () => store.contracts.list()],
+    ["reputation", REPUTATION_DIR, "reputation slug", () => store.reputation.list()],
+    ["projects", PROJECTS_DIR, "project slug", () => store.projects.list()],
+    ["swarms", SWARMS_DIR, "swarm slug", () => store.swarms.list()],
+  ];
+  for (const [section, dir, label, list] of flat) {
+    if (!sectionEnabled(sections, section)) continue;
+    const slugs = (await list()).map((record) => record.slug);
+    slugs.forEach((slug) => assertPathSegment(slug, label));
+    await assertNoCaseCollision(
+      join(targetDir, dir),
+      slugs.map((slug) => `${slug}.md`),
+      label
+    );
+  }
+
+  if (sectionEnabled(sections, "tasks")) {
+    const byProject = new Map<string, string[]>();
+    for (const task of await store.tasks.list()) {
+      assertPathSegment(task.projectSlug, "project slug");
+      assertPathSegment(task.taskSlug, "task slug");
+      byProject.set(task.projectSlug, [...(byProject.get(task.projectSlug) ?? []), task.taskSlug]);
+    }
+    await assertNoCaseCollision(join(targetDir, PROJECTS_DIR), [...byProject.keys()], "project slug");
+    for (const [projectSlug, taskSlugs] of byProject) {
+      await assertNoCaseCollision(
+        join(targetDir, PROJECTS_DIR, projectSlug, "tasks"),
+        taskSlugs.map((slug) => `${slug}.md`),
+        "task slug"
+      );
+    }
+  }
+}
+
+/**
+ * Record a file that was left out of an import because of its name. Other failures
+ * (unreadable or unparseable files) keep being skipped silently, as before.
+ */
+function noteSkipped(summary: SnapshotSummary, path: string, err: unknown): void {
+  if (err instanceof UnsafeNameError) {
+    summary.skipped.push({ path, reason: err.message });
+  }
 }
 
 function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<SnapshotSection> {
@@ -193,8 +307,10 @@ export async function exportMarkdown(
     societies: 0,
     experiments: 0,
     events: 0,
+    skipped: [],
   };
 
+  await assertExportNamesSafe(store, targetDir, sections);
   await mkdir(targetDir, { recursive: true });
 
   // Manifest
@@ -339,7 +455,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "tasks")) {
     const tasks = await store.tasks.list();
     for (const task of tasks) {
-      assertSlug(task.projectSlug, "project slug");
+      assertPathSegment(task.projectSlug, "project slug");
       const taskPath = slugFilePath(
         join(targetDir, PROJECTS_DIR, task.projectSlug, "tasks"),
         task.taskSlug,
@@ -370,8 +486,7 @@ export async function exportMarkdown(
   if (sectionEnabled(sections, "societies")) {
     const societies = await store.societies.list();
     for (const soc of societies) {
-      assertPathSegment(soc.id, "society id");
-      const socDir = soc.path ?? join(societiesDir, soc.id);
+      const socDir = societyExportDir(societiesDir, soc.id, soc.path);
       await safeWriteJson(join(socDir, "society.json"), soc);
       summary.societies += 1;
     }
@@ -380,10 +495,9 @@ export async function exportMarkdown(
     const societiesById = new Map((await store.societies.list()).map((s) => [s.id, s]));
     const experiments = await store.experiments.list();
     for (const exp of experiments) {
-      assertPathSegment(exp.societyId, "society id");
       assertPathSegment(exp.experimentId, "experiment id");
       const soc = societiesById.get(exp.societyId);
-      const socDir = soc?.path ?? join(societiesDir, exp.societyId);
+      const socDir = societyExportDir(societiesDir, exp.societyId, soc?.path);
       const metricsPath = join(socDir, "metrics", `${exp.experimentId}.json`);
       await safeWriteJson(metricsPath, exp.data);
       summary.experiments += 1;
@@ -480,6 +594,7 @@ export async function importMarkdown(
     societies: 0,
     experiments: 0,
     events: 0,
+    skipped: [],
   };
 
   // Manifest
@@ -528,8 +643,9 @@ export async function importMarkdown(
         };
         await store.documents.upsert(doc);
         summary.documents += 1;
-      } catch {
-        // Skip unparseable memory file
+      } catch (err) {
+        // Skip unparseable memory file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${MEMORY_DIR}/${file}`, err);
       }
     }
   }
@@ -557,8 +673,9 @@ export async function importMarkdown(
         };
         await store.orgs.upsert(record);
         summary.orgs += 1;
-      } catch {
-        // Skip unparseable org file
+      } catch (err) {
+        // Skip unparseable org file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${ORGANIZATIONS_DIR}/${file}`, err);
       }
     }
   }
@@ -598,8 +715,9 @@ export async function importMarkdown(
         };
         await store.artifacts.upsert(record);
         summary.artifacts += 1;
-      } catch {
-        // Skip unparseable artifact file
+      } catch (err) {
+        // Skip unparseable artifact file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${ARTIFACTS_DIR}/${file}`, err);
       }
     }
   }
@@ -627,8 +745,9 @@ export async function importMarkdown(
         };
         await store.contracts.upsert(record);
         summary.contracts += 1;
-      } catch {
-        // Skip unparseable contract file
+      } catch (err) {
+        // Skip unparseable contract file; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${CONTRACTS_DIR}/${file}`, err);
       }
     }
   }
@@ -659,8 +778,9 @@ export async function importMarkdown(
         };
         await store.reputation.upsert(record);
         summary.reputation += 1;
-      } catch {
-        // Skip unparseable reputation profile
+      } catch (err) {
+        // Skip unparseable reputation profile; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${REPUTATION_DIR}/${file}`, err);
       }
     }
   }
@@ -688,8 +808,9 @@ export async function importMarkdown(
           await store.projects.upsert(record);
           summary.projects += 1;
         }
-      } catch {
-        // Skip unparseable project
+      } catch (err) {
+        // Skip unparseable project; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${PROJECTS_DIR}/${file}`, err);
       }
     }
 
@@ -722,8 +843,9 @@ export async function importMarkdown(
             };
             await store.tasks.upsert(record);
             summary.tasks += 1;
-          } catch {
-            // Skip unparseable task
+          } catch (err) {
+            // Skip unparseable task; an unsafe name is reported, not hidden
+            noteSkipped(summary, `${PROJECTS_DIR}/${projectSlug}/tasks/${file}`, err);
           }
         }
       }
@@ -748,8 +870,9 @@ export async function importMarkdown(
         };
         await store.swarms.upsert(record);
         summary.swarms += 1;
-      } catch {
-        // Skip unparseable swarm
+      } catch (err) {
+        // Skip unparseable swarm; an unsafe name is reported, not hidden
+        noteSkipped(summary, `${SWARMS_DIR}/${file}`, err);
       }
     }
   }
@@ -762,38 +885,51 @@ export async function importMarkdown(
         if (!entry.isDirectory()) continue;
         const socDir = join(societiesDir, entry.name);
 
+        const relSocDir = options?.societiesRoot ? socDir : `societies/${entry.name}`;
+
         if (sectionEnabled(sections, "societies")) {
           const config = await loadJsonFile<SocietyRecord>(join(socDir, "society.json"));
           if (config) {
-            await store.societies.upsert(config);
-            summary.societies += 1;
+            try {
+              await store.societies.upsert(config);
+              summary.societies += 1;
+            } catch (err) {
+              // One bad society must not hide the ones after it
+              if (!(err instanceof UnsafeNameError)) throw err;
+              noteSkipped(summary, `${relSocDir}/society.json`, err);
+            }
           }
         }
 
         if (sectionEnabled(sections, "experiments")) {
           const metricsDir = join(socDir, "metrics");
+          let metricFiles: string[] = [];
           try {
-            const metricFiles = (await readdir(metricsDir)).filter((f) => f.endsWith(".json")).sort();
-            for (const mf of metricFiles) {
-              const expData = await loadJsonFile<Record<string, unknown>>(join(metricsDir, mf));
-              if (!expData || typeof expData.experimentId !== "string") continue;
-              const record: ExperimentRecord = {
-                experimentId: expData.experimentId,
-                societyId:
-                  typeof expData.societyId === "string" ? expData.societyId : entry.name,
-                manifestoId:
-                  typeof expData.manifestoId === "string" ? expData.manifestoId : "unknown",
-                startedAt:
-                  typeof expData.startedAt === "string" ? expData.startedAt : nowIso,
-                endedAt: typeof expData.endedAt === "string" ? expData.endedAt : nowIso,
-                totalCycles: typeof expData.totalCycles === "number" ? expData.totalCycles : 0,
-                data: expData,
-              };
-              await store.experiments.upsert(record);
-              summary.experiments += 1;
-            }
+            metricFiles = (await readdir(metricsDir)).filter((f) => f.endsWith(".json")).sort();
           } catch {
             // No metrics dir
+          }
+          for (const mf of metricFiles) {
+            const expData = await loadJsonFile<Record<string, unknown>>(join(metricsDir, mf));
+            if (!expData || typeof expData.experimentId !== "string") continue;
+            const record: ExperimentRecord = {
+              experimentId: expData.experimentId,
+              societyId: typeof expData.societyId === "string" ? expData.societyId : entry.name,
+              manifestoId:
+                typeof expData.manifestoId === "string" ? expData.manifestoId : "unknown",
+              startedAt: typeof expData.startedAt === "string" ? expData.startedAt : nowIso,
+              endedAt: typeof expData.endedAt === "string" ? expData.endedAt : nowIso,
+              totalCycles: typeof expData.totalCycles === "number" ? expData.totalCycles : 0,
+              data: expData,
+            };
+            try {
+              await store.experiments.upsert(record);
+              summary.experiments += 1;
+            } catch (err) {
+              // One bad metrics file must not hide the ones after it
+              if (!(err instanceof UnsafeNameError)) throw err;
+              noteSkipped(summary, `${relSocDir}/metrics/${mf}`, err);
+            }
           }
         }
       }

@@ -222,6 +222,17 @@ export function sanitizeSlug(slug: string): string {
 }
 
 /**
+ * Thrown by `assertSlug`, `assertPathSegment` and `assertRelativeKey` when a
+ * caller-supplied name is rejected, so callers can tell a bad name from other failures.
+ */
+export class UnsafeNameError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeNameError";
+  }
+}
+
+/**
  * Assert that a slug is exactly a valid slug, without rewriting it.
  *
  * Enforces the slug pattern the AWP JSON schemas define (`^[a-z0-9][a-z0-9-]*$`).
@@ -234,7 +245,7 @@ export function sanitizeSlug(slug: string): string {
  */
 export function assertSlug(slug: string, label = "slug"): void {
   if (typeof slug !== "string" || !SLUG_PATTERN.test(slug)) {
-    throw new Error(
+    throw new UnsafeNameError(
       `Invalid ${label}: ${JSON.stringify(slug)}. Must be lowercase alphanumeric with hyphens, not starting with a hyphen.`
     );
   }
@@ -256,7 +267,7 @@ export function assertPathSegment(segment: string, label = "name"): void {
     segment === ".." ||
     /[/\\\0]/.test(segment)
   ) {
-    throw new Error(
+    throw new UnsafeNameError(
       `Invalid ${label}: ${JSON.stringify(segment)}. Must be a single path segment without separators.`
     );
   }
@@ -272,7 +283,7 @@ export function assertPathSegment(segment: string, label = "name"): void {
  */
 export function assertRelativeKey(key: string, label = "key"): void {
   if (typeof key !== "string" || key === "") {
-    throw new Error(`Invalid ${label}: ${JSON.stringify(key)}. Must be a relative path.`);
+    throw new UnsafeNameError(`Invalid ${label}: ${JSON.stringify(key)}. Must be a relative path.`);
   }
   for (const segment of key.split("/")) {
     assertPathSegment(segment, label);

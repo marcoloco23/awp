@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
-import { assertSlug, getWorkspaceRoot } from "@agent-workspace/utils";
+import { assertPathSegment, getWorkspaceRoot } from "@agent-workspace/utils";
 import {
   SyncEngine,
   addRemote,
@@ -238,7 +238,7 @@ export function registerSyncTools(server: McpServer): void {
       },
     },
     async ({ slug, mode }) => {
-      const invalid = invalidInput(() => assertSlug(slug, "artifact slug"));
+      const invalid = invalidInput(() => assertPathSegment(slug, "artifact slug"));
       if (invalid) return invalid;
       const root = getWorkspaceRoot();
       await resolveConflict(root, slug, mode);

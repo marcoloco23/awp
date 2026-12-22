@@ -11,6 +11,8 @@ import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter } from "@agent-workspace/core";
 import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
 import {
+  assertPathSegment,
+  assertSlug,
   getAgentDid,
   isConstitutionPath,
   stripUndefined,
@@ -520,19 +522,26 @@ async function executeArtifactWrite(
   }
 ): Promise<{ result: string; isError?: boolean }> {
   const { slug, title, content: bodyContent, confidence, message } = params;
-  if (slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
-    return {
-      result: `Invalid artifact slug "${slug}": path traversal characters are forbidden`,
-      isError: true,
-    };
+  try {
+    assertPathSegment(slug, "artifact slug");
+  } catch (err) {
+    return { result: (err as Error).message, isError: true };
   }
   const did = await getAgentDid(workspace);
   const now = new Date().toISOString();
 
-  const { isNew, version } = await withWorkspaceStore(
+  const outcome = await withWorkspaceStore(
     workspace,
     async (store) => {
       const existing = await store.artifacts.get(slug);
+      if (!existing) {
+        // New names must be schema slugs; existing (legacy) names stay updatable.
+        try {
+          assertSlug(slug, "artifact slug");
+        } catch (err) {
+          return { invalid: (err as Error).message };
+        }
+      }
       let nextVersion = 1;
       let created = false;
       let frontmatter: ArtifactFrontmatter;
@@ -611,6 +620,8 @@ async function executeArtifactWrite(
     },
     { mutate: true, sections: ["artifacts"] }
   );
+  if (outcome.invalid !== undefined) return { result: outcome.invalid, isError: true };
+  const { isNew, version } = outcome;
 
   return {
     result: `${isNew ? "Created" : "Updated"} artifacts/${slug}.md (version ${version})`,

@@ -26,6 +26,7 @@ import {
   getOrgSummary,
   validateOrgStructure,
 } from "@agent-workspace/utils";
+import { invalidInput } from "./input-guard.js";
 
 function ok(text: string): { content: Array<{ type: "text"; text: string }> } {
   return { content: [{ type: "text" as const, text }] };
@@ -64,7 +65,6 @@ function toTreeJson(
       .filter((c): c is OrgTreeJson => c !== null),
   };
 }
-import { invalidInput } from "./input-guard.js";
 
 /**
  * Register organization (OGP) tools backed by `@agent-workspace/store`.

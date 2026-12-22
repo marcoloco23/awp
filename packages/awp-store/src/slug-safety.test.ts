@@ -3,12 +3,14 @@
  * key supplied by a caller must never make a write land outside its folder.
  */
 
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { exportMarkdown } from "./markdown-snapshot.js";
+import { exportMarkdown, importMarkdown } from "./markdown-snapshot.js";
 import { SqliteStore } from "./sqlite-store.js";
+import { openSocietyStore } from "./workspace-session.js";
 import type {
   ArtifactRecord,
   ContractRecord,
@@ -278,4 +280,323 @@ describe("exportMarkdown refuses to build paths from unsafe stored records", () 
       }
     });
   }
+});
+
+const md = (frontmatter: Record<string, unknown>, body = "body"): string =>
+  `---\n${Object.entries(frontmatter)
+    .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+    .join("\n")}\n---\n${body}\n`;
+
+describe("legacy names that are a safe path segment keep working", () => {
+  it("a non-slug file is imported, updatable, and survives an unrelated write", async () => {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    await writeFile(
+      join(ws, "artifacts", "My_Notes.md"),
+      md({ type: "knowledge-artifact", id: "artifact:My_Notes", title: "Legacy", version: 1 }, "PRECIOUS")
+    );
+
+    const listed = await withWorkspaceStore(ws, (store) => store.artifacts.list());
+    expect(listed.map((a) => a.slug)).toEqual(["My_Notes"]);
+
+    await withWorkspaceStore(
+      ws,
+      async (store) => {
+        const rec = await store.artifacts.get("My_Notes");
+        if (!rec) throw new Error("My_Notes was not imported");
+        await store.artifacts.upsert({ ...rec, body: "\nUPDATED\n" });
+        await store.artifacts.upsert(artifact("another"));
+      },
+      { mutate: true }
+    );
+    expect(await readFile(join(ws, "artifacts", "My_Notes.md"), "utf-8")).toContain("UPDATED");
+    expect(existsSync(join(ws, "artifacts", "another.md"))).toBe(true);
+  });
+
+  it("sidecar metadata of non-slug-named records survives an unrelated write (M2)", async () => {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    await mkdir(join(ws, "reputation"), { recursive: true });
+    await mkdir(join(ws, ".awp", "store"), { recursive: true });
+    await writeFile(
+      join(ws, "artifacts", "My_Notes.md"),
+      md({ type: "knowledge-artifact", id: "artifact:My_Notes", title: "Legacy", version: 1 })
+    );
+    await writeFile(
+      join(ws, "reputation", "My_Agent.md"),
+      md({ type: "reputation-profile", id: "reputation:My_Agent", agentDid: "did:awp:m", agentName: "M" })
+    );
+    const integrity = { alpha: 5, beta: 1, falseReportCount: 0, totalReports: 4, score: 5 / 6, lastUpdated: NOW };
+    await writeFile(
+      join(ws, ".awp", "store", "artifact-meta.json"),
+      JSON.stringify({ My_Notes: { retracted: true } })
+    );
+    await writeFile(
+      join(ws, ".awp", "store", "reputation-meta.json"),
+      JSON.stringify({ My_Agent: { integrity } })
+    );
+
+    await withWorkspaceStore(
+      ws,
+      async (store) => {
+        // Records that carry sidecar metadata themselves, so both meta files are rewritten.
+        await store.artifacts.upsert({ ...artifact("unrelated"), scope: "society" });
+        await store.reputation.upsert({ ...reputation("someone-else"), integrity });
+      },
+      { mutate: true }
+    );
+
+    const artMeta = JSON.parse(await readFile(join(ws, ".awp", "store", "artifact-meta.json"), "utf-8"));
+    expect(artMeta.My_Notes).toEqual({ retracted: true });
+    expect(artMeta.unrelated).toEqual({ scope: "society" });
+    const repMeta = JSON.parse(
+      await readFile(join(ws, ".awp", "store", "reputation-meta.json"), "utf-8")
+    );
+    expect(repMeta.My_Agent).toEqual({ integrity });
+    expect(repMeta["someone-else"]).toEqual({ integrity });
+  });
+
+  it("a legacy record in a live store stays writable and does not abort a full export (F1)", async () => {
+    const { outer } = await makeWorkspace();
+    const store = await openSocietyStore({ url: `sqlite://${join(outer, "live.db")}` });
+    try {
+      await store.artifacts.upsert(artifact("aaa-first"));
+      await store.artifacts.upsert(artifact("Legacy_Art"));
+      await store.artifacts.upsert({ ...artifact("Legacy_Art"), body: "\nEDITED\n" });
+      await store.projects.upsert(project("proj-after"));
+      const target = join(outer, "export-live");
+      const summary = await exportMarkdown(store, target);
+      expect(summary.artifacts).toBe(2);
+      expect(summary.projects).toBe(1);
+      expect(await readFile(join(target, "artifacts", "Legacy_Art.md"), "utf-8")).toContain("EDITED");
+      expect(existsSync(join(target, "projects", "proj-after.md"))).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("importMarkdown reports files it cannot import (M3, F2)", () => {
+  it("lists files whose name is not a safe segment, and stays silent for unparseable ones", async () => {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    const fm = { type: "knowledge-artifact", id: "artifact:x", title: "x", version: 1 };
+    await writeFile(join(ws, "artifacts", "..md"), md(fm));
+    await writeFile(join(ws, "artifacts", "good.md"), md(fm));
+    await writeFile(join(ws, "artifacts", "broken.md"), "---\n: : [unclosed\n---\n");
+
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      const summary = await importMarkdown(ws, store);
+      expect(summary.artifacts).toBe(1);
+      expect(summary.skipped).toEqual([
+        { path: "artifacts/..md", reason: expect.stringMatching(/Invalid artifact slug/) },
+      ]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("one bad society.json or metrics file does not hide the later ones", async () => {
+    const { ws } = await makeWorkspace();
+    const society = (id: string) => ({
+      id,
+      manifestoId: "m",
+      createdAt: NOW,
+      status: "active",
+      agents: [],
+      currentCycle: 0,
+    });
+    for (const dir of ["a-bad", "b-good"]) {
+      await mkdir(join(ws, "societies", dir, "metrics"), { recursive: true });
+    }
+    await writeFile(join(ws, "societies", "a-bad", "society.json"), JSON.stringify(society("x/y")));
+    await writeFile(join(ws, "societies", "b-good", "society.json"), JSON.stringify(society("b-good")));
+    await writeFile(
+      join(ws, "societies", "b-good", "metrics", "a-bad.json"),
+      JSON.stringify({ experimentId: "../../x", societyId: "b-good" })
+    );
+    await writeFile(
+      join(ws, "societies", "b-good", "metrics", "b-good.json"),
+      JSON.stringify({ experimentId: "exp-1", societyId: "b-good" })
+    );
+
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      const summary = await importMarkdown(ws, store);
+      expect((await store.societies.list()).map((s) => s.id)).toEqual(["b-good"]);
+      expect((await store.experiments.list()).map((e) => e.experimentId)).toEqual(["exp-1"]);
+      expect(summary.skipped.map((s) => s.path).sort()).toEqual([
+        "societies/a-bad/society.json",
+        "societies/b-good/metrics/a-bad.json",
+      ]);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("exportMarkdown keeps societies inside the target (M4)", () => {
+  it("ignores a society path that points outside the societies directory", async () => {
+    const { outer, ws } = await makeWorkspace();
+    const elsewhere = join(outer, "elsewhere");
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      await store.societies.upsert({
+        id: "soc-ok",
+        manifestoId: "m",
+        path: elsewhere,
+        createdAt: NOW,
+        status: "active",
+        agents: [],
+        currentCycle: 0,
+      });
+      await store.experiments.upsert({
+        experimentId: "exp-1",
+        societyId: "soc-ok",
+        manifestoId: "m",
+        startedAt: NOW,
+        endedAt: NOW,
+        totalCycles: 0,
+        data: { experimentId: "exp-1" },
+      });
+      await exportMarkdown(store, ws);
+      expect(existsSync(elsewhere)).toBe(false);
+      expect(existsSync(join(ws, "societies", "soc-ok", "society.json"))).toBe(true);
+      expect(existsSync(join(ws, "societies", "soc-ok", "metrics", "exp-1.json"))).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("does not follow an outside path planted in a society.json", async () => {
+    const { outer, ws } = await makeWorkspace();
+    const elsewhere = join(outer, "elsewhere");
+    await mkdir(join(ws, "societies", "s1", "metrics"), { recursive: true });
+    await writeFile(
+      join(ws, "societies", "s1", "society.json"),
+      JSON.stringify({
+        id: "s1",
+        manifestoId: "m",
+        path: elsewhere,
+        createdAt: NOW,
+        status: "active",
+        agents: [],
+        currentCycle: 0,
+      })
+    );
+    await writeFile(
+      join(ws, "societies", "s1", "metrics", "e1.json"),
+      JSON.stringify({ experimentId: "e1", societyId: "s1" })
+    );
+    await withWorkspaceStore(ws, async () => undefined, {
+      mutate: true,
+      sections: ["societies", "experiments"],
+    });
+    expect(existsSync(elsewhere)).toBe(false);
+    expect(existsSync(join(ws, "societies", "s1", "metrics", "e1.json"))).toBe(true);
+  });
+
+  it("still honours a society path inside a custom societies root", async () => {
+    const { outer, ws } = await makeWorkspace();
+    const root = join(outer, "soc-root");
+    const store = new SqliteStore({ path: ":memory:" });
+    await store.initialize();
+    try {
+      await store.societies.upsert({
+        id: "soc-id",
+        manifestoId: "m",
+        path: join(root, "soc-dir"),
+        createdAt: NOW,
+        status: "active",
+        agents: [],
+        currentCycle: 0,
+      });
+      await exportMarkdown(store, ws, { societiesRoot: root });
+      expect(existsSync(join(root, "soc-dir", "society.json"))).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("creating a record whose name differs only by case from an existing file is refused (F5)", () => {
+  const cases: Record<string, { file: string; type: string; write: Write }> = {
+    artifact: {
+      file: "artifacts/My-Caps.md",
+      type: "knowledge-artifact",
+      write: (store) => store.artifacts.upsert(artifact("my-caps")),
+    },
+    org: {
+      file: "organizations/My-Caps.md",
+      type: "organization",
+      write: (store) => store.orgs.upsert(org("my-caps")),
+    },
+    contract: {
+      file: "contracts/My-Caps.md",
+      type: "delegation-contract",
+      write: (store) => store.contracts.upsert(contract("my-caps")),
+    },
+    reputation: {
+      file: "reputation/My-Caps.md",
+      type: "reputation-profile",
+      write: (store) => store.reputation.upsert(reputation("my-caps")),
+    },
+    project: {
+      file: "projects/My-Caps.md",
+      type: "project",
+      write: (store) => store.projects.upsert(project("my-caps")),
+    },
+    swarm: {
+      file: "swarms/My-Caps.md",
+      type: "swarm",
+      write: (store) => store.swarms.upsert(swarm("my-caps")),
+    },
+    task: {
+      file: "projects/p1/tasks/My-Caps.md",
+      type: "task",
+      write: (store) => store.tasks.upsert(task("p1", "my-caps")),
+    },
+    "task project directory": {
+      file: "projects/My-Proj/tasks/t1.md",
+      type: "task",
+      write: (store) => store.tasks.upsert(task("my-proj", "t2")),
+    },
+  };
+
+  for (const [label, c] of Object.entries(cases)) {
+    it(`${label}: refuses and leaves the existing file untouched`, async () => {
+      const { ws } = await makeWorkspace();
+      const existing = join(ws, c.file);
+      await mkdir(join(existing, ".."), { recursive: true });
+      const original = md({ type: c.type, id: "x:My-Caps", title: "ORIGINAL", status: "active" });
+      await writeFile(existing, original);
+      const before = await snapshotTree(ws);
+
+      await expect(
+        withWorkspaceStore(ws, (store) => c.write(store, ""), { mutate: true })
+      ).rejects.toThrow(/differs only by case/);
+
+      expect(await snapshotTree(ws)).toEqual(before);
+      expect(await readFile(existing, "utf-8")).toBe(original);
+    });
+  }
+
+  it("updating the existing mixed-case record itself still works", async () => {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    await writeFile(
+      join(ws, "artifacts", "My-Caps.md"),
+      md({ type: "knowledge-artifact", id: "artifact:My-Caps", title: "ORIGINAL", version: 1 })
+    );
+    await withWorkspaceStore(
+      ws,
+      (store) => store.artifacts.upsert({ ...artifact("My-Caps"), body: "\nEDITED\n" }),
+      { mutate: true }
+    );
+    expect(await readFile(join(ws, "artifacts", "My-Caps.md"), "utf-8")).toContain("EDITED");
+  });
 });

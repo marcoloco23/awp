@@ -702,7 +702,7 @@ function runSocietyStoreContractSuite(
       }
     });
 
-    it("rejects path-unsafe slugs, ids and document keys instead of storing them", async () => {
+    it("rejects path-unsafe slugs, ids and document keys but keeps legacy single-segment names", async () => {
       const h = await createHarness();
       try {
         const now = "2026-06-01T00:00:00.000Z";
@@ -712,15 +712,10 @@ function runSocietyStoreContractSuite(
           "/abs/escape",
           "nested/slug",
           "back\\slash",
+          "nul\0byte",
           "..",
           ".",
           "",
-          "Upper",
-          " padded ",
-          "under_score",
-          "dot.ted",
-          "-leading-hyphen",
-          "trailing-newline\n",
         ];
         const project = (slug: string): ProjectRecord => ({
           slug,
@@ -870,8 +865,19 @@ function runSocietyStoreContractSuite(
         expect(await h.store.artifacts.get("../IDENTITY")).toBeNull();
         expect(await h.store.documents.get("memory/../IDENTITY.md")).toBeNull();
 
-        // Every slug the schemas allow (^[a-z0-9][a-z0-9-]*$) still works, with no length cap
-        for (const good of ["a", "0", "llm-context-research", "a--b", "trailing-", "x".repeat(150)]) {
+        // Schema slugs and legacy names that are a single safe path segment both keep working:
+        // the store only guarantees containment, the strict pattern applies where names are created.
+        for (const good of [
+          "a",
+          "0",
+          "llm-context-research",
+          "trailing-",
+          "x".repeat(150),
+          "Legacy_Art",
+          "My Notes",
+          "dot.ted",
+          "-leading-hyphen",
+        ]) {
           await h.store.artifacts.upsert(makeArtifact(good));
           expect((await h.store.artifacts.get(good))?.slug).toBe(good);
         }

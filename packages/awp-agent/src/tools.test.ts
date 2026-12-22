@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { existsSync } from "node:fs";
 import { mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -64,6 +65,25 @@ describe("executeToolCall", () => {
     const r = await executeToolCall(ws, "awp_artifact_read", { slug: "x" });
     expect(r.isError).toBeFalsy();
     expect(r.result).toContain("Body");
+  });
+
+  it("artifact_write holds new names to the slug pattern but still updates a legacy name", async () => {
+    for (const slug of ["New_Art", "Upper", "dot.ted", "../escape", "a/b", ".."]) {
+      const bad = await executeToolCall(ws, "awp_artifact_write", { slug, title: "t", content: "pwn" });
+      expect(bad.isError, `${slug} -> ${bad.result}`).toBe(true);
+      expect(bad.result).toMatch(/Invalid artifact slug/);
+    }
+    expect(existsSync(join(ws, "artifacts", "New_Art.md"))).toBe(false);
+
+    await mkdir(join(ws, "artifacts"), { recursive: true });
+    await writeFile(
+      join(ws, "artifacts", "Legacy_Art.md"),
+      "---\nawp: 1.0.0\ntype: knowledge-artifact\nid: artifact:Legacy_Art\ntitle: Legacy\nversion: 1\n---\nOLD\n"
+    );
+    const upd = await executeToolCall(ws, "awp_artifact_write", { slug: "Legacy_Art", content: "EDITED" });
+    expect(upd.isError, upd.result).toBeFalsy();
+    expect(upd.result).toContain("Updated artifacts/Legacy_Art.md (version 2)");
+    expect(await readFile(join(ws, "artifacts", "Legacy_Art.md"), "utf-8")).toContain("EDITED");
   });
 
   it("artifact_list returns artifact summaries", async () => {

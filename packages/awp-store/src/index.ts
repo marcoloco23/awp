@@ -83,6 +83,7 @@ export {
   type SnapshotSection,
   type MarkdownSnapshotOptions,
   type SnapshotSummary,
+  type SkippedFile,
 } from "./markdown-snapshot.js";
 
 export {
