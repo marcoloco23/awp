@@ -5,7 +5,11 @@ import type {
   ReputationSignal,
   WorkspaceFile,
 } from "@agent-workspace/core";
-import { withWorkspaceStore, type ContractFrontmatterRecord } from "@agent-workspace/store";
+import {
+  withWorkspaceStore,
+  type ContractFrontmatterRecord,
+  type SocietyStore,
+} from "@agent-workspace/store";
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -64,28 +68,21 @@ export async function listContracts(
 }
 
 /**
- * Persist a contract through `SocietyStore`.
+ * Save a contract in an open store session (see `mutateWorkspace`).
  */
-export async function saveContract(
-  workspaceRoot: string,
+export async function putContract(
+  store: SocietyStore,
   slug: string,
   file: Pick<WorkspaceFile<DelegationContractFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      const existing = await store.contracts.get(slug);
-      await store.contracts.upsert({
-        slug,
-        frontmatter: file.frontmatter as unknown as ContractFrontmatterRecord,
-        body: file.body,
-        societyId: existing?.societyId,
-        updatedAt: now,
-      });
-    },
-    { mutate: true, sections: ["contracts"] }
-  );
+  const existing = await store.contracts.get(slug);
+  await store.contracts.upsert({
+    slug,
+    frontmatter: file.frontmatter as unknown as ContractFrontmatterRecord,
+    body: file.body,
+    societyId: existing?.societyId,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /**

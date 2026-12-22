@@ -6,14 +6,14 @@ import {
   getSwarmStaffingSummary,
   migrateSwarmGovernanceToOrgEscalation,
 } from "@agent-workspace/utils";
-import { requireWorkspaceRoot } from "../lib/cli-utils.js";
+import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import { listProfiles } from "../lib/reputation.js";
 import {
   validateSlug,
   slugToSwarmPath,
   loadSwarm,
   listSwarms,
-  saveSwarm,
+  putSwarm,
 } from "../lib/swarm.js";
 import { access } from "node:fs/promises";
 
@@ -47,10 +47,6 @@ export async function swarmCreateCommand(
   }
 
   const filePath = slugToSwarmPath(root, slug);
-  if (await fileExists(filePath)) {
-    console.error(`Swarm "${slug}" already exists.`);
-    process.exit(1);
-  }
 
   const now = new Date().toISOString();
   const name =
@@ -84,7 +80,12 @@ export async function swarmCreateCommand(
 
   const body = `# ${name}\n\n${fm.goal}\n\n## Roles\n\nNo roles defined yet. Use \`awp swarm role add ${slug} <role-name>\` to add roles.\n`;
 
-  await saveSwarm(root, slug, { frontmatter: fm, body });
+  await mutateWorkspace(root, ["swarms"], async (store) => {
+    if (await fileExists(filePath)) {
+      fail(`Swarm "${slug}" already exists.`);
+    }
+    await putSwarm(store, slug, { frontmatter: fm, body });
+  });
 
   console.log(`Created swarms/${slug}.md (status: recruiting)`);
 }
@@ -102,70 +103,65 @@ export async function swarmRoleAddCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let swarm;
-  try {
-    swarm = await loadSwarm(root, swarmSlug);
-  } catch {
-    console.error(`Swarm not found: ${swarmSlug}`);
-    process.exit(1);
-  }
+  const { count, minReputation } = await mutateWorkspace(root, ["swarms"], async (store) => {
+    const swarm = await store.swarms.get(swarmSlug);
+    if (!swarm) {
+      fail(`Swarm not found: ${swarmSlug}`);
+    }
 
-  // Check if role already exists
-  if (swarm.frontmatter.roles.some((r) => r.name === roleName)) {
-    console.error(`Role "${roleName}" already exists in swarm "${swarmSlug}".`);
-    process.exit(1);
-  }
+    // Check if role already exists
+    if (swarm.frontmatter.roles.some((r) => r.name === roleName)) {
+      fail(`Role "${roleName}" already exists in swarm "${swarmSlug}".`);
+    }
 
-  const count = options.count ? parseInt(options.count, 10) : 1;
-  if (isNaN(count) || count < 1) {
-    console.error("Invalid count: must be a positive integer.");
-    process.exit(1);
-  }
+    const count = options.count ? parseInt(options.count, 10) : 1;
+    if (isNaN(count) || count < 1) {
+      fail("Invalid count: must be a positive integer.");
+    }
 
-  // Parse min-reputation options: "dimension:score" or "domain-competence:domain:score"
-  const minReputation: Record<string, number> = {};
-  if (options.minReputation) {
-    for (const rep of options.minReputation) {
-      const parts = rep.split(":");
-      if (parts.length === 2) {
-        // dimension:score
-        const [dim, scoreStr] = parts;
-        const score = parseFloat(scoreStr);
-        if (isNaN(score) || score < 0 || score > 1) {
-          console.error(`Invalid score for ${dim}: must be 0.0-1.0`);
-          process.exit(1);
+    // Parse min-reputation options: "dimension:score" or "domain-competence:domain:score"
+    const minReputation: Record<string, number> = {};
+    if (options.minReputation) {
+      for (const rep of options.minReputation) {
+        const parts = rep.split(":");
+        if (parts.length === 2) {
+          // dimension:score
+          const [dim, scoreStr] = parts;
+          const score = parseFloat(scoreStr);
+          if (isNaN(score) || score < 0 || score > 1) {
+            fail(`Invalid score for ${dim}: must be 0.0-1.0`);
+          }
+          minReputation[dim] = score;
+        } else if (parts.length === 3 && parts[0] === "domain-competence") {
+          // domain-competence:domain:score
+          const [, domain, scoreStr] = parts;
+          const score = parseFloat(scoreStr);
+          if (isNaN(score) || score < 0 || score > 1) {
+            fail(`Invalid score for domain ${domain}: must be 0.0-1.0`);
+          }
+          minReputation[`domain-competence:${domain}`] = score;
+        } else {
+          fail(
+            `Invalid reputation format: ${rep}. Use "dimension:score" or "domain-competence:domain:score"`
+          );
         }
-        minReputation[dim] = score;
-      } else if (parts.length === 3 && parts[0] === "domain-competence") {
-        // domain-competence:domain:score
-        const [, domain, scoreStr] = parts;
-        const score = parseFloat(scoreStr);
-        if (isNaN(score) || score < 0 || score > 1) {
-          console.error(`Invalid score for domain ${domain}: must be 0.0-1.0`);
-          process.exit(1);
-        }
-        minReputation[`domain-competence:${domain}`] = score;
-      } else {
-        console.error(
-          `Invalid reputation format: ${rep}. Use "dimension:score" or "domain-competence:domain:score"`
-        );
-        process.exit(1);
       }
     }
-  }
 
-  const role: SwarmRole = {
-    name: roleName,
-    count,
-    assigned: [],
-  };
-  if (Object.keys(minReputation).length > 0) {
-    role.minReputation = minReputation;
-  }
+    const role: SwarmRole = {
+      name: roleName,
+      count,
+      assigned: [],
+    };
+    if (Object.keys(minReputation).length > 0) {
+      role.minReputation = minReputation;
+    }
 
-  swarm.frontmatter.roles.push(role);
+    swarm.frontmatter.roles.push(role);
 
-  await saveSwarm(root, swarmSlug, swarm);
+    await putSwarm(store, swarmSlug, swarm);
+    return { count, minReputation };
+  });
 
   console.log(`Added role "${roleName}" (count: ${count}) to swarm "${swarmSlug}"`);
   if (Object.keys(minReputation).length > 0) {
@@ -210,39 +206,49 @@ export async function swarmRecruitCommand(
   const now = new Date();
 
   if (options.auto) {
-    // Auto-recruit mode
-    const results = autoRecruitSwarm(swarm.frontmatter, profiles, now);
-    let anyAssigned = false;
+    await mutateWorkspace(root, ["swarms"], async (store) => {
+      // Auto-recruit mode: assign on the swarm as it is now, not as it was read above
+      const swarm = await store.swarms.get(swarmSlug);
+      if (!swarm) {
+        fail(`Swarm not found: ${swarmSlug}`);
+      }
+      // Profiles too are read now, under the lock every reputation write takes. A read-only
+      // session reads them, so that saving the swarm does not rewrite the reputation files.
+      const profiles = (await listProfiles(root)).map((p) => p.frontmatter);
+      const results = autoRecruitSwarm(swarm.frontmatter, profiles, new Date());
+      let anyAssigned = false;
 
-    for (const result of results) {
-      if (result.assigned.length > 0) {
-        anyAssigned = true;
-        // Update the swarm's role
-        const role = swarm.frontmatter.roles.find((r) => r.name === result.role);
-        if (role) {
-          role.assigned.push(...result.assigned);
-          if (!role.assignedSlugs) role.assignedSlugs = [];
-          role.assignedSlugs.push(...result.assignedSlugs);
+      for (const result of results) {
+        if (result.assigned.length > 0) {
+          anyAssigned = true;
+          // Update the swarm's role
+          const role = swarm.frontmatter.roles.find((r) => r.name === result.role);
+          if (role) {
+            role.assigned.push(...result.assigned);
+            if (!role.assignedSlugs) role.assignedSlugs = [];
+            role.assignedSlugs.push(...result.assignedSlugs);
+          }
+          console.log(`Assigned to ${result.role}: ${result.assignedSlugs.join(", ")}`);
         }
-        console.log(`Assigned to ${result.role}: ${result.assignedSlugs.join(", ")}`);
-      }
-      if (result.unfilled > 0) {
-        console.log(`  ${result.role}: ${result.unfilled} slot(s) still unfilled`);
-      }
-    }
-
-    if (anyAssigned) {
-      // Check if fully staffed, update status
-      const summary = getSwarmStaffingSummary(swarm.frontmatter);
-      if (summary.needed === 0 && swarm.frontmatter.status === "recruiting") {
-        swarm.frontmatter.status = "active";
-        console.log(`\nSwarm "${swarmSlug}" is now fully staffed. Status: active`);
+        if (result.unfilled > 0) {
+          console.log(`  ${result.role}: ${result.unfilled} slot(s) still unfilled`);
+        }
       }
 
-      await saveSwarm(root, swarmSlug, swarm);
-    } else {
-      console.log("No qualified candidates found for any unfilled roles.");
-    }
+      if (anyAssigned) {
+        // Check if fully staffed, update status
+        const summary = getSwarmStaffingSummary(swarm.frontmatter);
+        if (summary.needed === 0 && swarm.frontmatter.status === "recruiting") {
+          swarm.frontmatter.status = "active";
+          console.log(`\nSwarm "${swarmSlug}" is now fully staffed. Status: active`);
+        }
+
+        await putSwarm(store, swarmSlug, swarm);
+      } else {
+        console.log("No qualified candidates found for any unfilled roles.");
+        skipWrite(undefined);
+      }
+    });
     return;
   }
 
@@ -408,32 +414,36 @@ export async function swarmUpdateCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let swarm;
-  try {
-    swarm = await loadSwarm(root, swarmSlug);
-  } catch {
-    console.error(`Swarm not found: ${swarmSlug}`);
-    process.exit(1);
-  }
+  const changes = await mutateWorkspace(
+    root,
+    ["swarms"],
+    async (store): Promise<string[] | null> => {
+      const swarm = await store.swarms.get(swarmSlug);
+      if (!swarm) {
+        fail(`Swarm not found: ${swarmSlug}`);
+      }
 
-  const changes: string[] = [];
+      const changes: string[] = [];
 
-  if (options.status) {
-    const validStatuses = ["recruiting", "active", "completed", "disbanded"];
-    if (!validStatuses.includes(options.status)) {
-      console.error(`Invalid status: ${options.status}. Use: ${validStatuses.join(", ")}`);
-      process.exit(1);
+      if (options.status) {
+        const validStatuses = ["recruiting", "active", "completed", "disbanded"];
+        if (!validStatuses.includes(options.status)) {
+          fail(`Invalid status: ${options.status}. Use: ${validStatuses.join(", ")}`);
+        }
+        swarm.frontmatter.status = options.status as SwarmFrontmatter["status"];
+        changes.push(`status → ${options.status}`);
+      }
+
+      if (changes.length === 0) {
+        console.log("No changes specified.");
+        skipWrite(null);
+      }
+
+      await putSwarm(store, swarmSlug, swarm);
+      return changes;
     }
-    swarm.frontmatter.status = options.status as SwarmFrontmatter["status"];
-    changes.push(`status → ${options.status}`);
-  }
-
-  if (changes.length === 0) {
-    console.log("No changes specified.");
-    return;
-  }
-
-  await saveSwarm(root, swarmSlug, swarm);
+  );
+  if (!changes) return;
 
   console.log(`Updated swarm "${swarmSlug}": ${changes.join(", ")}`);
 }

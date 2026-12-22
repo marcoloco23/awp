@@ -8,7 +8,7 @@ import type {
   ReputationDimension,
   WorkspaceFile,
 } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 import { fileExists } from "./workspace.js";
 import { computeDecayedScore } from "./reputation.js";
 
@@ -97,26 +97,19 @@ export async function listProjects(
 }
 
 /**
- * Persist a project through `SocietyStore`.
+ * Save a project in an open store session (see `mutateWorkspace`).
  */
-export async function saveProject(
-  workspaceRoot: string,
+export async function putProject(
+  store: SocietyStore,
   slug: string,
   file: Pick<WorkspaceFile<ProjectFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      await store.projects.upsert({
-        slug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        updatedAt: now,
-      });
-    },
-    { mutate: true, sections: ["projects"] }
-  );
+  await store.projects.upsert({
+    slug,
+    frontmatter: file.frontmatter,
+    body: file.body,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /**
@@ -176,28 +169,36 @@ export function describeTask(task: WorkspaceFile<TaskFrontmatter>): {
 }
 
 /**
- * Persist a task through `SocietyStore`.
+ * Save a task in an open store session (see `mutateWorkspace`).
  */
-export async function saveTask(
-  workspaceRoot: string,
+export async function putTask(
+  store: SocietyStore,
   projectSlug: string,
   taskSlug: string,
   file: Pick<WorkspaceFile<TaskFrontmatter>, "frontmatter" | "body">
 ): Promise<void> {
-  const now = new Date().toISOString();
-  await withWorkspaceStore(
-    workspaceRoot,
-    async (store) => {
-      await store.tasks.upsert({
-        projectSlug,
-        taskSlug,
-        frontmatter: file.frontmatter,
-        body: file.body,
-        updatedAt: now,
-      });
-    },
-    { mutate: true, sections: ["tasks"] }
-  );
+  await store.tasks.upsert({
+    projectSlug,
+    taskSlug,
+    frontmatter: file.frontmatter,
+    body: file.body,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Set a project's taskCount and completedCount from its tasks, in the store session that
+ * changed a task: counts taken in a session of their own drift when tasks change in between.
+ */
+export async function putProjectCounts(store: SocietyStore, projectSlug: string): Promise<void> {
+  const project = await store.projects.get(projectSlug);
+  if (!project) return;
+  const tasks = await store.tasks.list(projectSlug);
+  project.frontmatter.taskCount = tasks.length;
+  project.frontmatter.completedCount = tasks.filter(
+    (t) => t.frontmatter.status === "completed"
+  ).length;
+  await putProject(store, projectSlug, project);
 }
 
 /**

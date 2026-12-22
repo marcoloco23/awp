@@ -1,13 +1,13 @@
 import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, ProvenanceEntry } from "@agent-workspace/core";
-import { requireWorkspaceRoot } from "../lib/cli-utils.js";
+import { requireWorkspaceRoot, mutateWorkspace, fail } from "../lib/cli-utils.js";
 import {
   validateSlug,
   idFromSlug,
   slugFromId,
   loadArtifact,
   listArtifacts,
-  saveArtifact,
+  putArtifact,
   getAgentDid,
 } from "../lib/artifact.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
@@ -23,15 +23,6 @@ export async function artifactCreateCommand(
   if (!validateSlug(slug)) {
     console.error(`Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*`);
     process.exit(1);
-  }
-
-  // Check if artifact already exists
-  try {
-    await loadArtifact(root, slug);
-    console.error(`Error: Artifact "${slug}" already exists.`);
-    process.exit(1);
-  } catch {
-    // Good — doesn't exist yet
   }
 
   const did = await getAgentDid(root);
@@ -66,9 +57,15 @@ export async function artifactCreateCommand(
     ],
   };
 
-  await saveArtifact(root, slug, {
-    frontmatter,
-    body: `\n# ${title}\n\n`,
+  await mutateWorkspace(root, ["artifacts"], async (store) => {
+    // Check if artifact already exists
+    if (await store.artifacts.get(slug)) {
+      fail(`Error: Artifact "${slug}" already exists.`);
+    }
+    await putArtifact(store, slug, {
+      frontmatter,
+      body: `\n# ${title}\n\n`,
+    });
   });
 
   console.log(`Created artifacts/${slug}.md (version 1)`);
@@ -82,41 +79,41 @@ export async function artifactCommitCommand(
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
-  let artifact;
-  try {
-    artifact = await loadArtifact(root, slug);
-  } catch {
-    console.error(`Error: Artifact "${slug}" not found.`);
-    process.exit(1);
-  }
+  const fm = await mutateWorkspace(root, ["artifacts"], async (store) => {
+    const artifact = await store.artifacts.get(slug);
+    if (!artifact) {
+      fail(`Error: Artifact "${slug}" not found.`);
+    }
 
-  const did = await getAgentDid(root);
-  const now = new Date().toISOString();
-  const fm = artifact.frontmatter;
+    const did = await getAgentDid(root);
+    const now = new Date().toISOString();
+    const fm = artifact.frontmatter;
 
-  fm.version += 1;
-  fm.lastModified = now;
-  fm.modifiedBy = did;
+    fm.version += 1;
+    fm.lastModified = now;
+    fm.modifiedBy = did;
 
-  if (options.confidence !== undefined) {
-    fm.confidence = options.confidence;
-  }
+    if (options.confidence !== undefined) {
+      fm.confidence = options.confidence;
+    }
 
-  // Add author if not already present
-  if (!fm.authors.includes(did)) {
-    fm.authors.push(did);
-  }
+    // Add author if not already present
+    if (!fm.authors.includes(did)) {
+      fm.authors.push(did);
+    }
 
-  const entry: ProvenanceEntry = {
-    agent: did,
-    action: "updated",
-    timestamp: now,
-    message: options.message,
-    confidence: options.confidence,
-  };
-  fm.provenance.push(entry);
+    const entry: ProvenanceEntry = {
+      agent: did,
+      action: "updated",
+      timestamp: now,
+      message: options.message,
+      confidence: options.confidence,
+    };
+    fm.provenance.push(entry);
 
-  await saveArtifact(root, slug, artifact);
+    await putArtifact(store, slug, artifact);
+    return fm;
+  });
   console.log(`Committed artifacts/${slug}.md (version ${fm.version})`);
 }
 
@@ -278,111 +275,109 @@ export async function artifactMergeCommand(
     process.exit(1);
   }
 
-  let target, source;
-  try {
-    target = await loadArtifact(root, targetSlug);
-  } catch {
-    console.error(`Error: Target artifact "${targetSlug}" not found.`);
-    process.exit(1);
-  }
+  const { tfm, sfm } = await mutateWorkspace(root, ["artifacts"], async (store) => {
+    const target = await store.artifacts.get(targetSlug);
+    if (!target) {
+      fail(`Error: Target artifact "${targetSlug}" not found.`);
+    }
 
-  try {
-    source = await loadArtifact(root, sourceSlug);
-  } catch {
-    console.error(`Error: Source artifact "${sourceSlug}" not found.`);
-    process.exit(1);
-  }
+    const source = await store.artifacts.get(sourceSlug);
+    if (!source) {
+      fail(`Error: Source artifact "${sourceSlug}" not found.`);
+    }
 
-  const did = await getAgentDid(root);
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const tfm = target.frontmatter;
-  const sfm = source.frontmatter;
+    const did = await getAgentDid(root);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const tfm = target.frontmatter;
+    const sfm = source.frontmatter;
 
-  if (strategy === "authority") {
-    // Authority merge: use reputation to determine ordering
-    const sharedTags = (tfm.tags ?? []).filter((t) => (sfm.tags ?? []).includes(t));
+    if (strategy === "authority") {
+      // Authority merge: use reputation to determine ordering
+      const sharedTags = (tfm.tags ?? []).filter((t) => (sfm.tags ?? []).includes(t));
 
-    if (sharedTags.length === 0) {
+      if (sharedTags.length === 0) {
+        console.log(
+          "Warning: No shared tags between artifacts. Using reliability dimension as fallback."
+        );
+      }
+
+      const targetAuthor = tfm.authors[0] || "anonymous";
+      const sourceAuthor = sfm.authors[0] || "anonymous";
+
+      const targetAuth = await getAuthorityScore(root, targetAuthor, sharedTags, now);
+      const sourceAuth = await getAuthorityScore(root, sourceAuthor, sharedTags, now);
+
+      // Determine who is higher-authority
+      const targetIsHigher = targetAuth.score >= sourceAuth.score;
+      const higherBody = targetIsHigher ? target.body.trim() : source.body.trim();
+      const lowerBody = targetIsHigher ? source.body.trim() : target.body.trim();
+      const lowerAuthor = targetIsHigher ? sourceAuthor : targetAuthor;
+      const lowerScore = targetIsHigher ? sourceAuth.score : targetAuth.score;
+      const higherScore = targetIsHigher ? targetAuth.score : sourceAuth.score;
+
+      target.body =
+        higherBody +
+        `\n\n---\n*Authority merge: content below from ${lowerAuthor}` +
+        ` (authority score: ${lowerScore.toFixed(2)} vs ${higherScore.toFixed(2)})*\n\n` +
+        lowerBody +
+        "\n";
+
       console.log(
-        "Warning: No shared tags between artifacts. Using reliability dimension as fallback."
+        `Authority merge: ${targetIsHigher ? "target" : "source"} has higher authority` +
+          ` (${higherScore.toFixed(2)} vs ${lowerScore.toFixed(2)})`
       );
+    } else {
+      // Additive merge (original behavior)
+      const separator = `\n---\n*Merged from ${sfm.id} (version ${sfm.version}) on ${nowIso}*\n\n`;
+      target.body += separator + source.body.trim() + "\n";
     }
 
-    const targetAuthor = tfm.authors[0] || "anonymous";
-    const sourceAuthor = sfm.authors[0] || "anonymous";
-
-    const targetAuth = await getAuthorityScore(root, targetAuthor, sharedTags, now);
-    const sourceAuth = await getAuthorityScore(root, sourceAuthor, sharedTags, now);
-
-    // Determine who is higher-authority
-    const targetIsHigher = targetAuth.score >= sourceAuth.score;
-    const higherBody = targetIsHigher ? target.body.trim() : source.body.trim();
-    const lowerBody = targetIsHigher ? source.body.trim() : target.body.trim();
-    const lowerAuthor = targetIsHigher ? sourceAuthor : targetAuthor;
-    const lowerScore = targetIsHigher ? sourceAuth.score : targetAuth.score;
-    const higherScore = targetIsHigher ? targetAuth.score : sourceAuth.score;
-
-    target.body =
-      higherBody +
-      `\n\n---\n*Authority merge: content below from ${lowerAuthor}` +
-      ` (authority score: ${lowerScore.toFixed(2)} vs ${higherScore.toFixed(2)})*\n\n` +
-      lowerBody +
-      "\n";
-
-    console.log(
-      `Authority merge: ${targetIsHigher ? "target" : "source"} has higher authority` +
-        ` (${higherScore.toFixed(2)} vs ${lowerScore.toFixed(2)})`
-    );
-  } else {
-    // Additive merge (original behavior)
-    const separator = `\n---\n*Merged from ${sfm.id} (version ${sfm.version}) on ${nowIso}*\n\n`;
-    target.body += separator + source.body.trim() + "\n";
-  }
-
-  // Union authors
-  for (const author of sfm.authors) {
-    if (!tfm.authors.includes(author)) {
-      tfm.authors.push(author);
-    }
-  }
-  if (!tfm.authors.includes(did)) {
-    tfm.authors.push(did);
-  }
-
-  // Union tags
-  if (sfm.tags) {
-    if (!tfm.tags) tfm.tags = [];
-    for (const tag of sfm.tags) {
-      if (!tfm.tags.includes(tag)) {
-        tfm.tags.push(tag);
+    // Union authors
+    for (const author of sfm.authors) {
+      if (!tfm.authors.includes(author)) {
+        tfm.authors.push(author);
       }
     }
-  }
+    if (!tfm.authors.includes(did)) {
+      tfm.authors.push(did);
+    }
 
-  // Confidence: take the minimum (conservative)
-  if (tfm.confidence !== undefined && sfm.confidence !== undefined) {
-    tfm.confidence = Math.min(tfm.confidence, sfm.confidence);
-  } else if (sfm.confidence !== undefined) {
-    tfm.confidence = sfm.confidence;
-  }
+    // Union tags
+    if (sfm.tags) {
+      if (!tfm.tags) tfm.tags = [];
+      for (const tag of sfm.tags) {
+        if (!tfm.tags.includes(tag)) {
+          tfm.tags.push(tag);
+        }
+      }
+    }
 
-  // Bump version and provenance
-  tfm.version += 1;
-  tfm.lastModified = nowIso;
-  tfm.modifiedBy = did;
+    // Confidence: take the minimum (conservative)
+    if (tfm.confidence !== undefined && sfm.confidence !== undefined) {
+      tfm.confidence = Math.min(tfm.confidence, sfm.confidence);
+    } else if (sfm.confidence !== undefined) {
+      tfm.confidence = sfm.confidence;
+    }
 
-  const msg =
-    options.message || `Merged from ${sfm.id} (version ${sfm.version}, strategy: ${strategy})`;
-  tfm.provenance.push({
-    agent: did,
-    action: "merged",
-    timestamp: nowIso,
-    message: msg,
-    confidence: tfm.confidence,
+    // Bump version and provenance
+    tfm.version += 1;
+    tfm.lastModified = nowIso;
+    tfm.modifiedBy = did;
+
+    const msg =
+      options.message || `Merged from ${sfm.id} (version ${sfm.version}, strategy: ${strategy})`;
+    tfm.provenance.push({
+      agent: did,
+      action: "merged",
+      timestamp: nowIso,
+      message: msg,
+      confidence: tfm.confidence,
+    });
+
+    await putArtifact(store, targetSlug, target);
+    return { tfm, sfm };
   });
-
-  await saveArtifact(root, targetSlug, target);
   console.log(
     `Merged ${sfm.id} into ${tfm.id} (now version ${tfm.version}, strategy: ${strategy})`
   );
