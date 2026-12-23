@@ -77,12 +77,16 @@ export interface GateClassifyOptions {
 export const GATE_SUMMARY_MAX = 200;
 export const GATE_TARGET_MAX = 120;
 
+/** Words in the name of a variable, flag or key that say its value is a credential */
+export const SECRET_NAME_WORDS =
+  "pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?|credential|private[_-]?key";
+
 /** Text shapes that are never stored */
 const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
   /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/gi, // URL with a user part: a token, or user and password
   /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\b[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?|credential|private[_-]?key)[\w-]*\s*[=:]\s*\S+/gi,
+  new RegExp(`\\b[\\w-]*(?:${SECRET_NAME_WORDS})[\\w-]*\\s*[=:]\\s*\\S+`, "gi"),
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
@@ -133,7 +137,7 @@ const EMAIL = /^[^@\s/:]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}$/;
  * A word that may be stored: short, plain characters, no credential, no e-mail
  * address. Of a URL only host and path are returned.
  */
-function safeWord(word: string | undefined | true): string | undefined {
+export function safeWord(word: string | undefined | true): string | undefined {
   if (typeof word !== "string") return undefined;
   const plain = withoutUserPart(word);
   if (!/^[A-Za-z0-9._/:@#+,~-]{1,80}$/.test(plain) || EMAIL.test(plain)) return undefined;
@@ -191,7 +195,7 @@ const SAFE_ENV = [
 ];
 
 /** Flags whose value is kept in a summary; of every other flag only the name is */
-const SAFE_VALUE_FLAGS = [
+export const SAFE_VALUE_FLAGS = [
   "--profile",
   "--region",
   "--env",
@@ -343,7 +347,7 @@ export const BOOLEAN_FLAGS: Record<string, readonly string[]> = {
 };
 
 /** Flags that bind a value for every program (environment selectors) */
-const COMMON_VALUE_FLAGS = ["--env", "--environment", "--stage", "--provider"];
+export const COMMON_VALUE_FLAGS = ["--env", "--environment", "--stage", "--provider"];
 
 const NPM_LIKE = ["npm", "pnpm", "yarn", "bun"] as const;
 const DEPLOY_NAME = /(?:^|[:._-])deploy(?:$|[:._-])/i;
@@ -739,7 +743,7 @@ function classifyByTable(ctx: RuleContext): Hit | null {
 }
 
 const MAIN_BRANCH = /^(?:main|master)$/;
-const GIT_PUSH_BOOLEAN_FLAGS = [
+export const GIT_PUSH_BOOLEAN_FLAGS = [
   "-u",
   "--set-upstream",
   "-f",

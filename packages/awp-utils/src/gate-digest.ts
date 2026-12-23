@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { parseShellCommands } from "./gate-shell.js";
-import { redactText } from "./gate.js";
+import { renderCommandLine, renderToolInput } from "./gate-render.js";
 
 /** Characters that mean something to a shell when they are not quoted */
 const SHELL_SPECIAL = new Set([..." \t\n|&;()<>$`\\\"'*?[]{}~#!="]);
@@ -196,10 +196,6 @@ export function callDigest(call: DigestInput): string {
 /** Longest rendering of a call that is stored with an approval request */
 export const CALL_RENDER_MAX = 2000;
 
-/** A run of letters and digits in both cases: the shape of a generated secret */
-const GENERATED =
-  /(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{20,}/g;
-
 /** A call as a person who has to approve it reads it */
 export interface RenderedCall {
   /** The whole call, redacted, at most `max` characters */
@@ -212,10 +208,11 @@ export interface RenderedCall {
 
 /**
  * The whole of a tool call for the person who decides on it: of a `Bash` call
- * the command line, of another tool its input as JSON. Everything that looks
- * like a credential is replaced (the rules of `redactText`, the user part of
- * a URL, and long words with digits and both cases), line breaks become
- * blanks, and the text is cut at `max` characters.
+ * the command line with every command, flag name, target, redirection and
+ * operator, of another tool the keys of its input. Values are treated as a
+ * summary treats them (see `gate-render.ts`): shown when they read as a name,
+ * number, path or host, replaced by their length otherwise. Cut at `max`
+ * characters.
  *
  * An approval is given for the whole call, so the whole call has to be shown:
  * the classifier's summary names only the part it recognised.
@@ -223,7 +220,6 @@ export interface RenderedCall {
 export function renderCall(tool: string, input: unknown, max = CALL_RENDER_MAX): RenderedCall {
   const command = (input as { command?: unknown } | null)?.command;
   const shell = tool === "Bash" && typeof command === "string";
-  const raw = shell ? command : `${tool} ${stableJson(input)}`;
   let commands = 1;
   if (shell) {
     try {
@@ -232,8 +228,8 @@ export function renderCall(tool: string, input: unknown, max = CALL_RENDER_MAX):
       // A line the parser cannot read is one command to the reader
     }
   }
-  const redacted = redactText(raw, Number.MAX_SAFE_INTEGER).replace(GENERATED, "[redacted]");
-  return redacted.length > max
-    ? { text: redacted.slice(0, max), commands, cut: redacted.length - max }
-    : { text: redacted, commands, cut: 0 };
+  const text = shell ? renderCommandLine(command) : renderToolInput(tool, input);
+  return text.length > max
+    ? { text: text.slice(0, max), commands, cut: text.length - max }
+    : { text, commands, cut: 0 };
 }
