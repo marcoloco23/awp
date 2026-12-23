@@ -1,6 +1,5 @@
 import { interruptedCommitNotice, readLiveGovernanceOverview } from "@/lib/governance";
 import { ApprovalTriageClient } from "@/components/governance/ApprovalTriageClient";
-import { WarningNote } from "@/components/gate/ui";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +18,14 @@ export default async function ApprovalsPage() {
         </p>
       </div>
 
-      {notice && <WarningNote>{notice}</WarningNote>}
+      {notice && (
+        <div
+          role="status"
+          className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-dim)] px-4 py-3 text-sm text-[var(--text-primary)]"
+        >
+          {notice}
+        </div>
+      )}
       <ApprovalTriageClient initialOverview={overview} />
     </div>
   );

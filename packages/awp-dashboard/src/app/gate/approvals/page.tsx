@@ -1,5 +1,4 @@
 import { GateQueue } from "@/components/gate/GateQueue";
-import { WarningNote } from "@/components/gate/ui";
 import { gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
 import { interruptedCommitNotice } from "@/lib/governance";
@@ -14,7 +13,14 @@ export default async function GateApprovalsPage() {
   const notice = await interruptedCommitNotice({ root: ctx.fleet, ignoreEnvStore: true });
   return (
     <>
-      {notice && <WarningNote>{notice}</WarningNote>}
+      {notice && (
+        <div
+          role="status"
+          className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-dim)] px-4 py-3 text-sm text-[var(--text-primary)]"
+        >
+          {notice}
+        </div>
+      )}
       <GateQueue mode={ctx.mode} initialItems={items} now={new Date().toISOString()} />
     </>
   );
