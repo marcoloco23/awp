@@ -294,7 +294,9 @@ describe("worktrees created after the install", () => {
     expect(
       ((await status()).projects as { newWorktrees: unknown }[])[0].newWorktrees
     ).toMatchObject({ covered: false });
-    expect((await gate(["status"])).stdout).toContain("New worktrees: NOT COVERED");
+    expect((await gate(["status"])).stdout).toContain(
+      "New worktrees (git worktree add): NOT COVERED"
+    );
 
     const plain = join(BASE, "plain");
     git(MAIN, "worktree", "add", "-q", plain, "-b", "plain");
@@ -660,10 +662,10 @@ describe("review fixes: what install writes", () => {
     expect((await gate(["uninstall", MAIN])).code).toBe(0);
     expect(await readFile(exclude, "utf-8")).toBe(before);
 
-    // Already ignored: the exclude file is not touched
+    // Already ignored: the exclude file gets no line for the settings files (only the one for .worktreeinclude)
     await writeFile(join(MAIN, ".gitignore"), ".claude/\n");
     expect((await gate(["install", MAIN])).code).toBe(0);
-    expect(await readFile(exclude, "utf-8")).toBe(before);
+    expect(await readFile(exclude, "utf-8")).not.toContain(".claude/settings.local.json");
   });
 });
 
@@ -734,7 +736,7 @@ describe("review fixes: status", () => {
     expect((await gate(["status"])).stdout).toContain("MODIFIED");
     await rm(join(MAIN, ".git", "hooks", "post-checkout"));
     expect((await gate(["status"])).stdout).toContain(
-      `New worktrees: NOT COVERED (${join(MAIN, ".git", "hooks", "post-checkout")} is missing). Run: awp gate install --enforce ${MAIN}`
+      `New worktrees (git worktree add): NOT COVERED (${join(MAIN, ".git", "hooks", "post-checkout")} is missing). Run: awp gate install --enforce ${MAIN}`
     );
   });
 });
@@ -832,5 +834,150 @@ describe("review fixes: project hook and user hook together", () => {
     const r = await gate(["install", "--user"]);
     expect(r.stdout).not.toContain("git call");
     expect(r.stdout).toContain("shell built-ins");
+  });
+});
+
+describe("worktrees Claude Code creates: .worktreeinclude", () => {
+  const P = ".claude/settings.local.json";
+  const include = (): string => join(MAIN, ".worktreeinclude");
+  const exclude = (): string => join(MAIN, ".git", "info", "exclude");
+
+  it("creates it with the gate's line, keeps it out of git status, and uninstall puts everything back", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    const before = await readFile(exclude(), "utf-8");
+    const printed = await gate(["install", MAIN, "--print"]);
+    expect(printed.code, printed.stderr).toBe(0);
+    expect(printed.stdout).toContain(`# ${include()} (created)`);
+    expect(printed.stdout).toContain("/.worktreeinclude");
+    expect(existsSync(include())).toBe(false);
+    expect(await readFile(exclude(), "utf-8")).toBe(before);
+
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    const text = await readFile(include(), "utf-8");
+    expect(text).toMatch(/^# awp-gate: created by awp gate install/);
+    expect(text.split("\n")).toContain(P);
+    expect(r.stdout).toContain(include());
+    expect(r.stdout).toMatch(/Added "\/\.worktreeinclude" to .*exclude/);
+    expect(git(MAIN, "status", "--porcelain")).toBe("");
+    // Claude Code copies only files git ignores
+    expect(git(MAIN, "check-ignore", P).trim()).toBe(P);
+
+    const again = await gate(["install", MAIN]);
+    expect(again.code, again.stderr).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(text);
+    expect((await readFile(exclude(), "utf-8")).split("/.worktreeinclude")).toHaveLength(2);
+
+    const s = ((await status()).projects as { newWorktrees: Record<string, unknown> }[])[0];
+    expect(s.newWorktrees).toMatchObject({
+      covered: true,
+      claudeCode: { covered: true, file: include(), line: P },
+    });
+    const shown = (await gate(["status"])).stdout;
+    expect(shown).toContain(
+      "New worktrees (git worktree add): get the hook entry from git's post-checkout hook"
+    );
+    expect(shown).toContain(`New worktrees (Claude Code): get the hook entry through ${include()}`);
+
+    const removed = await gate(["uninstall", MAIN]);
+    expect(removed.code, removed.stderr).toBe(0);
+    expect(existsSync(include())).toBe(false);
+    expect(await readFile(exclude(), "utf-8")).toBe(before);
+  });
+
+  it("appends to a file that is there, keeping its line ends, and uninstall leaves it byte for byte", async () => {
+    for (const original of [".env\r\nconfig/secrets.json", "# local\n.env\n", ""]) {
+      await writeFile(include(), original);
+      const exBefore = await readFile(exclude(), "utf-8");
+      const r = await gate(["install", MAIN]);
+      expect(r.code, r.stderr).toBe(0);
+      const text = await readFile(include(), "utf-8");
+      expect(text.startsWith(original)).toBe(true);
+      expect(text).toContain(P);
+      expect(text).toContain("# awp-gate: Claude Code copies");
+      if (original.includes("\r\n")) expect(text.slice(original.length)).not.toMatch(/[^\r]\n/);
+      expect(git(MAIN, "status", "--porcelain")).toBe("");
+      expect((await gate(["uninstall", MAIN])).code).toBe(0);
+      expect(await readFile(include(), "utf-8")).toBe(original);
+      expect(await readFile(exclude(), "utf-8")).toBe(exBefore);
+    }
+  });
+
+  it("adds nothing when a pattern already names the settings file", async () => {
+    const original = "**/.claude/settings.local.json\n";
+    await writeFile(include(), original);
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(original);
+    expect(r.stdout).toContain("already lists");
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(original);
+  });
+
+  it("leaves a tracked .worktreeinclude alone and says which line to add", async () => {
+    await writeFile(include(), ".env\n");
+    git(MAIN, "add", ".worktreeinclude");
+    git(MAIN, "commit", "-q", "-m", "include");
+    expect((await gate(["init"])).code).toBe(0);
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(".env\n");
+    expect(r.stdout).toContain(`${include()} is tracked in the repository and was left alone`);
+    expect(r.stdout).toContain(`  ${P}`);
+    expect(await readFile(exclude(), "utf-8")).not.toContain("worktreeinclude");
+    const s = ((await status()).projects as { newWorktrees: Record<string, unknown> }[])[0];
+    expect(s.newWorktrees).toMatchObject({
+      claudeCode: { covered: false, tracked: true, file: include(), line: P },
+    });
+    expect((await gate(["status"])).stdout).toContain(
+      `New worktrees (Claude Code): NOT COVERED (${include()} does not list ${P}). ${include()} is tracked: add this line to it: ${P}`
+    );
+    // Once a person adds it, status says so
+    await writeFile(include(), `.env\n${P}\n`);
+    expect(
+      ((await status()).projects as { newWorktrees: { claudeCode: unknown } }[])[0].newWorktrees
+        .claudeCode
+    ).toMatchObject({ covered: true, tracked: true });
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(`.env\n${P}\n`);
+  });
+
+  it("writes the subdirectory's path for a project below the top, in the main checkout", async () => {
+    await mkdir(join(MAIN, "packages", "api"), { recursive: true });
+    await writeFile(join(MAIN, "packages", "api", "README"), "api\n");
+    git(MAIN, "add", ".");
+    git(MAIN, "commit", "-q", "-m", "api");
+    const beta = join(BASE, "beta");
+    git(MAIN, "worktree", "add", "-q", beta, "-b", "beta");
+    expect((await gate(["init"])).code).toBe(0);
+    // Installed from a worktree: the file goes into the main checkout
+    expect((await gate(["install", join(beta, "packages", "api")])).code).toBe(0);
+    expect((await readFile(include(), "utf-8")).split("\n")).toContain(`packages/api/${P}`);
+    expect(existsSync(join(beta, ".worktreeinclude"))).toBe(false);
+    expect(git(MAIN, "check-ignore", `packages/api/${P}`).trim()).toBe(`packages/api/${P}`);
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const both = (await readFile(include(), "utf-8")).split("\n");
+    expect(both).toEqual(expect.arrayContaining([P, `packages/api/${P}`]));
+    expect((await gate(["uninstall", join(MAIN, "packages", "api")])).code).toBe(0);
+    expect((await readFile(include(), "utf-8")).split("\n")).not.toContain(`packages/api/${P}`);
+    // The other project of the repository still needs the exclude line
+    expect(await readFile(exclude(), "utf-8")).toContain("/.worktreeinclude");
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(existsSync(include())).toBe(false);
+    expect(await readFile(exclude(), "utf-8")).not.toContain("worktreeinclude");
+  });
+
+  it("status names the command when the line is gone", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gate(["install", "--enforce", MAIN])).code).toBe(0);
+    await rm(include());
+    const s = ((await status()).projects as { newWorktrees: Record<string, unknown> }[])[0];
+    expect(s.newWorktrees).toMatchObject({
+      covered: true,
+      claudeCode: { covered: false, fix: `awp gate install --enforce ${MAIN}` },
+    });
+    expect((await gate(["status"])).stdout).toContain(
+      `New worktrees (Claude Code): NOT COVERED (${include()} is missing). Run: awp gate install --enforce ${MAIN}`
+    );
   });
 });
