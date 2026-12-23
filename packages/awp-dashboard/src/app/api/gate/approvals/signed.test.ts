@@ -5,7 +5,7 @@
  * passphrase sent in the body, and the built enforcing hook honours it.
  */
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -116,8 +116,107 @@ async function listed(): Promise<{ mode: string; items: GateApprovalItem[]; gran
 const item = (items: GateApprovalItem[], id: string) => items.find((i) => i.id === full(id)) as GateApprovalItem;
 
 it("detects the signed mode, and keeps shadow for a fleet without a key", async () => {
-  expect(gateMode(fleet)).toBe("signed");
-  expect(gateMode(join(base, "nowhere"))).toBe("shadow");
+  expect(await gateMode(fleet)).toBe("signed");
+  expect(await gateMode(join(base, "nowhere"))).toBe("shadow");
+});
+
+describe("a fleet set up for signed approvals stays signed when its files are gone or damaged", () => {
+  const gate = (name: string) => join(fleet, "gate", name);
+  const noKeyNoTrust = async () => {
+    await rm(gate("approver-key.json"));
+    await rm(gate("approver.json"));
+  };
+  const scenarios: [string, () => Promise<void>][] = [
+    ["intact", async () => {}],
+    ["no key file", () => rm(gate("approver-key.json"))],
+    ["no key, no trusted key", noKeyNoTrust],
+    ["no key, no trusted key, damaged policy", async () => {
+      await noKeyNoTrust();
+      await writeFile(gate("policy.json"), "{ damaged");
+    }],
+    ["no key, no trusted key, policy edited to shadow", async () => {
+      await noKeyNoTrust();
+      await writeFile(gate("policy.json"), (await readFile(gate("policy.json"), "utf-8")).replace(/"enforce"/g, '"shadow"'));
+    }],
+    ["no key, no trusted key, no policy", async () => {
+      await noKeyNoTrust();
+      await rm(gate("policy.json"));
+    }],
+    ["no key, no trusted key, no policy, no signature, no chain cache: only the event log", async () => {
+      await noKeyNoTrust();
+      for (const name of ["policy.json", "policy.sig.json", "chain.json"]) await rm(gate(name), { force: true });
+    }],
+    ["damaged key file", () => writeFile(gate("approver-key.json"), "garbage")],
+    ["a system trust file, no fleet key files, damaged policy", async () => {
+      await writeFile(process.env.AWP_GATE_TRUST_FILE as string, await readFile(gate("approver.json")));
+      await noKeyNoTrust();
+      await writeFile(gate("policy.json"), "{ damaged");
+    }],
+  ];
+  afterEach(() => rm(join(base, "no-system-trust.json"), { force: true }));
+
+  for (const [name, damage] of scenarios)
+    it(`${name}: signed, and nothing is decided without the passphrase`, async () => {
+      await damage();
+      expect(await gateMode(fleet)).toBe("signed");
+      const before = await snapshot();
+      const approve = await decide({ approvalId: full(ids.pending), status: "approved" });
+      const deny = await decide({ approvalId: full(ids.multi), status: "denied", reason: "via fallback" });
+      const revoked = await revoke({ id: ids.grant });
+      for (const res of [approve, deny, revoked]) expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(await snapshot()).toBe(before);
+      expect(((await listed()) as { mode: string }).mode).toBe("signed");
+      if (name.includes("key")) {
+        // Without a usable key the answer names what is missing and what a person runs, before any passphrase
+        const answer = await decide({ approvalId: full(ids.pending), status: "approved", passphrase: TEST_PASSPHRASE });
+        expect(answer.status).toBe(409);
+        const { error } = await answer.json();
+        expect(error).toMatch(/gate\/approver-key\.json/);
+        expect(error).toMatch(/awp gate key init/);
+        expect(error).toMatch(/Nothing was changed/);
+        expect(await snapshot()).toBe(before);
+      }
+    });
+
+  it.each([
+    ["only a trusted key file that cannot be read", async (dir: string) => writeFile(join(dir, "gate", "approver.json"), "garbage")],
+    ["only a policy signature", async (dir: string) => writeFile(join(dir, "gate", "policy.sig.json"), "{}")],
+    ["only a policy that cannot be read", async (dir: string) => writeFile(join(dir, "gate", "policy.json"), "{ damaged")],
+    ["only a system trust file that cannot be read", async () => writeFile(process.env.AWP_GATE_TRUST_FILE as string, "garbage")],
+    ["only an event log that pinned a key", async (dir: string) => {
+      await mkdir(join(dir, ".awp", "store"), { recursive: true });
+      await writeFile(join(dir, ".awp", "store", "events.jsonl"), JSON.stringify({ type: "GATE_KEY_PINNED", payload: { keyId: "0123456789abcdef" } }) + "\n");
+    }],
+  ])("is signed with %s", async (_name, make) => {
+    const dir = join(base, `bare-${++count}`);
+    await mkdir(join(dir, "gate"), { recursive: true });
+    expect(await gateMode(dir)).toBe("shadow");
+    await make(dir);
+    expect(await gateMode(dir)).toBe("signed");
+  });
+});
+
+describe("the grants and the event log", () => {
+  it("says the grants cannot be read when the event log cannot, instead of listing none", async () => {
+    const log = join(fleet, ".awp", "store", "events.jsonl");
+    await chmod(log, 0o000);
+    try {
+      const body = (await listed()) as { grants?: unknown; grantsError?: string };
+      expect(body.grants).toBeUndefined();
+      expect(body.grantsError).toMatch(/event log/);
+    } finally {
+      await chmod(log, 0o600);
+    }
+  });
+
+  it("counts the uses of a grant as the CLI does, and follows what is appended", async () => {
+    const before = (await listed()).grants as { grantId: string; uses: number }[];
+    expect(before.map((g) => g.grantId)).toEqual([ids.grant]);
+    // The granted session's call passes and is counted
+    expect(hook("sess-granted-0006", "git push origin HEAD:main")).toBeNull();
+    const after = (await listed()).grants as { grantId: string; uses: number }[];
+    expect(after[0].uses).toBe(before[0].uses + 1);
+  });
 });
 
 describe("what the approver sees", () => {
@@ -200,6 +299,25 @@ describe("nothing is written or signed without the right passphrase", () => {
     expect(again.status).toBe(429);
     expect(again.headers.get("retry-after")).toBe("1");
     expect(await snapshot()).toBe(before);
+  });
+
+  it("keeps one count of wrong passphrases for every route, as Next bundles each route on its own", async () => {
+    expect((await revoke({ id: ids.grant, passphrase: "wrong guess one" })).status).toBe(403);
+    // A fresh copy of the modules stands for another route bundle
+    vi.resetModules();
+    const fresh = (await import("./route")) as typeof import("./route");
+    const res = await fresh.POST(
+      new Request("http://localhost:3000/api/gate/approvals", {
+        method: "POST",
+        headers: SAME_ORIGIN,
+        body: JSON.stringify({ approvalId: full(ids.pending), status: "approved", passphrase: TEST_PASSPHRASE }),
+      })
+    );
+    expect(res.status).toBe(429);
+    expect((await res.json()).error).toMatch(/1 wrong passphrase was sent to this server since/);
+    // And the queue's list says so too
+    const body = (await (await fresh.GET()).json()) as { wrongPassphrases?: { count: number } };
+    expect(body.wrongPassphrases?.count).toBe(1);
   });
 
   it("refuses gate requests on the older approvals route, whatever it is sent", async () => {

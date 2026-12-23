@@ -482,6 +482,9 @@ describe("signed approvals queue", () => {
     const box = within(screen.getByRole("alertdialog")).getByRole("checkbox", { name: /whole line/ });
     expect(document.activeElement).toBe(box);
     fireEvent.click(box);
+    // The refused try kept nothing: the passphrase is typed again
+    expect(again.value).toBe("");
+    fireEvent.change(again, { target: { value: PASS } });
     await act(async () => {
       fireEvent.keyDown(again, { key: "Enter" });
     });
@@ -604,6 +607,52 @@ describe("signed approvals queue", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: /Revoke/ }));
     });
     expect(posts.at(-1)).toEqual({ url: "/api/gate/revoke", body: { id: "grant-s1", passphrase: PASS } });
+  });
+
+  it("empties the passphrase when the page refuses the try itself", async () => {
+    const posts = stubPosts();
+    signedQueue([multi("m")]);
+    fireEvent.keyDown(window, { key: "a" });
+    const field = within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(posts).toHaveLength(0);
+    expect(field.value).toBe("");
+  });
+
+  it("closes the confirmation and forgets the passphrase when the request is decided elsewhere", async () => {
+    vi.useFakeTimers();
+    let listed = [push("p"), push("q", { target: "origin/release" })];
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: listed, grants: [] })));
+    signedQueue(listed);
+    fireEvent.keyDown(window, { key: "a" });
+    fireEvent.change(within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/), { target: { value: PASS } });
+    // Denied in a terminal meanwhile
+    listed = [push("p", { status: "denied", decidedAt: NOW, decisionNote: "from the terminal", deniedUntil: "2026-12-23T13:00:00.000Z", denialInForce: true }), listed[1]];
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect([...document.querySelectorAll("input")].some((i) => i.value === PASS)).toBe(false);
+    expect(document.body.textContent).toMatch(/was decided or ran out while the confirmation was open/);
+    // The other request opens with an empty field
+    fireEvent.keyDown(window, { key: "a" });
+    expect((within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/) as HTMLInputElement).value).toBe("");
+  });
+
+  it("says when wrong passphrases it did not send make it wait", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ items: [push("p")], grants: [], wrongPassphrases: { count: 37, since: "2026-12-23T11:00:00Z" } }))
+    );
+    signedQueue([push("p")]);
+    expect(document.body.textContent).not.toMatch(/wrong passphrase/);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(document.body.textContent).toMatch(
+      /37 wrong passphrases were sent to this server since 2026-12-23T11:00:00Z; if that was not you, another program on this machine is guessing/
+    );
+    expect(document.body.textContent).toMatch(/awp gate approve/);
   });
 
   it("does not offer a passphrase field where it would cross the network", () => {

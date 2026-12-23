@@ -16,8 +16,20 @@ export interface GateQueueProps {
   waitAlertMinutes?: number;
   /** Signed mode: the session and repository grants in force */
   grants?: GateGrantItem[];
-  /** Signed mode: whether this connection may carry the passphrase, and how long a denial holds */
-  signing?: { refusal: string | null; deniedTtlMinutes: number };
+  /** Signed mode: why the grants cannot be listed (the event log cannot be read) */
+  grantsError?: string;
+  /** Signed mode: whether this connection may carry the passphrase, how long a denial holds, whether the key can be used, wrong passphrases sent */
+  signing?: {
+    refusal: string | null;
+    deniedTtlMinutes: number;
+    keyProblem?: string | null;
+    wrongPassphrases?: WrongPassphrases | null;
+  };
+}
+
+interface WrongPassphrases {
+  count: number;
+  since: string;
 }
 
 /** What the signed confirmation is open for: a request, or a grant (`grant:<id>`) */
@@ -52,13 +64,16 @@ export function GateQueue({
   now: initialNow,
   waitAlertMinutes = 10,
   grants: initialGrants = [],
+  grantsError: initialGrantsError,
   signing: signingInfo,
 }: GateQueueProps) {
   const signed = mode === "signed";
-  /** Why a passphrase must not be typed here (a server reachable from the network) */
-  const refusal = signed ? (signingInfo?.refusal ?? null) : null;
+  /** Why a passphrase must not be typed here (a server reachable from the network, or no usable approver key) */
+  const refusal = signed ? (signingInfo?.refusal ?? signingInfo?.keyProblem ?? null) : null;
   const [items, setItems] = useState(initialItems);
   const [grants, setGrants] = useState(initialGrants);
+  const [grantsError, setGrantsError] = useState(initialGrantsError ?? null);
+  const [wrong, setWrong] = useState<WrongPassphrases | null>(signingInfo?.wrongPassphrases ?? null);
   const [signing, setSigning] = useState<Signing | null>(null);
   const [passphrase, setPassphrase] = useState("");
   const [scope, setScope] = useState<GrantScopeChoice>("once");
@@ -82,10 +97,18 @@ export function GateQueue({
 
   const refresh = useCallback(async () => {
     const res = await fetch("/api/gate/approvals", { cache: "no-store" });
-    const body = (await res.json()) as { items?: GateApprovalItem[]; grants?: GateGrantItem[]; error?: string };
+    const body = (await res.json()) as {
+      items?: GateApprovalItem[];
+      grants?: GateGrantItem[];
+      grantsError?: string;
+      wrongPassphrases?: WrongPassphrases;
+      error?: string;
+    };
     if (!res.ok || !body.items) throw new Error(body.error || "Cannot load the queue");
     setItems(body.items);
     if (body.grants) setGrants(body.grants);
+    setGrantsError(body.grantsError ?? null);
+    setWrong(body.wrongPassphrases ?? null);
     setNow(new Date().toISOString());
   }, []);
 
@@ -152,6 +175,29 @@ export function GateQueue({
     if (signingKey) passRef.current?.focus();
   }, [signingKey]);
 
+  // The passphrase lives only as long as the confirmation it was typed into
+  useEffect(() => {
+    if (!signing) setPassphrase("");
+  }, [signing]);
+
+  // A request decided elsewhere, run out, or a grant gone while its confirmation is open: close it
+  useEffect(() => {
+    if (!signing) return;
+    const { action, item, grantId, key } = signing;
+    const there =
+      action === "approve" || action === "deny"
+        ? pending.some((p) => p.id === item?.id && !p.expired)
+        : action === "lift"
+          ? items.some((i) => i.id === item?.id && i.status === "denied" && i.denialInForce)
+          : key.startsWith("grant:")
+            ? grants.some((g) => g.grantId === grantId)
+            : items.some((i) => i.id === item?.id && i.grantId === grantId);
+    if (there) return;
+    setSigning(null);
+    setError("The request was decided or ran out while the confirmation was open; nothing was sent.");
+    setFocusRow("current");
+  }, [signing, pending, items, grants]);
+
   const cancelConfirm = useCallback(() => {
     if (signing) {
       if (signing.item && pending.some((p) => p.id === signing.item?.id)) setFocusRow(signing.item.id);
@@ -186,6 +232,8 @@ export function GateQueue({
       setError(
         `The line runs ${other} more command${other === 1 ? "" : "s"} besides the classified part. Read the whole call, then tick the box to approve all of it.`
       );
+      // Not sent, not kept: type it again after ticking the box
+      setPassphrase("");
       wholeLineRef.current?.focus();
       return;
     }
@@ -360,6 +408,11 @@ export function GateQueue({
         )}
       </div>
       {refusal && <WarningNote>{refusal}</WarningNote>}
+      {signed && wrong && (
+        <WarningNote>
+          {`${wrong.count} wrong passphrase${wrong.count === 1 ? " was" : "s were"} sent to this server since ${wrong.since}; if that was not you, another program on this machine is guessing. While it goes on, every try here has to wait; \`awp gate approve\` in a terminal is not affected. The count is forgotten on the right passphrase and when the server restarts.`}
+        </WarningNote>
+      )}
       {error && <ErrorNote>{error}</ErrorNote>}
       <p className="sr-only" aria-live="polite">
         {notice}
@@ -561,8 +614,10 @@ export function GateQueue({
       </Panel>
 
       {signed && (
-        <Panel id="grants" title={`Grants in force · ${grants.length}`} description="Session and repository grants: every call of their class, kind and target passes while they hold.">
-          {grants.length === 0 ? (
+        <Panel id="grants" title={`Grants in force${grantsError ? "" : ` · ${grants.length}`}`} description="Session and repository grants: every call of their class, kind and target passes while they hold.">
+          {grantsError ? (
+            <ErrorNote>{grantsError}</ErrorNote>
+          ) : grants.length === 0 ? (
             <p className="text-sm text-[var(--text-secondary)]">No session or repository grant is in force.</p>
           ) : (
             <ul className="space-y-1.5">

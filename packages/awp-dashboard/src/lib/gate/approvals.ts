@@ -24,7 +24,8 @@
  * `queue.ts`.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { isPastExpiry } from "@agent-workspace/agent";
 import { withWorkspaceStore, type ApprovalRecord, type SocietyStore } from "@agent-workspace/store";
 import {
@@ -32,6 +33,7 @@ import {
   grantProblem,
   loadTrustAnchor,
   readGrant,
+  SYSTEM_TRUST_FILE,
   type TrustAnchor,
 } from "@agent-workspace/utils/gate-approval";
 import {
@@ -42,12 +44,13 @@ import {
   isGateApproval,
   listScopedGrants,
   parseGateSettings,
-  readGateEvents,
   readPolicySync,
   revokeGateGrant,
 } from "@agent-workspace/cli/gate-enforce";
 import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 import { approvalDecider } from "@/lib/review";
+import { gatePaths } from "./fleet";
+import { gateLogFacts } from "./log-index";
 import { PassphraseError, unlockForDecision } from "./passphrase";
 import type { GateApprovalItem, GateCallView, GateGrantItem } from "./queue";
 
@@ -60,23 +63,84 @@ export type { GateApprovalItem, GateGrantItem } from "./queue";
  */
 export type GateMode = "shadow" | "signed";
 
-/** True when the gate section of the fleet policy enforces any class, for the fleet or a project */
-function enforcesAnything(fleet: string): boolean {
-  try {
-    const settings = parseGateSettings(readPolicySync(fleet));
-    return [settings.modes, ...Object.values(settings.projects).map((p) => p.modes)].some((modes) =>
-      Object.values(modes).includes("enforce")
-    );
-  } catch {
-    return false;
+/**
+ * Why `fleet` needs signed decisions, or [] when nothing says so. Any trace of
+ * a gate that was set up to sign counts, also a damaged one: a fleet whose key
+ * files were deleted, or whose policy was damaged or edited back to shadow,
+ * is still held by its enforcing hook (the event log pinned the key), and an
+ * unsigned decision there would be ignored, or worse, taken for a way past
+ * the passphrase. The cheap checks come first; the event log is read last.
+ */
+export async function signedReasons(fleet: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  const paths = approvalPaths(fleet);
+  const system = env.AWP_GATE_TRUST_FILE || SYSTEM_TRUST_FILE;
+  for (const [file, why] of [
+    [paths.key, "the fleet has an approver key file (gate/approver-key.json)"],
+    [paths.trust, "the fleet has a trusted key file (gate/approver.json)"],
+    [system, `a trusted key file exists at ${system}`],
+    [paths.policySignature, "the policy is signed (gate/policy.sig.json)"],
+  ] as const)
+    if (existsSync(file)) return [why];
+  if (existsSync(gatePaths(fleet).policy)) {
+    let settings: ReturnType<typeof parseGateSettings>;
+    try {
+      settings = parseGateSettings(readPolicySync(fleet));
+    } catch {
+      return ["the fleet policy (gate/policy.json) cannot be read"];
+    }
+    if (
+      [settings.modes, ...Object.values(settings.projects).map((p) => p.modes)].some((modes) =>
+        Object.values(modes).includes("enforce")
+      )
+    )
+      return ["the fleet policy enforces a class"];
   }
+  // What the gate's chain index remembers, even of a log that was cut back
+  try {
+    const chain = JSON.parse(readFileSync(join(fleet, "gate", "chain.json"), "utf-8")) as { keyIds?: unknown; policyVersion?: unknown };
+    if ((Array.isArray(chain.keyIds) && chain.keyIds.length > 0) || (typeof chain.policyVersion === "number" && chain.policyVersion > 0))
+      return ["the gate's chain index (gate/chain.json) remembers a pinned key or a signed policy"];
+  } catch {
+    // None, or damaged: the hook does not believe it either
+  }
+  try {
+    const facts = await gateLogFacts(fleet);
+    if (facts.pinnedKey) return [`the event log pinned approver key ${facts.pinnedKey}`];
+    if (facts.policySigned) return ["the event log recorded a signed policy"];
+  } catch (err) {
+    return [err instanceof Error ? err.message : "the event log cannot be read"];
+  }
+  return [];
 }
 
-export function gateMode(fleet: string, env: NodeJS.ProcessEnv = process.env): GateMode {
-  const paths = approvalPaths(fleet);
-  if (existsSync(paths.key) || existsSync(paths.trust) || loadTrustAnchor(fleet, env) !== undefined)
-    return "signed";
-  return enforcesAnything(fleet) ? "signed" : "shadow";
+export async function gateMode(fleet: string, env: NodeJS.ProcessEnv = process.env): Promise<GateMode> {
+  return (await signedReasons(fleet, env)).length > 0 ? "signed" : "shadow";
+}
+
+/**
+ * Why decisions cannot be signed here, before any passphrase is asked for: the
+ * approver key file is missing or cannot be read in a fleet set up to sign.
+ * Names what is missing and what a person runs; null when the key file is there.
+ */
+export async function approverKeyProblem(fleet: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  const file = approvalPaths(fleet).key;
+  let problem: string | undefined;
+  if (!existsSync(file)) problem = "the approver key file gate/approver-key.json is missing";
+  else
+    try {
+      const key = JSON.parse(readFileSync(file, "utf-8")) as { kdf?: { name?: unknown }; cipher?: { name?: unknown } } | null;
+      if (key?.kdf?.name !== "scrypt" || key.cipher?.name !== "aes-256-gcm")
+        problem = "the approver key file gate/approver-key.json cannot be read as an approver key";
+    } catch {
+      problem = "the approver key file gate/approver-key.json cannot be read as an approver key";
+    }
+  if (problem === undefined) return null;
+  const [why] = await signedReasons(fleet, env);
+  return (
+    `Decisions here must be signed (${why}), and ${problem}. Nothing was changed. ` +
+    "Restore gate/approver-key.json from a backup; or, to start over with a new key, remove it and run " +
+    '"awp gate key init" in your own terminal (requests and grants signed with the old key are void).'
+  );
 }
 
 /** Minutes after which the queue marks a request as waiting long: `AWP_DASHBOARD_WAIT_ALERT_MINUTES`, default 10 */
@@ -119,8 +183,8 @@ export interface GateApprovals {
   list(): Promise<GateApprovalItem[]>;
   /** The decided item; null when there is no such request */
   decide(decision: GateDecision): Promise<GateApprovalItem | null>;
-  /** Signed mode: the session and repository grants in force */
-  grants(): GateGrantItem[];
+  /** Signed mode: the session and repository grants in force. Throws `GateLogError` when the event log cannot be read. */
+  grants(): Promise<GateGrantItem[]>;
   /** Signed mode: take a grant back, by its id or the id of the approval it answers */
   revoke(id: string, passphrase: unknown): Promise<{ grantId: string; approvalId: string; scope: string }>;
 }
@@ -224,8 +288,8 @@ export function toSignedItem(
 const SCOPES = new Set(["once", "session", "repo"]);
 
 /** The approvals of the fleet workspace (its own files, whatever `AWP_STORE_URL` says) */
-export function gateApprovals(fleet: string, storeOverride?: SocietyStore): GateApprovals {
-  const mode = gateMode(fleet);
+export async function gateApprovals(fleet: string, storeOverride?: SocietyStore): Promise<GateApprovals> {
+  const mode = await gateMode(fleet);
   return mode === "signed" ? signedApprovals(fleet, storeOverride) : shadowApprovals(fleet, storeOverride);
 }
 
@@ -236,6 +300,10 @@ function signedApprovals(fleet: string, storeOverride?: SocietyStore): GateAppro
     anchor: loadTrustAnchor(fleet),
     deniedTtlMinutes: deniedTtlMinutes(fleet),
   });
+  const requireKey = async () => {
+    const problem = await approverKeyProblem(fleet);
+    if (problem !== null) throw new PassphraseError(problem, 409);
+  };
   return {
     mode: "signed",
     async list() {
@@ -274,6 +342,7 @@ function signedApprovals(fleet: string, storeOverride?: SocietyStore): GateAppro
           `The line runs ${otherParts} more command${otherParts === 1 ? "" : "s"} besides the classified part, and approving lets the whole line run. ` +
             "Read the whole call and confirm that you approve all of it."
         );
+      await requireKey();
       // Denying needs the passphrase here too: a session can post to this server, and must not decide anything
       const key = unlockForDecision(fleet, decision.passphrase);
       const { approval } = await decideGateApproval(fleet, record.id, {
@@ -284,11 +353,14 @@ function signedApprovals(fleet: string, storeOverride?: SocietyStore): GateAppro
       });
       return toSignedItem(fleet, approval, context());
     },
-    grants() {
-      return listScopedGrants(fleet, readGateEvents(fleet)).map((g) => ({ ...g }));
+    async grants() {
+      // The uses come from the log read on from the last poll, not from reading the whole log each time
+      const { uses } = await gateLogFacts(fleet);
+      return listScopedGrants(fleet, []).map((g) => ({ ...g, uses: g.notAfter === "" ? 0 : (uses.get(g.grantId) ?? 0) }));
     },
     async revoke(id, passphrase) {
       if (!id.trim()) throw new GateDecisionInputError("id is required: a grant id or an approval id");
+      await requireKey();
       unlockForDecision(fleet, passphrase);
       const grant = await revokeGateGrant(fleet, id, { revokedBy: "user:owner", revokedVia: "dashboard" });
       return { grantId: grant.grantId, approvalId: grant.approvalId, scope: grant.scope };
@@ -302,7 +374,7 @@ function signedApprovals(fleet: string, storeOverride?: SocietyStore): GateAppro
  * because an unsigned decision of it would be ignored by the gate.
  */
 export async function isSignedGateRequest(root: string, approvalId: string): Promise<boolean> {
-  if (gateMode(root) !== "signed") return false;
+  if ((await gateMode(root)) !== "signed") return false;
   const record = await withWorkspaceStore(root, (store) => store.approvals.get(approvalId), {
     sections: ["approvals"],
     ignoreEnvStore: true,
@@ -311,14 +383,16 @@ export async function isSignedGateRequest(root: string, approvalId: string): Pro
 }
 
 function notSigned(): never {
-  throw new GateDecisionInputError("Grants and revocation exist only when the gate signs its approvals");
+  throw new GateDecisionInputError(
+    "Revocation is only for a gate with an approver key: grants exist only when the gate signs its approvals."
+  );
 }
 
 function shadowApprovals(fleet: string, storeOverride?: SocietyStore): GateApprovals {
   const workspace = { root: fleet, ignoreEnvStore: true };
   return {
     mode: "shadow",
-    grants: () => [],
+    grants: async () => [],
     revoke: async () => notSigned(),
     async list() {
       const records = await readLiveApprovals(undefined, storeOverride, workspace);

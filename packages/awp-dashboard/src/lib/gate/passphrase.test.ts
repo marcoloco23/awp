@@ -9,6 +9,7 @@ import {
   resetPassphraseThrottle,
   unlockForDecision,
   WRONG_PASSPHRASE_DELAYS_MS,
+  wrongPassphrases,
 } from "./passphrase";
 
 /** Assembled at run time: a test value only */
@@ -60,7 +61,7 @@ it("asks for a passphrase that is missing, without counting it as a try", () => 
 it("waits longer after each wrong passphrase, answers 429 without trying meanwhile, and never echoes it", () => {
   const wrong = refusal(() => unlockForDecision(fleet, WRONG, { now, env }));
   expect(wrong.status).toBe(403);
-  expect(wrong.message).toMatch(/^Wrong passphrase\. Nothing was changed\. The next try is taken in 1 s\.$/);
+  expect(wrong.message).toMatch(/^Wrong passphrase\. Nothing was changed\. The next try is taken in 1 s\. /);
   expect(wrong.message).not.toContain(WRONG);
 
   // Even the right one is not tried before the time: the endpoint is no oracle meanwhile
@@ -117,4 +118,28 @@ it("says so when the fleet has no approver key", () => {
   const err = refusal(() => unlockForDecision(join(root, "nothing"), PASS, { now, env }));
   expect(err.status).toBe(409);
   expect(err.message).toMatch(/no approver key/);
+});
+
+it("says how many wrong passphrases were sent since when, so a person sees a guessing program, and forgets them only on a right one", () => {
+  const since = new Date(clock).toISOString().slice(0, 19) + "Z";
+  expect(wrongPassphrases()).toBeNull();
+  refusal(() => unlockForDecision(fleet, WRONG, { now, env }));
+  clock += 500;
+  const early = refusal(() => unlockForDecision(fleet, PASS, { now, env }));
+  expect(early.message).toContain(
+    `1 wrong passphrase was sent to this server since ${since}; if that was not you, another program on this machine is guessing.`
+  );
+  expect(early.message).toMatch(/awp gate approve/);
+  for (let i = 0; i < 4; i++) {
+    clock += 60_000;
+    refusal(() => unlockForDecision(fleet, WRONG, { now, env }));
+  }
+  // Time alone does not forget them
+  clock += 24 * 3_600_000;
+  expect(wrongPassphrases()).toEqual({ count: 5, since });
+  const fifth = refusal(() => unlockForDecision(fleet, WRONG, { now, env }));
+  expect(fifth.message).toContain(`6 wrong passphrases were sent to this server since ${since}`);
+  clock += 60_000;
+  unlockForDecision(fleet, PASS, { now, env });
+  expect(wrongPassphrases()).toBeNull();
 });

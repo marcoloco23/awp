@@ -7,8 +7,8 @@ import { gateContext } from "@/lib/gate/service";
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Gate" };
 
-export default function GateLayout({ children }: { children: ReactNode }) {
-  const ctx = gateContext();
+export default async function GateLayout({ children }: { children: ReactNode }) {
+  const ctx = await gateContext();
   return (
     <div className="space-y-5 max-w-7xl">
       <header className="space-y-1">

@@ -17,17 +17,23 @@ export const dynamic = "force-dynamic";
  * to withdraw what a person approved.
  */
 export async function POST(request: Request) {
-  const refused = guardResponse(request) ?? passphraseTransportResponse(request);
+  const refused = guardResponse(request);
   if (refused) return refused;
   try {
-    const ctx = gateContext();
+    const ctx = await gateContext();
     if (!ctx.exists)
       return NextResponse.json({ error: `No fleet workspace at ${ctx.fleet}` }, { status: 404 });
+    const approvals = await gateApprovals(ctx.fleet);
+    // Shadow mode has nothing to revoke: say that, not why a passphrase may not travel
+    if (approvals.mode === "signed") {
+      const insecure = passphraseTransportResponse(request);
+      if (insecure) return insecure;
+    }
     const body: unknown = await request.json().catch(() => undefined);
     if (body === null || typeof body !== "object" || Array.isArray(body))
       return NextResponse.json({ error: "The body must be a JSON object" }, { status: 400 });
     const fields = body as Record<string, unknown>;
-    const grant = await gateApprovals(ctx.fleet).revoke(
+    const grant = await approvals.revoke(
       typeof fields.id === "string" ? fields.id : "",
       fields.passphrase
     );

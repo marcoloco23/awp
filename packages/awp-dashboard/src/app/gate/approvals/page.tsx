@@ -8,14 +8,20 @@ export const dynamic = "force-dynamic";
 export const metadata = { title: "Gate approvals" };
 
 export default async function GateApprovalsPage() {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   if (!ctx.exists) return null;
-  const approvals = gateApprovals(ctx.fleet);
+  const approvals = await gateApprovals(ctx.fleet);
   const items = await approvals.list();
   const notice = await interruptedCommitNotice({ root: ctx.fleet, ignoreEnvStore: true });
   const signed =
     approvals.mode === "signed"
-      ? { grants: approvals.grants(), signing: gateSigning(ctx.fleet, (await headers()).get("host") ?? "") }
+      ? {
+          ...(await approvals.grants().then(
+            (grants) => ({ grants }),
+            (err: Error) => ({ grantsError: `The grants cannot be listed: ${err.message}` })
+          )),
+          signing: await gateSigning(ctx.fleet, (await headers()).get("host") ?? ""),
+        }
       : {};
   return (
     <>

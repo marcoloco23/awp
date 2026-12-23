@@ -2,20 +2,32 @@ import { NextResponse } from "next/server";
 import { ApprovalDecisionError, ApprovalExpiredError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError, MarkdownConflictError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals, signedErrorResponse } from "@/lib/gate/approvals";
+import { wrongPassphrases } from "@/lib/gate/passphrase";
 import { gateContext } from "@/lib/gate/service";
 import { decisionConflictMessage, LedgerIncompleteError } from "@/lib/governance";
 import { guardResponse, passphraseTransportResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
 
-/** GET /api/gate/approvals: the approval requests of the fleet workspace; in signed mode also the grants in force */
+/**
+ * GET /api/gate/approvals: the approval requests of the fleet workspace; in
+ * signed mode also the grants in force (or `grantsError` when the event log
+ * cannot be read: no grants is not the same as none known) and the wrong
+ * passphrases sent since the last right one.
+ */
 export async function GET() {
   try {
-    const ctx = gateContext();
+    const ctx = await gateContext();
     if (!ctx.exists) return NextResponse.json({ ...ctx, items: [] });
-    const approvals = gateApprovals(ctx.fleet);
+    const approvals = await gateApprovals(ctx.fleet);
     if (approvals.mode === "shadow") return NextResponse.json({ ...ctx, items: await approvals.list() });
-    return NextResponse.json({ ...ctx, items: await approvals.list(), grants: approvals.grants() });
+    const items = await approvals.list();
+    const grants = await approvals.grants().then(
+      (list) => ({ grants: list }),
+      (err: Error) => ({ grantsError: `The grants cannot be listed: ${err.message}` })
+    );
+    const wrong = wrongPassphrases();
+    return NextResponse.json({ ...ctx, items, ...grants, ...(wrong ? { wrongPassphrases: wrong } : {}) });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to load approvals" },
@@ -40,10 +52,10 @@ export async function POST(request: Request) {
   const refused = guardResponse(request);
   if (refused) return refused;
   try {
-    const ctx = gateContext();
+    const ctx = await gateContext();
     if (!ctx.exists)
       return NextResponse.json({ error: `No fleet workspace at ${ctx.fleet}` }, { status: 404 });
-    const approvals = gateApprovals(ctx.fleet);
+    const approvals = await gateApprovals(ctx.fleet);
     if (approvals.mode === "signed") {
       const insecure = passphraseTransportResponse(request);
       if (insecure) return insecure;
