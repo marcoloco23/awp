@@ -211,3 +211,20 @@ export {
   type EvidenceReport,
   type EvidenceOptions,
 } from "./evidence.js";
+
+// Gate classifier (risky tool call classes, redaction, policy action)
+export {
+  classifyToolCall,
+  gatePolicyAction,
+  redactText,
+  looksSecret,
+  GATE_KINDS,
+  DEFAULT_FLEET_POLICY,
+  type GateClass,
+  type GateKind,
+  type GateEffect,
+  type GateToolCall,
+  type GateClassification,
+  type GateClassifyOptions,
+  type GatePolicyAction,
+} from "./gate.js";

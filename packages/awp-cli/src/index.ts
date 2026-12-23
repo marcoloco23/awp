@@ -67,6 +67,15 @@ import {
   orgValidateCommand,
 } from "./commands/org.js";
 import { statusCommand } from "./commands/status.js";
+import {
+  gateCheckCommand,
+  gateHookCommand,
+  gateInitCommand,
+  gateInstallCommand,
+  gateReportCommand,
+  gateStatusCommand,
+  gateUninstallCommand,
+} from "./commands/gate.js";
 import { dashboardCommand } from "./commands/dashboard.js";
 import {
   experimentSocietyCreateCommand,
@@ -809,6 +818,60 @@ sync
   .argument("<slug>", "Artifact slug")
   .option("--accept <mode>", "Resolution mode (local, remote, merged)", "local")
   .action(syncResolveCommand);
+
+// awp gate (shadow gate over Claude Code tool calls)
+const gate = program
+  .command("gate")
+  .description("Shadow gate: record what the policy engine would decide for a session's tool calls");
+
+gate
+  .command("init")
+  .description("Create the fleet workspace (~/.awp/fleet or AWP_FLEET_DIR) and its default policy")
+  .action(gateInitCommand);
+
+gate
+  .command("install")
+  .description("Add the gate hook to a project's .claude/settings.local.json")
+  .argument("<project-dir>", "Project directory")
+  .option("--print", "Show the settings file it would write, without writing")
+  .option("--sync", "Let Claude Code wait for the hook instead of running it in the background")
+  .action(gateInstallCommand);
+
+gate
+  .command("uninstall")
+  .description("Remove the gate hook from a project's .claude/settings.local.json")
+  .argument("<project-dir>", "Project directory")
+  .option("--print", "Show the settings file it would write, without writing")
+  .action(gateUninstallCommand);
+
+gate
+  .command("status")
+  .description("Show the fleet workspace, installed projects, counts and the last hook error")
+  .option("--json", "Output as JSON")
+  .action(gateStatusCommand);
+
+gate
+  .command("report")
+  .description("Summarise the recorded tool calls and how often the gate would have asked")
+  .option("--since <span>", "Period to report: 7d, 36h, 90m or a date", "7d")
+  .option("--json", "Output as JSON")
+  .action(gateReportCommand);
+
+gate
+  .command("check")
+  .description("Classify one tool call and show the policy engine's verdict, without recording it")
+  .requiredOption("--tool <name>", "Tool name, e.g. Bash or mcp__slack__slack_send_message")
+  .option("--command <command>", "Command line of a Bash call")
+  .option("--input <json>", "Tool input as JSON, for other tools")
+  .option("--cwd <dir>", "Directory of the session (defaults to cwd)")
+  .option("--branch <name>", "Current git branch (defaults to the branch of --cwd)")
+  .option("--json", "Output as JSON")
+  .action(gateCheckCommand);
+
+gate
+  .command("hook")
+  .description("Claude Code hook: reads the PreToolUse JSON from stdin; prints nothing and always exits 0")
+  .action(gateHookCommand);
 
 // A failing command prints one "Error: ..." line and exits 1, like the per-command handlers.
 program.parseAsync().catch((err: unknown) => {

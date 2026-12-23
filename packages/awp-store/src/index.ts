@@ -92,11 +92,13 @@ export {
   UnreadableFileError,
   listUnloadableFiles,
   describeUnloadableFiles,
+  type AppendEventsOptions,
 } from "./markdown-snapshot.js";
 
 export {
   openSocietyStore,
   withWorkspaceStore,
+  appendWorkspaceEvents,
   type OpenSocietyStoreOptions,
   type WorkspaceStoreSessionOptions,
 } from "./workspace-session.js";

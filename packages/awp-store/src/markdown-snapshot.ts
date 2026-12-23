@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, unlink } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { appendFileSync } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  truncate,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -33,7 +43,7 @@ import {
   stringifyDocument,
   UnsafeNameError,
 } from "@agent-workspace/utils";
-import { verifyEventChain } from "./event-hash.js";
+import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
 import { SqliteStore } from "./sqlite-store.js";
 import type {
   AgentRecord,
@@ -42,6 +52,7 @@ import type {
   BallotRecord,
   ContractFrontmatterRecord,
   ContractRecord,
+  EventInput,
   EventRecord,
   ExperimentRecord,
   MessageRecord,
@@ -1751,4 +1762,125 @@ export function describeUnloadableFiles(skipped: SkippedFile[]): string[] {
     );
   }
   return warnings;
+}
+
+/** Options of `appendEventLogFile` */
+export interface AppendEventsOptions {
+  /**
+   * Repair a log whose last line was cut off by a crash in the middle of a
+   * write: the partial line is saved next to the log as
+   * `events.jsonl.torn-<time>` and removed from it, and the chain continues
+   * after the last whole event. A whole last event that only lacks its line
+   * end is completed. A last line that is whole but does not verify is never
+   * repaired: that is an edit, not a crash.
+   */
+  repairTornTail?: boolean;
+  /** Called with the path of the saved partial line when a repair was made */
+  onRepair?: (savedTo: string) => void;
+}
+
+/** The last line of the log: its text, where it starts, and whether a line end follows it */
+async function readLastLine(
+  path: string
+): Promise<{ line: string; start: number; terminated: boolean } | null> {
+  const handle = await open(path, "r").catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (!handle) return null;
+  try {
+    const { size } = await handle.stat();
+    // Read backwards until the window holds the whole last line
+    for (let window = 64 * 1024; size > 0; window *= 4) {
+      const length = Math.min(size, window);
+      const buffer = Buffer.alloc(length);
+      await handle.read(buffer, 0, length, size - length);
+      let end = length;
+      while (end > 0 && [0x0a, 0x0d, 0x20, 0x09].includes(buffer[end - 1])) end--;
+      const lineEnd = buffer.lastIndexOf(0x0a, end - 1);
+      if (lineEnd === -1 && length < size) continue;
+      return {
+        line: buffer.subarray(lineEnd + 1, end).toString("utf-8"),
+        start: size - length + lineEnd + 1,
+        terminated: buffer.includes(0x0a, end),
+      };
+    }
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Append events at the end of a workspace's event log, continuing its hash
+ * chain. Only the last line of the log is read, so the cost of an append does
+ * not grow with the log, unlike a store session, which loads and rewrites all of
+ * it. The caller must hold the workspace store lock. Throws, and writes nothing,
+ * when the last line of the log is not an intact event (see
+ * `AppendEventsOptions.repairTornTail` for a line cut off by a crash).
+ */
+export async function appendEventLogFile(
+  workspaceRoot: string,
+  inputs: EventInput[],
+  options: AppendEventsOptions = {}
+): Promise<EventRecord[]> {
+  if (inputs.length === 0) return [];
+  const path = join(workspaceRoot, STORE_META_DIR, "events.jsonl");
+  const refuse = (): never => {
+    throw new Error(`Cannot append to ${path}: its last line is not an intact event`);
+  };
+
+  let seq = 0;
+  let prevHash = GENESIS_HASH;
+  /** Written in front of the new lines: the line end a whole last event lacks */
+  let lead = "";
+  for (let repairs = 0; ; repairs++) {
+    const last = await readLastLine(path);
+    if (last === null || last.line === "") break;
+    let event: EventRecord | undefined;
+    try {
+      event = JSON.parse(last.line) as EventRecord;
+    } catch {
+      // Not an event: handled below
+    }
+    const intact =
+      event !== undefined &&
+      event !== null &&
+      typeof event === "object" &&
+      event.eventHash === computeEventHash(event);
+    if (intact && event) {
+      if (!last.terminated) {
+        if (!options.repairTornTail) refuse();
+        lead = "\n";
+      }
+      seq = event.seq;
+      prevHash = event.eventHash;
+      break;
+    }
+    // A line without its line end that is no event: cut off in the middle of a write
+    if (last.terminated || !options.repairTornTail || repairs > 0) refuse();
+    const savedTo = `${path}.torn-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    await writeFile(savedTo, last.line, "utf-8");
+    await truncate(path, last.start);
+    options.onRepair?.(savedTo);
+  }
+
+  const records: EventRecord[] = [];
+  for (const input of inputs) {
+    const fields = {
+      seq: ++seq,
+      timestamp: input.timestamp ?? new Date().toISOString(),
+      type: input.type,
+      actorDid: input.actorDid,
+      payload: input.payload,
+      prevHash,
+    };
+    prevHash = computeEventHash(fields);
+    records.push({ ...fields, eventHash: prevHash });
+  }
+  await mkdir(dirname(path), { recursive: true });
+  // One write in append mode: the lines land whole or not at all. Synchronous, so that no
+  // timer of the caller runs between the write and the code that follows this call.
+  appendFileSync(path, lead + records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  return records;
 }

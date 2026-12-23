@@ -1,0 +1,191 @@
+/**
+ * The part of the shadow gate that runs on every tool call of an opted-in
+ * session. It uses the file system only and imports nothing heavy: a call in no
+ * risky class costs one small append.
+ */
+
+import {
+  appendFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { MANIFEST_PATH } from "@agent-workspace/core";
+import { redactText } from "@agent-workspace/utils/gate";
+
+/** Largest per-day tally log; calls beyond it that day are not counted */
+const TALLY_LOG_MAX_BYTES = 4 * 1024 * 1024;
+/** Size at which the error log is rotated to `hook.log.1` */
+const ERROR_LOG_MAX_BYTES = 256 * 1024;
+
+/** Tally lines that are not tool names */
+export const TALLY_DROPPED = "!dropped";
+export const TALLY_ERROR = "!error";
+/** `!lost:<cause>`: a risky part that was seen and could not be recorded */
+export const TALLY_LOST = "!lost";
+/** A call with more risky parts than are recorded for one call */
+export const TALLY_OVERFLOW = "!overflow";
+/** A cut-off last line of the event log was set aside */
+export const TALLY_REPAIRED = "!repaired";
+
+/** A name as it is stored: word characters, dots, colons and hyphens only, and capped */
+export function cleanName(value: string, max: number): string {
+  return value.replace(/[^\w.:-]/g, "_").slice(0, max);
+}
+
+/** The one fleet workspace of this machine: `AWP_FLEET_DIR`, or `~/.awp/fleet` */
+export function fleetDir(env: NodeJS.ProcessEnv = process.env): string {
+  return resolve(env.AWP_FLEET_DIR || join(homedir(), ".awp", "fleet"));
+}
+
+/** Files of the gate inside the fleet workspace */
+export function gatePaths(fleet: string): {
+  dir: string;
+  policy: string;
+  projects: string;
+  tallyDir: string;
+  tally: string;
+  errorLog: string;
+} {
+  const dir = join(fleet, "gate");
+  return {
+    dir,
+    policy: join(dir, "policy.json"),
+    projects: join(dir, "projects.json"),
+    tallyDir: join(dir, "tally"),
+    tally: join(dir, "tally.json"),
+    errorLog: join(dir, "hook.log"),
+  };
+}
+
+/** True once `awp gate init` has created the fleet workspace */
+export function isFleetWorkspace(fleet: string): boolean {
+  return existsSync(join(fleet, MANIFEST_PATH)) && existsSync(gatePaths(fleet).tallyDir);
+}
+
+/** Local calendar day of a time, `YYYY-MM-DD` */
+export function localDay(at: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+}
+
+/** Path of the tally log of a day */
+export function tallyLogPath(fleet: string, day: string): string {
+  return join(gatePaths(fleet).tallyDir, `${day}.log`);
+}
+
+/**
+ * Count one call: append one short line to the day's tally log. One `write` of a
+ * few bytes in append mode, so concurrent sessions never interleave. Returns
+ * true when this call started the day's log. Never throws.
+ */
+export function tally(fleet: string, name: string, at: Date = new Date()): boolean {
+  try {
+    const file = tallyLogPath(fleet, localDay(at));
+    let size = -1;
+    try {
+      size = statSync(file).size;
+    } catch {
+      // First call of the day
+    }
+    if (size > TALLY_LOG_MAX_BYTES) return false;
+    appendFileSync(file, `${name.replace(/[^\w.:!/-]/g, "_").slice(0, 100)}\n`);
+    return size === -1;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Append one line to the gate's log, redacted and capped. The log is rotated
+ * once, so it holds at most twice its size limit. Never throws.
+ */
+export function logGateLine(
+  fleet: string,
+  where: string,
+  err: unknown,
+  at: Date = new Date()
+): void {
+  try {
+    const file = gatePaths(fleet).errorLog;
+    try {
+      if (statSync(file).size > ERROR_LOG_MAX_BYTES) renameSync(file, `${file}.1`);
+    } catch {
+      // No log yet
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    appendFileSync(file, `${at.toISOString()} ${where}: ${redactText(message, 300)}\n`);
+  } catch {
+    // An unwritable workspace: nothing to do, and nothing to tell the session
+  }
+}
+
+/** Log an error of the hook and count it. Never throws. */
+export function logGateError(
+  fleet: string,
+  where: string,
+  err: unknown,
+  at: Date = new Date()
+): void {
+  logGateLine(fleet, where, err, at);
+  tally(fleet, TALLY_ERROR, at);
+}
+
+/**
+ * Remove the lock files and queue tickets of this process in the fleet
+ * workspace, synchronously: for a hook that has to exit while it holds or
+ * waits for a lock. Other processes would break such a lock once they see that
+ * its holder is gone; this spares them the wait. Never throws.
+ */
+export function releaseOwnLocksSync(fleet: string): void {
+  for (const lock of [join(fleet, ".awp", "store.sync.lock"), `${gatePaths(fleet).tally}.lock`]) {
+    try {
+      const holder = JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown };
+      if (holder.pid === process.pid) unlinkSync(lock);
+    } catch {
+      // No lock, or not ours to read
+    }
+    try {
+      const queue = `${lock}.queue`;
+      for (const ticket of readdirSync(queue)) {
+        if (ticket.split(".")[2] === String(process.pid)) unlinkSync(join(queue, ticket));
+      }
+      rmdirSync(queue); // Succeeds only when nobody else waits
+    } catch {
+      // No queue, or others are waiting in it
+    }
+  }
+}
+
+/** Branch and repository name of the git checkout that contains `dir`, read from its files */
+export function gitInfo(dir: string): { branch?: string; repo?: string } {
+  try {
+    for (let at = resolve(dir); ; at = dirname(at)) {
+      const dotGit = join(at, ".git");
+      if (existsSync(dotGit)) {
+        let gitDir = dotGit;
+        let repo = basename(at);
+        if (statSync(dotGit).isFile()) {
+          // A linked worktree or submodule: `.git` is a file that points at the git directory
+          const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf-8"));
+          if (!pointer) return { repo };
+          gitDir = isAbsolute(pointer[1]) ? pointer[1] : resolve(at, pointer[1]);
+          const main = /^(.*)\/\.git\/worktrees\/[^/]+$/.exec(gitDir);
+          if (main) repo = basename(main[1]);
+        }
+        const head = readFileSync(join(gitDir, "HEAD"), "utf-8").trim();
+        const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+        return { repo, ...(ref ? { branch: ref[1] } : {}) };
+      }
+      if (dirname(at) === at) return {};
+    }
+  } catch {
+    return {};
+  }
+}
