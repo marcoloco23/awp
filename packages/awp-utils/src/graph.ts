@@ -330,9 +330,11 @@ export function resolveDependencies(tasks: TaskNode[]): {
       }
       const reason = isSlug
         ? `no task with this slug in project ${project}`
-        : isId
-          ? `no task with this id in project ${project}`
-          : "not a task id (task:<project>/<slug>) or a task slug";
+        : isId && getProjectSlug(dependency) !== project
+          ? `a task in project ${getProjectSlug(dependency)}: the graph covers project ${project} only`
+          : isId
+            ? `no task with this id in project ${project}`
+            : "not a task id (task:<project>/<slug>) or a task slug";
       unresolved.push({ taskId: task.id, dependency, reason });
     }
     return { ...task, blockedBy };

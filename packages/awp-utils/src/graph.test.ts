@@ -170,7 +170,7 @@ describe("blockedBy resolution", () => {
       { taskId: "task:p/b", dependency: "missing", reason: "no task with this slug in project p" },
       { taskId: "task:p/b", dependency: "task:p/gone", reason: "no task with this id in project p" },
       { taskId: "task:p/b", dependency: "p:a", reason: "not a task id (task:<project>/<slug>) or a task slug" },
-      { taskId: "task:p/b", dependency: "task:other/a", reason: "no task with this id in project p" },
+      { taskId: "task:p/b", dependency: "task:other/a", reason: "a task in project other: the graph covers project p only" },
       { taskId: "task:p/b", dependency: "task:p", reason: "not a task id (task:<project>/<slug>) or a task slug" },
       { taskId: "task:p/b", dependency: "", reason: "not a task id (task:<project>/<slug>) or a task slug" },
     ]);
