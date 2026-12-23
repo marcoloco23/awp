@@ -201,7 +201,9 @@ export async function manifestoShowCommand(path: string): Promise<void> {
     );
     console.log(`│  Escalation Threshold:    ${policy.approvals.escalationThreshold}`);
     console.log(`│  Veto Power:              ${policy.approvals.vetoPower ? "yes" : "no"}`);
-    console.log(`│  Max Hops / Fan-Out:      ${policy.propagation.maxHops} / ${policy.propagation.maxFanOutPerWindow}`);
+    console.log(
+      `│  Max Hops / Fan-Out:      ${policy.propagation.maxHops} / ${policy.propagation.maxFanOutPerWindow}`
+    );
     for (const warning of warnings) {
       console.log(`│  [Deprecated]             ${warning}`);
     }

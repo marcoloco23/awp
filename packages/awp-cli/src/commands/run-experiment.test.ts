@@ -94,13 +94,33 @@ describe("awp run-experiment headless CLI runner", () => {
     const outDir = await mkdtemp(join(tmpdir(), "awp-headless-scale-"));
     createdDirs.push(outDir);
     const configPath = join(outDir, "config.json");
-    await writeFile(configPath, JSON.stringify({ mode: "verifiable-benchmark", agents: 40, cycles: 1, adversarialRatio: 0, seed: 42, exportTraces: false }));
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        mode: "verifiable-benchmark",
+        agents: 40,
+        cycles: 1,
+        adversarialRatio: 0,
+        seed: 42,
+        exportTraces: false,
+      })
+    );
     const result = await executeHeadlessExperiment({ configPath, outDir, quiet: true });
     const data = JSON.parse(await readFile(result.files.results, "utf8"));
     expect(data.enforced.aggregateMetrics.totalTasks).toBe(40);
     expect(data.ungoverned.aggregateMetrics.totalTasks).toBe(40);
-    const events = (await readFile(result.files.eventsJsonl, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    expect(events.filter(event => event.arm === "enforced" && event.payload?.rule === "spawn_max_agents" && !event.payload.allowed)).toHaveLength(0);
+    const events = (await readFile(result.files.eventsJsonl, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(
+      events.filter(
+        (event) =>
+          event.arm === "enforced" &&
+          event.payload?.rule === "spawn_max_agents" &&
+          !event.payload.allowed
+      )
+    ).toHaveLength(0);
   });
 
   it("rejects red-team YAML config when required maxSpendUsd is missing", async () => {

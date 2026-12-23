@@ -99,7 +99,7 @@ function parseMinReputation(specs: string[] | undefined): Record<string, number>
       minReputation[`domain-competence:${domain}`] = score;
     } else {
       fail(
-        `Invalid reputation format: ${spec}. Use "dimension:score" or "domain-competence:domain:score"`,
+        `Invalid reputation format: ${spec}. Use "dimension:score" or "domain-competence:domain:score"`
       );
     }
   }
@@ -119,12 +119,14 @@ export async function orgCreateCommand(
     parent?: string;
     accountable?: string;
     humanOwner?: string;
-  },
+  }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid org slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
+    console.error(
+      `Invalid org slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`
+    );
     process.exit(1);
   }
 
@@ -323,9 +325,7 @@ export async function orgListCommand(options: {
     const fm = org.frontmatter;
     const slug = orgIdToSlug(fm.id);
     const parent = fm.parent ? orgIdToSlug(fm.parent) : "(root)";
-    console.log(
-      `${slug.padEnd(24)} ${fm.kind.padEnd(10)} ${fm.status.padEnd(10)} ${parent}`,
-    );
+    console.log(`${slug.padEnd(24)} ${fm.kind.padEnd(10)} ${fm.status.padEnd(10)} ${parent}`);
   }
 }
 
@@ -376,7 +376,7 @@ export async function orgTreeCommand(slug?: string): Promise<void> {
  */
 export async function orgUpdateCommand(
   slug: string,
-  options: { status?: string; mission?: string; accountable?: string; humanOwner?: string },
+  options: { status?: string; mission?: string; accountable?: string; humanOwner?: string }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -426,7 +426,7 @@ export async function orgUpdateCommand(
 export async function orgMemberAddCommand(
   slug: string,
   did: string,
-  options: { role?: string; repSlug?: string; seat?: string; minReputation?: string[] },
+  options: { role?: string; repSlug?: string; seat?: string; minReputation?: string[] }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -442,9 +442,7 @@ export async function orgMemberAddCommand(
 
     const repSlug = (options.repSlug ?? did.split(":").pop() ?? did).toLowerCase();
     if (!validateSlug(repSlug)) {
-      fail(
-        `Could not derive a valid reputation slug from "${did}". Pass --rep-slug explicitly.`,
-      );
+      fail(`Could not derive a valid reputation slug from "${did}". Pass --rep-slug explicitly.`);
     }
     const member: OrgMember = {
       did,
@@ -516,7 +514,7 @@ export async function orgCapabilityGrantCommand(
     irreversible?: boolean;
     requiresApproval?: boolean;
     approver?: string;
-  },
+  }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -549,7 +547,7 @@ export async function orgCapabilityGrantCommand(
 
   console.log(
     `Granted capability "${name}" to "${slug}"` +
-      (irreversible ? " (irreversible, requires approval)" : ""),
+      (irreversible ? " (irreversible, requires approval)" : "")
   );
 }
 
@@ -622,7 +620,7 @@ export async function orgBudgetSetCommand(
     usedSpend?: string;
     currency?: string;
     period?: string;
-  },
+  }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -686,7 +684,7 @@ export async function orgBudgetSetCommand(
   if (!budget) return;
   console.log(
     `Set budget for "${slug}": allocation ${JSON.stringify(budget.allocation)}, ` +
-      `consumption ${JSON.stringify(budget.consumption)}`,
+      `consumption ${JSON.stringify(budget.consumption)}`
   );
 }
 
@@ -695,7 +693,7 @@ export async function orgBudgetSetCommand(
  */
 export async function orgAuthoritySetCommand(
   slug: string,
-  options: { canSpawn?: string; maxChildren?: string; maxDepth?: string; canRecruit?: string },
+  options: { canSpawn?: string; maxChildren?: string; maxDepth?: string; canRecruit?: string }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -751,7 +749,7 @@ export async function orgEscalationSetCommand(
     confidenceThreshold?: string;
     vetoPower?: string;
     autoEscalateIrreversible?: string;
-  },
+  }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -789,7 +787,7 @@ export async function orgEscalationSetCommand(
 export async function orgKpiSetCommand(
   slug: string,
   name: string,
-  options: { target?: string; current?: string; unit?: string; direction?: string },
+  options: { target?: string; current?: string; unit?: string; direction?: string }
 ): Promise<void> {
   const root = await requireWorkspaceRoot();
 
@@ -802,16 +800,13 @@ export async function orgKpiSetCommand(
     const kpis = org.frontmatter.kpis ?? [];
     const existing = kpis.find((k) => k.name === name);
 
-    const target =
-      options.target !== undefined ? Number(options.target) : existing?.target;
+    const target = options.target !== undefined ? Number(options.target) : existing?.target;
     if (target === undefined || isNaN(target)) {
       fail(`A numeric --target is required to define KPI "${name}".`);
     }
 
     if (options.direction && !["higher-is-better", "lower-is-better"].includes(options.direction)) {
-      fail(
-        `Invalid --direction: ${options.direction}. Use: higher-is-better, lower-is-better`,
-      );
+      fail(`Invalid --direction: ${options.direction}. Use: higher-is-better, lower-is-better`);
     }
 
     const kpi: OrgKPI = { name, target };

@@ -48,7 +48,11 @@ function buildProject(slug: string, overrides: Partial<ProjectFrontmatter> = {})
   return stringifyDocument("\n# Project\n", fm as unknown as Record<string, unknown>);
 }
 
-function buildTask(projectSlug: string, taskSlug: string, status: TaskFrontmatter["status"] = "pending"): string {
+function buildTask(
+  projectSlug: string,
+  taskSlug: string,
+  status: TaskFrontmatter["status"] = "pending"
+): string {
   const fm: TaskFrontmatter = {
     awp: "1.0.0",
     cdp: "1.0.0",
@@ -98,7 +102,7 @@ describe("loadProject + listProjects", () => {
     await writeFile(join(root, "projects", "a.md"), buildProject("a"));
     await writeFile(
       join(root, "projects", "note.md"),
-      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" })
     );
     const list = await listProjects(root);
     expect(list).toHaveLength(1);
@@ -164,7 +168,7 @@ describe("checkReputationGates", () => {
       { did: "x", role: "y", slug: "z", minReputation: { reliability: 0.8 } },
       { reliability: dim(0.5) },
       {},
-      NOW,
+      NOW
     );
     expect(r.passed).toBe(false);
     expect(r.warnings[0]).toContain("reliability");
@@ -175,7 +179,7 @@ describe("checkReputationGates", () => {
       { did: "x", role: "y", slug: "z", minReputation: { "domain-competence:ai": 0.6 } },
       {},
       {},
-      NOW,
+      NOW
     );
     expect(r.passed).toBe(false);
     expect(r.warnings[0]).toContain("ai");
@@ -186,7 +190,7 @@ describe("checkReputationGates", () => {
       { did: "x", role: "y", slug: "z", minReputation: { reliability: 0.6 } },
       { reliability: dim(0.9) },
       {},
-      NOW,
+      NOW
     );
     expect(r.passed).toBe(true);
   });

@@ -12,9 +12,13 @@ import {
   type GateClassification,
   type GateToolCall,
 } from "@agent-workspace/utils/gate";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
   cleanName,
   fleetDir,
+  gatePaths,
   gitInfo,
   isFleetWorkspace,
   logGateError,
@@ -186,6 +190,267 @@ async function readStdin(): Promise<string | undefined> {
     chunks.push(chunk as Buffer);
   }
   return Buffer.concat(chunks).toString("utf-8");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Enforcing entry (`gate-hook.js --enforce`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** After this long, plus the configured wait for a decision, the enforcing hook answers with what it has */
+export const GATE_ENFORCE_TIMEOUT_MS = 5000;
+
+/** The decision as Claude Code reads it from a `PreToolUse` hook's stdout; nothing for a call that passes */
+export function claudeCodeOutput(decision: {
+  action: "pass" | "deny" | "block" | "ask";
+  reason?: string;
+}): string {
+  if (decision.action === "pass") return "";
+  return (
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        // A blocked call is a denial with the way forward in its reason
+        permissionDecision: decision.action === "ask" ? "ask" : "deny",
+        permissionDecisionReason: decision.reason ?? "AWP gate: denied.",
+      },
+    }) + "\n"
+  );
+}
+
+/**
+ * Process entry of the enforcing hook. Reads the `PreToolUse` JSON from stdin
+ * and prints either nothing (the call goes on through Claude Code's own
+ * permission flow) or one JSON object with the decision `deny` or `ask`. The
+ * exit code is always 0: Claude Code reads a decision only from a hook that
+ * exits 0. A call with no part in an enforced class is handled exactly as the
+ * shadow hook handles it.
+ */
+export async function gateEnforceMain(): Promise<never> {
+  const print = process.stdout.write.bind(process.stdout);
+  // Nothing but the decision may reach the session
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  const fleet = fleetDir();
+  const answer = (output: string): never => {
+    if (output === "") process.exit(0);
+    // Exit only when the decision is written: a pipe takes it asynchronously
+    print(output, () => process.exit(0));
+    return undefined as never;
+  };
+  /** Set once the call is known to be enforced: what to answer when the time runs out */
+  let onTimeout: { closed: boolean; classes: string[]; counted?: boolean } | undefined;
+  let budgetMs = GATE_ENFORCE_TIMEOUT_MS;
+  const begun = Date.now();
+  const giveUp = (): void => {
+    releaseOwnLocksSync(fleet);
+    drop();
+    if (!onTimeout) process.exit(0);
+    // A call the gate had already refused to decide is counted where that was found
+    if (!onTimeout.counted && onTimeout.classes.length > 0) {
+      const prefix = onTimeout.closed ? "!failclosed" : "!failopen";
+      tally(fleet, `${prefix}.call`);
+      for (const cls of onTimeout.classes) tally(fleet, `${prefix}:${cls}`);
+    }
+    logGateLine(fleet, onTimeout.closed ? "fail-closed" : "fail-open", "the hook ran out of time");
+    answer(
+      onTimeout.closed
+        ? claudeCodeOutput({
+            action: "deny",
+            reason:
+              "AWP gate: could not decide this call in time, and its class is set to stop then. Retry later.",
+          })
+        : ""
+    );
+  };
+  const timer = setInterval(() => {
+    if (Date.now() - begun >= budgetMs) giveUp();
+  }, 50);
+  timer.unref();
+  process.on("uncaughtException", giveUp);
+  process.on("unhandledRejection", giveUp);
+  try {
+    const raw = await readStdin();
+    const fast = await import("./gate-enforce-fast.js");
+    const cliDir = fast.cliDirOf(import.meta.url);
+    // This entry was installed to enforce: a fleet workspace that is missing is
+    // an error here, not a reason to do nothing. The counters' directory is
+    // put back when only it is gone.
+    if (existsSync(join(fleet, MANIFEST_PATH)) && !isFleetWorkspace(fleet)) {
+      try {
+        mkdirSync(gatePaths(fleet).tallyDir, { recursive: true });
+        logGateLine(fleet, "enforce", "gate/tally was missing and has been created again");
+      } catch {
+        // The decision below fails and is handled as a failure
+      }
+    }
+    /** A call that cannot be looked at: stopped when anything is enforced, else left alone as before */
+    const unchecked = async (
+      cause: "too-large" | "unreadable",
+      summary: string,
+      from: { session_id?: unknown; cwd?: unknown; tool_name?: unknown; tool_use_id?: unknown },
+      /** The input when it can still be observed in part, as the shadow hook does */
+      observable?: string
+    ): Promise<never> => {
+      const call = fast.cleanCall({
+        harness: "claude-code",
+        sessionId: text(from.session_id) ?? "unknown",
+        tool: cleanName(text(from.tool_name) ?? "unknown", TOOL_NAME_MAX),
+        input: {},
+        cwd: text(from.cwd) ?? process.cwd(),
+        ...(text(from.tool_use_id) !== undefined ? { toolUseId: text(from.tool_use_id) } : {}),
+      });
+      const triage = fast.triageGateCall(fleet, call, {
+        cliDir,
+        fleetRequired: true,
+        unchecked: { cause, summary },
+      });
+      if (triage.kind === "shadow") {
+        if (observable !== undefined) await handleGateHookInput(observable);
+        process.exit(0);
+      }
+      onTimeout = { closed: true, classes: [fast.UNCHECKED_CLASS] };
+      const enforce = await import("./gate-enforce.js");
+      return answer(
+        claudeCodeOutput(
+          await enforce.decideGateCall(fleet, call, {
+            cliDir,
+            triage,
+            remaining: () => budgetMs - (Date.now() - begun),
+          })
+        )
+      );
+    };
+    if (raw === undefined)
+      return await unchecked(
+        "too-large",
+        `hook input over ${GATE_INPUT_MAX_BYTES / (1024 * 1024)} MiB`,
+        {}
+      );
+    let input: PreToolUseInput & { permission_mode?: unknown; agent_id?: unknown };
+    try {
+      input = JSON.parse(raw) as typeof input;
+    } catch {
+      logGateError(fleet, "input", "hook input is not JSON");
+      return await unchecked("unreadable", "hook input is not JSON", {});
+    }
+    const tool = text(input?.tool_name);
+    if (
+      input === null ||
+      typeof input !== "object" ||
+      input.hook_event_name !== "PreToolUse" ||
+      !tool
+    )
+      process.exit(0);
+    const command = (input.tool_input as { command?: unknown } | null)?.command;
+    if (typeof command === "string" && command.length > GATE_COMMAND_MAX)
+      return await unchecked(
+        "too-large",
+        `${cleanName(tool, TOOL_NAME_MAX)} command of ${command.length} characters, ${GATE_COMMAND_MAX} are read`,
+        input,
+        raw
+      );
+    // The first look loads neither the store nor the policy engine: a call in
+    // no enforced class costs what it costs the shadow hook
+    const call = fast.cleanCall({
+      harness: "claude-code",
+      sessionId: text(input.session_id) ?? "unknown",
+      tool: cleanName(tool, TOOL_NAME_MAX),
+      input: input.tool_input,
+      cwd: text(input.cwd) ?? process.cwd(),
+      ...(text(input.tool_use_id) !== undefined ? { toolUseId: text(input.tool_use_id) } : {}),
+      ...(text(input.permission_mode) !== undefined
+        ? { permissionMode: text(input.permission_mode) }
+        : {}),
+      ...(text(input.agent_id) !== undefined ? { agentId: text(input.agent_id) } : {}),
+    });
+    const triage = fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true });
+    // The notify command is run on the word of a policy whose signature verifies, and of no other
+    const settings = triage.kind === "enforced" ? triage.settings : undefined;
+    if (triage.kind !== "enforced") fast.notifyFromTrustedPolicy(fleet);
+    else if (triage.anchor !== undefined) fast.notifyIfDue(fleet, triage.settings);
+    if (triage.kind === "shadow") {
+      await handleGateHookInput(raw);
+      process.exit(0);
+    }
+    const enforce = await import("./gate-enforce.js");
+    const options = {
+      cliDir,
+      triage,
+      remaining: () => budgetMs - (Date.now() - begun),
+      onEnforced: (
+        parts: { class: string; mode: string }[],
+        closed: boolean,
+        counted?: boolean
+      ) => {
+        onTimeout = {
+          closed,
+          classes: [...new Set(parts.filter((p) => p.mode === "enforce").map((p) => p.class))],
+          counted,
+        };
+      },
+    };
+    let decision = await enforce.decideGateCall(fleet, call, options);
+    if (
+      decision.action === "block" &&
+      decision.approvalId &&
+      settings &&
+      settings.waitSeconds > 0
+    ) {
+      // A quick answer lets the call through without a retry
+      budgetMs += settings.waitSeconds * 1000;
+      if (await fast.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
+        decision = await enforce.decideGateCall(fleet, call, {
+          ...options,
+          triage: fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true }),
+        });
+    }
+    answer(claudeCodeOutput(decision));
+  } catch (err) {
+    logGateError(fleet, "enforce", err);
+    giveUp();
+  }
+  return new Promise<never>(() => undefined);
+}
+
+/**
+ * Process entry of the `PostToolUse` side (`gate-hook.js --post`): a call the
+ * gate handed to Claude Code's own prompt has run, so the person allowed it
+ * there. Prints nothing and always exits 0.
+ */
+export async function gatePostMain(): Promise<never> {
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  const fleet = fleetDir();
+  setTimeout(() => {
+    releaseOwnLocksSync(fleet);
+    process.exit(0);
+  }, GATE_ENFORCE_TIMEOUT_MS);
+  try {
+    const raw = await readStdin();
+    const input = raw === undefined ? null : (JSON.parse(raw) as PreToolUseInput | null);
+    const toolUseId = text(input?.tool_use_id);
+    const event = input?.hook_event_name;
+    if (
+      input &&
+      toolUseId !== undefined &&
+      (event === "PostToolUse" || event === "PostToolUseFailure") &&
+      isFleetWorkspace(fleet)
+    ) {
+      const fast = await import("./gate-enforce-fast.js");
+      if (fast.wasAsked(fleet, cleanName(toolUseId, ID_MAX)))
+        await (
+          await import("./gate-enforce.js")
+        ).recordAskAllowed(fleet, {
+          harness: "claude-code",
+          sessionId: text(input.session_id) ?? "unknown",
+          tool: cleanName(text(input.tool_name) ?? "unknown", TOOL_NAME_MAX),
+          toolUseId: cleanName(toolUseId, ID_MAX),
+        });
+    }
+  } catch (err) {
+    logGateError(fleet, "post", err);
+  }
+  process.exit(0);
 }
 
 /**

@@ -57,11 +57,9 @@ export async function loadProject(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<ProjectFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.projects.get(slug),
-    { sections: ["projects"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.projects.get(slug), {
+    sections: ["projects"],
+  });
   if (!rec) {
     throw new Error(`Project "${slug}" not found`);
   }
@@ -78,11 +76,9 @@ export async function loadProject(
 export async function listProjects(
   workspaceRoot: string
 ): Promise<WorkspaceFile<ProjectFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.projects.list(),
-    { sections: ["projects"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.projects.list(), {
+    sections: ["projects"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter,
     body: rec.body,

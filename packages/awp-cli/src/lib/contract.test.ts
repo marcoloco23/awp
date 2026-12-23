@@ -18,7 +18,10 @@ async function makeWorkspace(): Promise<string> {
   return dir;
 }
 
-function buildContract(slug: string, overrides: Partial<DelegationContractFrontmatter> = {}): string {
+function buildContract(
+  slug: string,
+  overrides: Partial<DelegationContractFrontmatter> = {}
+): string {
   const now = new Date().toISOString();
   const fm: DelegationContractFrontmatter = {
     awp: "1.0.0",
@@ -96,7 +99,7 @@ describe("listContracts", () => {
     // Non-contract file should be skipped
     await writeFile(
       join(root, "contracts", "note.md"),
-      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" })
     );
     const list = await listContracts(root);
     expect(list.map((c) => c.frontmatter.id).sort()).toEqual(["contract:a", "contract:b"]);
@@ -116,7 +119,7 @@ describe("evaluateContract", () => {
       c,
       { accuracy: 0.9, clarity: 0.5 },
       "did:awp:eval",
-      new Date("2026-05-12T00:00:00Z"),
+      new Date("2026-05-12T00:00:00Z")
     );
     // 0.6*0.9 + 0.4*0.5 = 0.74
     expect(result.weightedScore).toBe(0.74);

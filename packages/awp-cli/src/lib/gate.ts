@@ -604,17 +604,50 @@ const shellQuote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
  * switch without a build or a change of the node version, the session must not
  * see a failing hook on every tool call. With `async` Claude Code starts the
  * hook and does not wait for it.
+ *
+ * With `enforce` the handler is the synchronous hook that can stop a call: its
+ * output reaches Claude Code, and when node or the entry is missing the
+ * command fails, which Claude Code shows as a failed hook on every tool call
+ * instead of running unguarded without a word. With `strict` Claude Code
+ * blocks the tool call when the hook fails or times out (`onFailure`, Claude
+ * Code 2.1.295 or later).
  */
 export function gateHookHandler(
   node: string,
   entry: string,
-  options: { sync?: boolean } = {}
+  options: { sync?: boolean; enforce?: boolean; strict?: boolean } = {}
 ): Record<string, unknown> {
+  if (options.enforce)
+    return {
+      type: "command",
+      command: `${shellQuote(node)} ${shellQuote(entry)} --enforce 2>/dev/null ${GATE_HOOK_MARK}`,
+      timeout: GATE_ENFORCE_HANDLER_TIMEOUT_S,
+      ...(options.strict ? { onFailure: "block" } : {}),
+    };
   return {
     type: "command",
     command: `[ -x ${shellQuote(node)} ] && [ -f ${shellQuote(entry)} ] && ${shellQuote(node)} ${shellQuote(entry)} >/dev/null 2>&1 || : ${GATE_HOOK_MARK}`,
     timeout: 5,
     ...(options.sync ? {} : { async: true }),
+  };
+}
+
+/** The `timeout` of the enforcing handler, in seconds: above the longest run of the hook (see `gate-hook.ts`) */
+export const GATE_ENFORCE_HANDLER_TIMEOUT_S = 60;
+
+/** Events after a tool call, which tell the gate that a call it handed to Claude Code's prompt ran */
+export const GATE_POST_EVENTS = ["PostToolUse", "PostToolUseFailure"] as const;
+
+/**
+ * The handler of the events after a tool call, installed next to the enforcing
+ * hook. It runs in the background, prints nothing and always exits 0.
+ */
+export function gatePostHandler(node: string, entry: string): Record<string, unknown> {
+  return {
+    type: "command",
+    command: `[ -x ${shellQuote(node)} ] && [ -f ${shellQuote(entry)} ] && ${shellQuote(node)} ${shellQuote(entry)} --post >/dev/null 2>&1 || : ${GATE_HOOK_MARK}`,
+    timeout: 10,
+    async: true,
   };
 }
 
@@ -726,4 +759,66 @@ export function removeGateHook(settings: unknown): unknown {
   const hooks = rest.length > 0 ? { ...(base.hooks as Json), PreToolUse: rest } : otherEvents;
   const { hooks: _hooks, ...otherSettings } = base;
   return Object.keys(hooks).length > 0 ? { ...base, hooks } : otherSettings;
+}
+
+/** The groups of one hook event; throws when the shape is not what Claude Code documents */
+function eventGroups(settings: unknown, event: string): unknown[] {
+  if (!isObject(settings)) throw new Error("the settings file is not a JSON object");
+  if (settings.hooks === undefined) return [];
+  if (!isObject(settings.hooks)) throw new Error('"hooks" is not an object');
+  const groups = settings.hooks[event];
+  if (groups === undefined) return [];
+  if (!Array.isArray(groups)) throw new Error(`"hooks.${event}" is not a list`);
+  return groups;
+}
+
+/**
+ * How the gate's `PreToolUse` handler in the settings runs: `enforce` (it can
+ * stop a call), `sync` (Claude Code waits for it, it never stops a call) or
+ * `async`. Undefined when it is not installed.
+ */
+export function gateHookKind(settings: unknown): "enforce" | "sync" | "async" | undefined {
+  let groups: unknown[];
+  try {
+    groups = preToolUseGroups(settings);
+  } catch {
+    return undefined;
+  }
+  for (const group of groups) {
+    if (!isObject(group) || !Array.isArray(group.hooks)) continue;
+    const handler = group.hooks.find(isGateHandler) as Json | undefined;
+    if (!handler) continue;
+    if (/ --enforce\b/.test(String(handler.command)) && handler.async !== true) return "enforce";
+    return handler.async === true ? "async" : "sync";
+  }
+  return undefined;
+}
+
+/**
+ * Add the gate's handler of the events after a tool call, or remove it with
+ * `handler` undefined. Everything else is kept. Returns the same object when
+ * nothing has to change.
+ */
+export function setGatePostHooks(
+  settings: unknown,
+  handler: Record<string, unknown> | undefined
+): unknown {
+  let next = settings;
+  for (const event of GATE_POST_EVENTS) {
+    const groups = eventGroups(next, event);
+    const wanted = handler ? { matcher: "*", hooks: [handler] } : undefined;
+    const has = groups.some(
+      (g) => isObject(g) && Array.isArray(g.hooks) && g.hooks.some(isGateHandler)
+    );
+    if (wanted ? groups.some((g) => JSON.stringify(g) === JSON.stringify(wanted)) : !has) continue;
+    const base = next as Json;
+    const rest = withoutGateHook(groups);
+    const list = wanted ? [...rest, wanted] : rest;
+    const { [event]: _removed, ...otherEvents } = (base.hooks ?? {}) as Json;
+    const hooks =
+      list.length > 0 ? { ...(base.hooks as Json | undefined), [event]: list } : otherEvents;
+    const { hooks: _hooks, ...otherSettings } = base;
+    next = Object.keys(hooks).length > 0 ? { ...base, hooks } : otherSettings;
+  }
+  return next;
 }

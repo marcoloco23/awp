@@ -4,7 +4,7 @@
 
 - [Workspace setup](QUICKSTART.md) covers the CLI, validation and dashboard.
 - [Harness integration](HARNESS.md) explains how a runtime uses workspace state.
-- [Shadow gate](GATE.md) records what the policy engine would decide for the tool calls of Claude Code sessions.
+- [Gate](GATE.md) records what the policy engine would decide for the tool calls of Claude Code sessions, and can stop a risky call until a person approves it.
 - [Evidence aggregation](../packages/awp-utils/README.md#deterministic-evidence) covers source identity, clocks and abstention.
 
 ## Fleet research

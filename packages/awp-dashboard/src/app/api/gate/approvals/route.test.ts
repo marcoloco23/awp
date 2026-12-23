@@ -8,7 +8,7 @@ import { PolicyEngine } from "@agent-workspace/agent";
 import { appendWorkspaceEvents, withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
 import { CLI } from "../../../../../scripts/gate-fixture.mjs";
 import { gateApprovals, toGateItem } from "@/lib/gate/approvals";
-import { groupPending } from "@/lib/gate/queue";
+import { groupPending, historyBadge } from "@/lib/gate/queue";
 import { GET, POST } from "./route";
 
 const saved = { fleet: process.env.AWP_FLEET_DIR, url: process.env.AWP_STORE_URL };
@@ -224,6 +224,23 @@ it("answers 503 with a plain reason while the ledger's last line is cut off, and
   expect((await gateApprovals(fleet).list().catch(() => [{ status: "pending" }]))[0].status).toBe("pending");
   writeFileSync(file, whole);
   expect((await decide({ approvalId: "approval:torn", status: "approved" })).status).toBe(200);
+});
+
+it("does not show an approval that was taken back or ran out unused as one that ran", () => {
+  const closed = (consumedBy: string) =>
+    historyBadge(
+      toGateItem(
+        gateRecord("approval:x", { status: "consumed", consumedBy, consumedAt: new Date().toISOString() } as Partial<ApprovalRecord>)
+      )
+    );
+  expect(closed("system:gate:revoked")).toEqual({ label: "revoked", variant: "muted" });
+  expect(closed("system:gate:expired-unused")).toEqual({ label: "expired", variant: "muted" });
+  expect(closed("session:claude-code:abc")).toEqual({ label: "consumed", variant: "success" });
+  expect(historyBadge(toGateItem(gateRecord("approval:y", { status: "denied" })))).toEqual({ label: "denied", variant: "danger" });
+  expect(historyBadge(toGateItem(gateRecord("approval:z", { expiresAt: "2020-01-01T00:00:00Z" })))).toEqual({
+    label: "expired",
+    variant: "muted",
+  });
 });
 
 it("shows a pending request past its expiry as expired", () => {

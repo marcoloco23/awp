@@ -94,11 +94,9 @@ export async function memorySearchCommand(
   const { from, to, tag, fuzzy = false, limit } = options;
   const maxResults = limit ? parseInt(limit, 10) : undefined;
 
-  const docs = await withWorkspaceStore(
-    root,
-    (store) => store.documents.list(`${MEMORY_DIR}/`),
-    { sections: ["memory"] }
-  );
+  const docs = await withWorkspaceStore(root, (store) => store.documents.list(`${MEMORY_DIR}/`), {
+    sections: ["memory"],
+  });
 
   if (docs.length === 0) {
     console.log("No memory directory found.");

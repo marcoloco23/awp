@@ -36,11 +36,9 @@ export async function loadProfile(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<ReputationProfileFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.reputation.get(slug),
-    { sections: ["reputation"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.reputation.get(slug), {
+    sections: ["reputation"],
+  });
   if (!rec) {
     throw new Error(`Reputation profile "${slug}" not found`);
   }
@@ -57,11 +55,9 @@ export async function loadProfile(
 export async function listProfiles(
   workspaceRoot: string
 ): Promise<WorkspaceFile<ReputationProfileFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.reputation.list(),
-    { sections: ["reputation"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.reputation.list(), {
+    sections: ["reputation"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter,
     body: rec.body,

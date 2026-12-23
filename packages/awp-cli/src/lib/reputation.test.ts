@@ -197,7 +197,7 @@ describe("loadProfile + listProfiles", () => {
     await writeFile(join(root, "reputation", "alice.md"), buildProfile("alice"));
     await writeFile(
       join(root, "reputation", "note.md"),
-      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" })
     );
     await writeFile(join(root, "reputation", "broken.md"), "not yaml ---\n");
     const list = await listProfiles(root);

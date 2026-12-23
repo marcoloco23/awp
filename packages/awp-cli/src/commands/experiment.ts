@@ -150,8 +150,7 @@ export async function experimentRunCommand(options: {
 
     // Report exact USD spend from provider usage fields when available
     const cost =
-      result.aggregateMetrics.totalCostUsd !== undefined &&
-      result.aggregateMetrics.totalCostUsd > 0
+      result.aggregateMetrics.totalCostUsd !== undefined && result.aggregateMetrics.totalCostUsd > 0
         ? result.aggregateMetrics.totalCostUsd
         : estimateCost(model, {
             inputTokens: result.aggregateMetrics.totalInputTokens ?? 0,
@@ -529,8 +528,12 @@ export async function experimentCompareCommand(
       }
 
       console.log();
-      console.log(`  Significant differences: ${comparison.summary.significantDifferences}/${comparison.summary.totalMetrics}`);
-      console.log(`  Wins — A: ${comparison.summary.winCount.A}  B: ${comparison.summary.winCount.B}`);
+      console.log(
+        `  Significant differences: ${comparison.summary.significantDifferences}/${comparison.summary.totalMetrics}`
+      );
+      console.log(
+        `  Wins — A: ${comparison.summary.winCount.A}  B: ${comparison.summary.winCount.B}`
+      );
 
       if (comparison.summary.winner !== "tie") {
         console.log(`  Overall winner: ${comparison.summary.winner}`);

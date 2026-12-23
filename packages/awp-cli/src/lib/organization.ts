@@ -21,11 +21,9 @@ export async function loadOrganization(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<OrganizationFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.orgs.get(slug),
-    { sections: ["orgs"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.orgs.get(slug), {
+    sections: ["orgs"],
+  });
   if (!rec) {
     throw new Error(`Organization "${slug}" not found`);
   }
@@ -40,11 +38,9 @@ export async function loadOrganization(
 export async function listOrganizations(
   workspaceRoot: string
 ): Promise<WorkspaceFile<OrganizationFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.orgs.list(),
-    { sections: ["orgs"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.orgs.list(), {
+    sections: ["orgs"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter,
     body: rec.body,

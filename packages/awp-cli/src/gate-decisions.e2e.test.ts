@@ -68,7 +68,8 @@ it(`records each of ${OBSERVATIONS} observations once while ${DECISIONS} decisio
     HOME: join(base, "home"),
     TMPDIR: join(base, "tmp"),
   };
-  for (const dir of [join(project, ".git"), env.HOME, env.TMPDIR]) await mkdir(dir, { recursive: true });
+  for (const dir of [join(project, ".git"), env.HOME, env.TMPDIR])
+    await mkdir(dir, { recursive: true });
   await writeFile(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
   const init = await runCli(["gate", "init"], base, env);
   expect(init.code, init.stderr).toBe(0);
@@ -94,12 +95,20 @@ it(`records each of ${OBSERVATIONS} observations once while ${DECISIONS} decisio
     },
     { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
   );
-  const payload = { tool: "Bash", class: "push-merge-main", summary: "git push origin main".padEnd(200, ".") };
+  const payload = {
+    tool: "Bash",
+    class: "push-merge-main",
+    summary: "git push origin main".padEnd(200, "."),
+  };
   for (let done = 0; done < LOG_EVENTS; done += 5000) {
     const n = Math.min(5000, LOG_EVENTS - done);
     await appendWorkspaceEvents(
       fleet,
-      Array.from({ length: n }, () => ({ type: "EARLIER_EVENT", actorDid: "did:awp:earlier", payload }))
+      Array.from({ length: n }, () => ({
+        type: "EARLIER_EVENT",
+        actorDid: "did:awp:earlier",
+        payload,
+      }))
     );
   }
 
@@ -150,9 +159,10 @@ it(`records each of ${OBSERVATIONS} observations once while ${DECISIONS} decisio
   expect((await stat(logPath)).ino).toBe(ino);
   expect((await readFile(logPath)).subarray(0, logBefore.length).equals(logBefore)).toBe(true);
   expect(held).toHaveLength(DECISIONS);
-  expect(Math.max(...held), `lock held for ${held.map((ms) => Math.round(ms)).join(", ")} ms`).toBeLessThan(
-    MAX_HOLD_MS
-  );
+  expect(
+    Math.max(...held),
+    `lock held for ${held.map((ms) => Math.round(ms)).join(", ")} ms`
+  ).toBeLessThan(MAX_HOLD_MS);
 
   const tallyDir = join(fleet, "gate", "tally");
   const tallied: string[] = [];

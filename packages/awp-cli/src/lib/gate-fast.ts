@@ -189,3 +189,57 @@ export function gitInfo(dir: string): { branch?: string; repo?: string } {
     return {};
   }
 }
+
+/** `host/path` with the host in lower case: a host name reads the same in any case, a path does not */
+export const lowerHost = (url: string): string =>
+  url.replace(/^[^/]+/, (host) => host.toLowerCase());
+
+/**
+ * What identifies the repository that contains `dir`, for an approval: the URL
+ * of its `origin` remote without scheme, user part and `.git` (so two clones
+ * and two worktrees of one repository are the same), or the path of the
+ * checkout when it has no origin. For a directory outside any repository, the
+ * directory itself.
+ */
+export function repoIdentity(dir: string): string {
+  try {
+    for (let at = resolve(dir); ; at = dirname(at)) {
+      const dotGit = join(at, ".git");
+      if (existsSync(dotGit)) {
+        let gitDir = dotGit;
+        let top = at;
+        if (statSync(dotGit).isFile()) {
+          const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf-8"));
+          if (!pointer) return `path:${at}`;
+          gitDir = isAbsolute(pointer[1]) ? pointer[1] : resolve(at, pointer[1]);
+          try {
+            // A linked worktree keeps its configuration in the main git directory
+            const common = readFileSync(join(gitDir, "commondir"), "utf-8").trim();
+            gitDir = isAbsolute(common) ? common : resolve(gitDir, common);
+            top = dirname(gitDir);
+          } catch {
+            // A submodule: its own git directory
+          }
+        }
+        let config = "";
+        try {
+          config = readFileSync(join(gitDir, "config"), "utf-8");
+        } catch {
+          // No configuration
+        }
+        const origin = /\[remote\s+"origin"\][^[]*?^\s*url\s*=\s*(\S+)\s*$/m.exec(config)?.[1];
+        if (origin === undefined) return `path:${top}`;
+        const url = origin
+          .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+          .replace(/^[^@/]*@/, "")
+          .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
+          .replace(/\.git\/?$/, "")
+          .replace(/\/+$/, "");
+        return `git:${lowerHost(url)}`;
+      }
+      if (dirname(at) === at) return `dir:${resolve(dir)}`;
+    }
+  } catch {
+    return `dir:${resolve(dir)}`;
+  }
+}

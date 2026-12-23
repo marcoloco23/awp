@@ -44,7 +44,9 @@ export async function taskCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(taskSlug)) {
-    console.error(`Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
+    console.error(
+      `Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`
+    );
     process.exit(1);
   }
 

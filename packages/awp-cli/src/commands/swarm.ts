@@ -9,13 +9,7 @@ import {
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import { listProfiles } from "../lib/reputation.js";
-import {
-  validateSlug,
-  slugToSwarmPath,
-  loadSwarm,
-  listSwarms,
-  putSwarm,
-} from "../lib/swarm.js";
+import { validateSlug, slugToSwarmPath, loadSwarm, listSwarms, putSwarm } from "../lib/swarm.js";
 import { access } from "node:fs/promises";
 
 async function fileExists(path: string): Promise<boolean> {
@@ -43,7 +37,9 @@ export async function swarmCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid swarm slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
+    console.error(
+      `Invalid swarm slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`
+    );
     process.exit(1);
   }
 

@@ -9,7 +9,7 @@ async function makeWorkspace(): Promise<string> {
   await mkdir(join(dir, ".awp"), { recursive: true });
   await writeFile(
     join(dir, ".awp", "workspace.json"),
-    JSON.stringify({ awp: "1.0.0", name: "t", id: "urn:awp:workspace:t" }),
+    JSON.stringify({ awp: "1.0.0", name: "t", id: "urn:awp:workspace:t" })
   );
   return dir;
 }
@@ -84,9 +84,7 @@ describe("mutateWorkspace", () => {
   /** Files under the workspace, without workspace.json: what a session wrote or left behind. */
   async function written(): Promise<string[]> {
     const files = await readdir(root, { recursive: true, withFileTypes: true });
-    return files
-      .filter((f) => f.isFile() && f.name !== "workspace.json")
-      .map((f) => f.name);
+    return files.filter((f) => f.isFile() && f.name !== "workspace.json").map((f) => f.name);
   }
 
   it("writes what the callback saved and returns its result", async () => {
@@ -99,10 +97,14 @@ describe("mutateWorkspace", () => {
   });
 
   it("skipWrite returns its value, writes nothing and releases the lock", async () => {
-    const result = await mutateWorkspace(root, ["swarms"], async (store): Promise<number | null> => {
-      await store.swarms.upsert(swarm);
-      skipWrite(null);
-    });
+    const result = await mutateWorkspace(
+      root,
+      ["swarms"],
+      async (store): Promise<number | null> => {
+        await store.swarms.upsert(swarm);
+        skipWrite(null);
+      }
+    );
     expect(result).toBeNull();
     expect(await written()).toEqual([]);
   });
@@ -117,7 +119,7 @@ describe("mutateWorkspace", () => {
         mutateWorkspace(root, ["swarms"], async (store) => {
           await store.swarms.upsert(swarm);
           fail("nope");
-        }),
+        })
       ).rejects.toThrow("process.exit called");
       expect(errSpy).toHaveBeenCalledWith("nope");
       expect(exitSpy).toHaveBeenCalledWith(1);
@@ -132,7 +134,7 @@ describe("mutateWorkspace", () => {
     await expect(
       mutateWorkspace(root, ["swarms"], async () => {
         throw new Error("boom");
-      }),
+      })
     ).rejects.toThrow("boom");
     expect(await written()).toEqual([]);
   });
