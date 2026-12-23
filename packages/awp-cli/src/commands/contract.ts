@@ -1,6 +1,7 @@
 import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
 import type { DelegationContractFrontmatter } from "@agent-workspace/core";
 import { listUnloadableFiles, UnreadableFileError } from "@agent-workspace/store";
+import { MAX_SLUG_LENGTH } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail } from "../lib/cli-utils.js";
 import {
   validateSlug,
@@ -31,7 +32,7 @@ export async function contractCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens)`);
+    console.error(`Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
     process.exit(1);
   }
 

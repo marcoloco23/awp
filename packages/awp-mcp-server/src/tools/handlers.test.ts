@@ -257,6 +257,37 @@ describe("artifact tools", () => {
     expect(noSource.isError).toBe(true);
   });
 
+  it("refuses a new slug over 100 characters but keeps updating an existing one", async () => {
+    const { handlers, server } = createFakeServer();
+    registerArtifactTools(server as never);
+    const long = "x".repeat(101);
+
+    const refused = await call(handlers, "awp_artifact_write", {
+      slug: long,
+      title: "Too long",
+      content: "Body.",
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("at most 100 characters");
+    await expect(access(join(WS, "artifacts", `${long}.md`))).rejects.toThrow();
+
+    // A record that already has a longer name (written before the cap) stays writable
+    const legacy = "y".repeat(150);
+    await call(handlers, "awp_artifact_write", { slug: "seed", title: "Seed", content: "Seed." });
+    const seed = await readFile(join(WS, "artifacts", "seed.md"), "utf-8");
+    await writeFile(
+      join(WS, "artifacts", `${legacy}.md`),
+      seed.replace("artifact:seed", `artifact:${legacy}`)
+    );
+    const updated = await call(handlers, "awp_artifact_write", {
+      slug: legacy,
+      title: "Legacy",
+      content: "Updated.",
+    });
+    expect(updated.isError).toBe(false);
+    expect(await readFile(join(WS, "artifacts", `${legacy}.md`), "utf-8")).toContain("Updated.");
+  });
+
   it("write + list + read + search round-trip", async () => {
     const { handlers, server } = createFakeServer();
     registerArtifactTools(server as never);

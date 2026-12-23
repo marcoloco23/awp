@@ -8,6 +8,7 @@
 // Validation utilities
 export {
   validateSlug,
+  MAX_SLUG_LENGTH,
   sanitizeSlug,
   assertSlug,
   assertPathSegment,

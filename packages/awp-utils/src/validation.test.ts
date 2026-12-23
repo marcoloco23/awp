@@ -102,10 +102,17 @@ describe("sanitizeSlug", () => {
 });
 
 describe("assertSlug", () => {
-  it("accepts exactly the schema slug pattern, with no length cap", () => {
-    for (const slug of ["a", "0", "my-slug", "a--b", "trailing-", "x".repeat(150)]) {
+  it("accepts exactly the schema slug pattern, up to 100 characters", () => {
+    for (const slug of ["a", "0", "my-slug", "a--b", "trailing-", "x".repeat(100)]) {
       expect(() => assertSlug(slug)).not.toThrow();
     }
+  });
+  it("rejects a slug longer than 100 characters, and validateSlug agrees", () => {
+    expect(() => assertSlug("x".repeat(101), "task slug")).toThrow(
+      /Invalid task slug: "x{101}"\. .*at most 100 characters/
+    );
+    expect(validateSlug("x".repeat(100))).toBe(true);
+    expect(validateSlug("x".repeat(101))).toBe(false);
   });
   it("rejects instead of rewriting, so two inputs can never share a file", () => {
     for (const slug of [" my-slug ", "My-Slug", "../x", "a/b", "a\\b", "..", "", "-x", "a_b", "a.b", "a\n"]) {

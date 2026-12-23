@@ -11,14 +11,7 @@ import {
   type SocietyStore,
 } from "@agent-workspace/store";
 
-const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
-/**
- * Validate a contract slug.
- */
-export function validateSlug(slug: string): boolean {
-  return SLUG_PATTERN.test(slug);
-}
+export { validateSlug } from "@agent-workspace/utils";
 
 /**
  * Get the file path for a contract slug.

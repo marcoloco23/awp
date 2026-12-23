@@ -577,6 +577,28 @@ describe("CLI E2E — project + task", () => {
     expect(graph.code).toBe(0);
   });
 
+  it("create commands refuse a new slug over 100 characters", async () => {
+    await runCli(["init", "."], WS);
+    const long = "x".repeat(101);
+    for (const args of [
+      ["project", "create", long],
+      ["artifact", "create", long],
+      ["contract", "create", long, "--delegate", "did:key:z1", "--delegate-slug", "d", "--description", "x"],
+      ["swarm", "create", long, "--goal", "g"],
+      ["org", "create", long, "--name", "n"],
+    ]) {
+      const r = await runCli(args, WS);
+      expect(r.code, args.join(" ")).toBe(1);
+      expect(r.stderr, args.join(" ")).toMatch(/at most 100 characters/);
+    }
+    await runCli(["project", "create", "p1"], WS);
+    const task = await runCli(["task", "create", "p1", long], WS);
+    expect(task.code).toBe(1);
+    expect(task.stderr).toMatch(/at most 100 characters/);
+    expect(existsSync(join(WS, "projects", `${long}.md`))).toBe(false);
+    expect((await runCli(["project", "create", "x".repeat(100)], WS)).code).toBe(0);
+  });
+
   it("task graph resolves bare blockedBy slugs and reports entries it cannot resolve", async () => {
     await runCli(["project", "create", "p1", "--title", "P1"], WS);
     await runCli(["task", "create", "p1", "a"], WS);

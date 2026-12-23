@@ -5,6 +5,7 @@ import {
   autoRecruitSwarm,
   getSwarmStaffingSummary,
   migrateSwarmGovernanceToOrgEscalation,
+  MAX_SLUG_LENGTH,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import { listProfiles } from "../lib/reputation.js";
@@ -42,7 +43,7 @@ export async function swarmCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid swarm slug: ${slug} (must be lowercase alphanumeric + hyphens)`);
+    console.error(`Invalid swarm slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
     process.exit(1);
   }
 

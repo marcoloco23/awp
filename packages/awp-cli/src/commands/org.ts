@@ -21,6 +21,7 @@ import {
   getOrgSummary,
   getDescendants,
   checkMemberGates,
+  MAX_SLUG_LENGTH,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import { getAgentDid } from "../lib/artifact.js";
@@ -123,7 +124,7 @@ export async function orgCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid org slug: ${slug} (must be lowercase alphanumeric + hyphens)`);
+    console.error(`Invalid org slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
     process.exit(1);
   }
 

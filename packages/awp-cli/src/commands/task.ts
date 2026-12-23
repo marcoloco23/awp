@@ -7,6 +7,7 @@ import {
   normalizeTaskStatus,
   VALID_TASK_STATUSES,
   suggestValidValue,
+  MAX_SLUG_LENGTH,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import {
@@ -43,7 +44,7 @@ export async function taskCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(taskSlug)) {
-    console.error(`Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens)`);
+    console.error(`Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
     process.exit(1);
   }
 
