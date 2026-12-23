@@ -125,6 +125,7 @@ If a hook is stopped in the middle of a write, the last line of the event log is
 - `git push` when the branch's upstream is `main` under another local name. With git's default `push.default` (`simple`) such a push is refused by git; with `push.default=upstream` it would reach main unseen. Pushes through `hub`, `jj` and `git subtree push` are not read either.
 - The base branch of `gh pr merge`: every merge counts.
 - Production named only by a compose file, a docker context, `DOCKER_HOST`, or a database host without "prod" in it. Bare `vercel` (a preview deploy), `vercel rm`, `wrangler d1` and the Atlas CLI.
+- Tools the gate has no rule for, among them `np`, `brew bump-formula-pr`, `promptfoo`, `codex`, and a package started under another name than its command (`npx aws-cdk@2 deploy`).
 - Paid API calls made with a key from the environment by a program whose name does not show it, a model named only in a flag, and SMS, payment or mail sends from libraries (`smtplib`) or CLIs the gate has no rule for (`twilio`, `slack`). A webhook URL held in a variable.
 - MCP tools other than: Slack and email sends, pull request merges and file writes to `main`, and tools named like a purchase. MCP tools that deploy, change a database or charge money are counted as other calls.
 - Sessions in projects where the hook is not installed, or where its entry is gone (see `awp gate status`).
