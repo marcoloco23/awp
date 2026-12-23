@@ -861,6 +861,9 @@ describe("CLI E2E — templates", () => {
       continue;
     }
 
+    // The gate's fleet policy is JSON, not a workspace document: gate.e2e.test.ts checks it
+    if (name === "gate") continue;
+
     for (const file of readdirSync(templateDir)) {
       it(`templates/${name}/${file} is valid`, async () => {
         const path = join(templateDir, file);

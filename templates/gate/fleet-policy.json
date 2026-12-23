@@ -1,0 +1,63 @@
+{
+  "id": "policy:fleet-shadow",
+  "name": "Fleet gate policy (shadow)",
+  "mode": "advisory",
+  "approvals": {
+    "highBlastRadiusArgRules": [
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "push-merge-main/git-push-main",
+        "reason": "Push to the main branch"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "push-merge-main/git-push-force-main",
+        "reason": "Force push to the main branch"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "push-merge-main/gh-pr-merge",
+        "reason": "Merge of a pull request"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classEffect",
+        "match": "cloud-prod/write",
+        "reason": "Write to cloud or production"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "spend-outward/paid-api",
+        "reason": "Paid model or API run"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "spend-outward/purchase",
+        "reason": "Purchase"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "spend-outward/publish",
+        "reason": "Public release or package publish"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "spend-outward/slack-send",
+        "reason": "Slack message sent to other people"
+      },
+      {
+        "toolName": "*",
+        "argPath": "classKind",
+        "match": "spend-outward/email-send",
+        "reason": "Email sent to other people"
+      }
+    ]
+  }
+}
