@@ -541,16 +541,9 @@ export async function decideGateCall(
               spentHow(grant.grantId) === undefined
           )
         );
-        if (scoped.every((g) => g !== undefined)) {
-          const ids = [...new Set(scoped.map((g) => (g?.grant as Grant).grantId))];
-          return finish({ action: "pass", via: "grant", parts, grantId: ids[0] }, [
-            ...enforcedEvents("grant", { grantId: ids[0] }),
-            ...ids.map((grantId) => ({
-              type: GATE_EVENTS.grantUsed,
-              payload: { ...context, grantId, parts: need.map(stripPart) },
-            })),
-          ]);
-        }
+        const grantIds = scoped.every((g) => g !== undefined)
+          ? [...new Set(scoped.map((g) => (g?.grant as Grant).grantId))]
+          : undefined;
 
         const digest = callDigest({
           harness: call.harness,
@@ -570,12 +563,34 @@ export async function decideGateCall(
         cause = "approvals";
         const outcome = await withWorkspaceStore(
           fleet,
-          async (store) => {
+          async (
+            store
+          ): Promise<{
+            record?: ApprovalRecord;
+            own: GateEventInput[];
+            consumed: boolean;
+            ignored: number;
+            refused: boolean;
+            granted: boolean;
+          }> => {
             const own: GateEventInput[] = await sweepExpired(fleet, store, now);
             const mine = (await store.approvals.list({ actorDid })).filter(
               (r) => isGateApproval(r) && argsOf(r).digest === digest
             );
-            // An approved request for exactly this call by this session, with the approver's signature
+            // A person said no: that holds for this call by this session for a while,
+            // also against a grant that would cover it
+            const refused = mine
+              .filter(
+                (r) =>
+                  r.status === "denied" &&
+                  r.decidedAt !== undefined &&
+                  now.getTime() - Date.parse(r.decidedAt) < settings.deniedTtlMinutes * 60_000
+              )
+              .sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)))[0];
+            if (grantIds !== undefined && refused === undefined)
+              return { own, consumed: false, ignored: 0, refused: false, granted: true };
+            // An approved request for exactly this call by this session, with the approver's
+            // signature; given after a denial, it lets this one call through
             let ignored = 0;
             for (const record of mine.filter((r) => r.status === "approved")) {
               const grant = grantFor(fleet, record);
@@ -613,21 +628,19 @@ export async function decideGateCall(
                   decidedBy: record.decisionBy,
                 },
               });
-              return { record, own, consumed: true, ignored, refused: false };
+              return { record, own, consumed: true, ignored, refused: false, granted: false };
             }
 
-            // A person said no: that holds for this call by this session for a while
-            const refused = mine
-              .filter(
-                (r) =>
-                  r.status === "denied" &&
-                  r.decidedAt !== undefined &&
-                  now.getTime() - Date.parse(r.decidedAt) < settings.deniedTtlMinutes * 60_000
-              )
-              .sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)))[0];
             if (refused) {
               await writePendingIndex(fleet, store);
-              return { record: refused, own, consumed: false, ignored, refused: true };
+              return {
+                record: refused,
+                own,
+                consumed: false,
+                ignored,
+                refused: true,
+                granted: false,
+              };
             }
 
             // No usable approval: one pending request per call and session, however often it is retried
@@ -695,11 +708,29 @@ export async function decideGateCall(
               });
             }
             await writePendingIndex(fleet, store);
-            return { record: pending, own, consumed: false, ignored, refused: false };
+            return {
+              record: pending,
+              own,
+              consumed: false,
+              ignored,
+              refused: false,
+              granted: false,
+            };
           },
           { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
         );
 
+        if (outcome.record === undefined) {
+          const ids = grantIds as string[];
+          return finish({ action: "pass", via: "grant", parts, grantId: ids[0] }, [
+            ...outcome.own,
+            ...enforcedEvents("grant", { grantId: ids[0] }),
+            ...ids.map((grantId) => ({
+              type: GATE_EVENTS.grantUsed,
+              payload: { ...context, grantId, parts: need.map(stripPart) },
+            })),
+          ]);
+        }
         const approvalId = outcome.record.id;
         if (outcome.consumed) {
           return finish({ action: "pass", via: "approval", parts, approvalId }, [
@@ -1160,7 +1191,26 @@ export async function decideGateApproval(
   }
   return withApprovals(fleet, async (store) => {
     const events: EventInput[] = stamp(await sweepExpired(fleet, store, now), now);
-    const record = findApproval(await store.approvals.list(), id);
+    let record = findApproval(await store.approvals.list(), id);
+    if (record.status === "denied" && input.status === "approved" && isGateApproval(record)) {
+      // A person changes their mind: the denied request is asked again in their name and
+      // approved for one call. The denial itself stays and holds again after that call.
+      if (scope !== "once")
+        throw new GateDecisionError(
+          "A denied request can only be approved once, for one call. Deny holds against grants; give the grant on another request."
+        );
+      record = {
+        ...record,
+        id: `approval:${newId("gate")}`,
+        status: "pending",
+        toolArgs: { ...record.toolArgs, lifts: record.id },
+        createdAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + settings.pendingTtlMinutes * 60_000).toISOString(),
+      };
+      for (const field of ["decisionBy", "decidedAt", "decidedVia", "decisionNote"] as const)
+        delete (record as Partial<ApprovalRecord>)[field];
+      await store.approvals.create(record);
+    }
     if (record.status !== "pending") {
       throw new GateDecisionError(`Approval ${shortId(record.id)} is already ${record.status}.`);
     }
