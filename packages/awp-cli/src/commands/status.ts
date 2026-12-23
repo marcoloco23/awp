@@ -49,6 +49,8 @@ interface StatusData {
   health: {
     status: "healthy" | "warnings";
     warnings: string[];
+    /** Information that does not affect `status`, such as optional files not present */
+    notes: string[];
   };
 }
 
@@ -75,7 +77,7 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
     reputation: [],
     contracts: { total: 0, byStatus: {} },
     knowledge: { artifactCount: 0, memoryLogCount: 0 },
-    health: { status: "healthy", warnings: [] },
+    health: { status: "healthy", warnings: [], notes: [] },
   };
 
   // --- Collect Projects ---
@@ -175,12 +177,12 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
     warnings.push(`Required files missing or invalid: ${missing.join(", ")}`);
   }
 
-  // Check the optional files `awp init` creates
+  // The optional files `awp init` creates: a note, not a warning
   const missingOptional = info.files.optional
     .filter((f) => !f.exists && (SCAFFOLD_FILES as readonly string[]).includes(f.file))
     .map((f) => f.file);
   if (missingOptional.length > 0) {
-    warnings.push(`Optional files missing: ${missingOptional.join(", ")}`);
+    statusData.health.notes.push(`Optional files not present: ${missingOptional.join(", ")}`);
   }
 
   // Check contracts past deadline
@@ -314,5 +316,8 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
     for (const w of statusData.health.warnings) {
       console.log(`  [WARN] ${w}`);
     }
+  }
+  for (const n of statusData.health.notes) {
+    console.log(`  [INFO] ${n}`);
   }
 }

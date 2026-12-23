@@ -184,9 +184,9 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
         console.log(`  [SKIP] ${file} — no AWP frontmatter`);
       }
     } catch {
-      // Optional file doesn't exist — a warning for the files `awp init` creates
+      // Optional file doesn't exist — noted for the files `awp init` creates
       if ((SCAFFOLD_FILES as readonly string[]).includes(file)) {
-        console.log(`  [WARN] ${file} — optional file missing`);
+        console.log(`  [INFO] ${file} — optional file not present`);
       }
     }
   }

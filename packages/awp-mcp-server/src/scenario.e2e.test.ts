@@ -299,18 +299,18 @@ describe("MCP protocol end-to-end agent scenario", () => {
         artifacts: { count: number };
         contracts: { count: number };
         reputation: { count: number };
-        health: { ok: boolean; warnings: string[] };
+        health: { ok: boolean; notes: string[] };
       }>(client, "awp_workspace_status");
       expect(status.manifest.name).toBe("agent-alpha");
       expect(status.projects.list.some((p) => p.slug === "q3")).toBe(true);
       expect(status.artifacts.count).toBeGreaterThan(0);
       expect(status.contracts.count).toBeGreaterThan(0);
       expect(status.reputation.count).toBeGreaterThan(0);
-      // The fixture has no AGENTS.md, TOOLS.md or HEARTBEAT.md: a warning, nothing else
-      expect(status.health.warnings).toEqual([
-        "Optional files missing: AGENTS.md, TOOLS.md, HEARTBEAT.md",
+      expect(status.health.ok).toBe(true);
+      // The fixture has no AGENTS.md, TOOLS.md or HEARTBEAT.md: noted, not a warning
+      expect(status.health.notes).toEqual([
+        "Optional files not present: AGENTS.md, TOOLS.md, HEARTBEAT.md",
       ]);
-      expect(status.health.ok).toBe(false);
 
       // 10. Federate: push artifact + signals to peer workspace
       await client.callTool({

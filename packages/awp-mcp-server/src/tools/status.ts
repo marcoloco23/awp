@@ -112,9 +112,11 @@ export function registerStatusTools(server: McpServer): void {
 
           if (!filesStatus["IDENTITY.md"]) warnings.push("IDENTITY.md missing");
           if (!filesStatus["SOUL.md"]) warnings.push("SOUL.md missing");
+          // The optional files `awp init` creates: a note, which does not affect `ok`
+          const notes: string[] = [];
           const missingOptional = SCAFFOLD_FILES.filter((f) => !filesStatus[f]);
           if (missingOptional.length > 0) {
-            warnings.push(`Optional files missing: ${missingOptional.join(", ")}`);
+            notes.push(`Optional files not present: ${missingOptional.join(", ")}`);
           }
 
           for (const contract of contracts) {
@@ -147,6 +149,7 @@ export function registerStatusTools(server: McpServer): void {
           out.health = {
             warnings,
             ok: warnings.length === 0,
+            notes,
           };
           return out;
         },
