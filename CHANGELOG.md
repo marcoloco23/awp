@@ -12,6 +12,7 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `appendWorkspaceEvents` in `@agent-workspace/store`: appends to the event log of a Markdown workspace under the workspace lock without loading the workspace, at a cost that does not grow with the log.
 - `@agent-workspace/agent/policy-engine` as an import path for the policy engine alone.
 - A Gate section in the dashboard (`/gate`): how often the gate would have asked per day, activity by class and verdict, breakdowns by class, project, session and target with CSV and JSON export, a what-if panel for rules and grant lengths, the ledger's chain check and an approvals queue for enforce mode. It reads the fleet workspace (`AWP_FLEET_DIR`) and never writes the policy.
+- The dashboard listens on 127.0.0.1 (`awp dashboard --host <addr>` binds elsewhere, with a warning), answers only to a loopback `Host` or one in `AWP_DASHBOARD_ALLOWED_HOSTS`, and takes approve and deny only as JSON from its own pages (same `Origin`).
 
 ## 0.11.0 — unreleased
 

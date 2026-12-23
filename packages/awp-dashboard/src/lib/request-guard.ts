@@ -1,0 +1,133 @@
+/**
+ * Who may talk to the dashboard. The dashboard decides approval requests, so a
+ * request must come from this machine's own browser tab or a local tool:
+ *
+ * - Every request: the `Host` header must name this machine (`localhost`,
+ *   `127.0.0.1`, `[::1]`, any port) or a host listed in
+ *   `AWP_DASHBOARD_ALLOWED_HOSTS` (comma separated, `name` or `name:port`).
+ *   This stops DNS rebinding, where a web page's own name is made to resolve to
+ *   127.0.0.1 and the page then reads or writes the dashboard as same-origin.
+ * - Writes (anything but GET, HEAD and OPTIONS): the `Origin` must be the
+ *   dashboard's own; without an `Origin`, `Sec-Fetch-Site` must say
+ *   `same-origin`; with neither (curl, scripts), only on a loopback Host. This
+ *   stops a page elsewhere in the user's browser from posting to localhost.
+ * - Writes with a body must be JSON: a form or text/plain post, which a page
+ *   elsewhere can send without a preflight, is refused.
+ *
+ * The client's socket address is not checked: Next does not give it to route
+ * handlers or middleware. The bind address (127.0.0.1 by default) covers it.
+ *
+ * Pure header logic, used by the middleware for every request and again by
+ * each route that changes state.
+ */
+
+export type GuardResult = { ok: true } | { ok: false; status: 403 | 415; reason: string };
+
+interface GuardEnv {
+  AWP_DASHBOARD_ALLOWED_HOSTS?: string;
+}
+
+const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** Split `name:port`, `[v6]:port` or `name` into its name and port */
+function splitHost(value: string): { name: string; port: string | null } | null {
+  const v = value.trim().toLowerCase();
+  if (!v) return null;
+  const m = /^(\[[0-9a-f:.]+\]|[^:[\]]+)(?::(\d+))?$/.exec(v);
+  return m ? { name: m[1], port: m[2] ?? null } : null;
+}
+
+const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function isLoopbackHost(host: string): boolean {
+  const parsed = splitHost(host);
+  return parsed !== null && LOOPBACK_NAMES.has(parsed.name);
+}
+
+function isAllowedHost(host: string, env: GuardEnv): boolean {
+  const parsed = splitHost(host);
+  if (!parsed) return false;
+  if (LOOPBACK_NAMES.has(parsed.name)) return true;
+  for (const entry of (env.AWP_DASHBOARD_ALLOWED_HOSTS ?? "").split(",")) {
+    const allowed = splitHost(entry);
+    if (
+      allowed &&
+      allowed.name === parsed.name &&
+      (allowed.port === null || allowed.port === parsed.port)
+    )
+      return true;
+  }
+  return false;
+}
+
+/** The host part (`name:port`) of an Origin header, or null when it is not a URL (`null`) */
+function originHost(origin: string): string | null {
+  try {
+    const url = new URL(origin);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Default ports are left out of an Origin; a Host may or may not carry them */
+function sameHost(a: string, b: string): boolean {
+  const strip = (h: string) => h.toLowerCase().replace(/:(80|443)$/, "");
+  return strip(a) === strip(b);
+}
+
+function isJson(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const type = contentType.split(";")[0].trim().toLowerCase();
+  return type === "application/json";
+}
+
+export function checkRequest(
+  request: { method: string; headers: Headers },
+  env: GuardEnv = process.env as GuardEnv
+): GuardResult {
+  const host = request.headers.get("host") ?? "";
+  if (!isAllowedHost(host, env))
+    return {
+      ok: false,
+      status: 403,
+      reason: `Host "${host}" is not this machine. To reach the dashboard under that name, add it to AWP_DASHBOARD_ALLOWED_HOSTS.`,
+    };
+  if (READ_METHODS.has(request.method.toUpperCase())) return { ok: true };
+
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (origin !== null) {
+    const from = originHost(origin);
+    if (from === null || !sameHost(from, host))
+      return {
+        ok: false,
+        status: 403,
+        reason: `A change from origin "${origin}" is refused: only the dashboard's own pages may make one.`,
+      };
+  } else if (fetchSite !== null) {
+    if (fetchSite.toLowerCase() !== "same-origin")
+      return {
+        ok: false,
+        status: 403,
+        reason: `A change from a ${fetchSite} request is refused: only the dashboard's own pages may make one.`,
+      };
+  } else if (!isLoopbackHost(host)) {
+    return {
+      ok: false,
+      status: 403,
+      reason: "A change without an Origin header is taken only on localhost.",
+    };
+  }
+
+  if (!isJson(request.headers.get("content-type")))
+    return { ok: false, status: 415, reason: "A change must be sent as application/json." };
+  return { ok: true };
+}
+
+/** A refusal as a JSON response, or null when the request may go on */
+export function guardResponse(request: { method: string; headers: Headers }): Response | null {
+  const result = checkRequest(request);
+  if (result.ok) return null;
+  return Response.json({ error: result.reason }, { status: result.status });
+}

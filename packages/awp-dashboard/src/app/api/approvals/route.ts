@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
 import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
+import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +33,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  // Only the dashboard's own pages may decide (see request-guard.ts)
+  const refused = guardResponse(request);
+  if (refused) return refused;
   try {
     const body = (await request.json()) as {
       approvalId?: string;

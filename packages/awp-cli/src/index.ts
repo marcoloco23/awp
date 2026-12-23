@@ -629,6 +629,7 @@ program
   .command("dashboard")
   .description("Launch the governance dashboard (read-only web UI)")
   .option("-p, --port <port>", "Port number", "3000")
+  .option("--host <addr>", "Address to listen on (default 127.0.0.1; anything else is reachable from the network)")
   .option("-w, --workspace <path>", "Path to AWP workspace (defaults to cwd)")
   .action(dashboardCommand);
 

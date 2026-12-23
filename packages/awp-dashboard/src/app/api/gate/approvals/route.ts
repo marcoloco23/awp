@@ -3,6 +3,7 @@ import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
+import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -24,9 +25,12 @@ export async function GET() {
  * POST /api/gate/approvals { approvalId, status: "approved" | "denied", reason }
  *
  * Decides through the seam, on behalf of the request's designated approver, as
- * the Human oversight page does. A `decisionBy` in the body is ignored.
+ * the Human oversight page does. A `decisionBy` in the body is ignored. Only
+ * the dashboard's own pages may decide (see `request-guard.ts`).
  */
 export async function POST(request: Request) {
+  const refused = guardResponse(request);
+  if (refused) return refused;
   try {
     const ctx = gateContext();
     if (!ctx.exists)
