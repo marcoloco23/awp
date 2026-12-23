@@ -1187,7 +1187,11 @@ export async function decideGateApproval(
   const settings = parseGateSettings((await loadFleetPolicy(fleet)).policy);
   if (scope !== "once") {
     const m = input.minutes;
-    if (m === undefined || !Number.isFinite(m) || m <= 0 || m > GRANT_MAX_MINUTES)
+    if (m !== undefined && !Number.isInteger(m))
+      throw new GateDecisionError(
+        `A ${scope} grant needs a whole number of --minutes, from 1 to ${GRANT_MAX_MINUTES} (24 hours).`
+      );
+    if (m === undefined || m < 1 || m > GRANT_MAX_MINUTES)
       throw new GateDecisionError(
         `A ${scope} grant needs --minutes between 1 and ${GRANT_MAX_MINUTES} (24 hours).`
       );

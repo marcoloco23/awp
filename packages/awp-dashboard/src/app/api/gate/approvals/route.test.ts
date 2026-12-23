@@ -131,7 +131,7 @@ it("decides once through the policy engine and refuses what the Human oversight 
   expect((await decide({ approvalId: "approval:self", status: "approved" })).status).toBe(403);
   expect((await decide({ approvalId: "approval:none", status: "approved" })).status).toBe(404);
 
-  const items = await gateApprovals(fleet).list();
+  const items = await (await gateApprovals(fleet)).list();
   expect(items.find((i) => i.id === "approval:self")).toMatchObject({ status: "pending", decider: null });
   // Everything went to the fleet workspace's own files, not to the store URL of the environment
   const { existsSync } = await import("node:fs");
@@ -160,7 +160,7 @@ it.each<[string, Record<string, string>, string, number]>([
   const body = JSON.stringify({ approvalId: "approval:guarded", status, reason: "from elsewhere" });
   const res = await post(body, headers);
   expect(res.status).toBe(code);
-  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:guarded", status: "pending" });
+  expect((await (await gateApprovals(fleet)).list())[0]).toMatchObject({ id: "approval:guarded", status: "pending" });
   // The same decision from the page itself goes through
   expect((await post(body, SAME_ORIGIN)).status).toBe(200);
 });
@@ -184,7 +184,7 @@ it("answers 409 and writes nothing when the event log changed while deciding", a
   } finally {
     spy.mockRestore();
   }
-  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:raced", status: "pending" });
+  expect((await (await gateApprovals(fleet)).list())[0]).toMatchObject({ id: "approval:raced", status: "pending" });
 });
 
 it.each(["approved", "denied"])("refuses to decide a request past its expiry (%s) with 409 and writes nothing", async (status) => {
@@ -197,7 +197,7 @@ it.each(["approved", "denied"])("refuses to decide a request past its expiry (%s
   expect(res.status).toBe(409);
   expect(log()).toBe(before);
   expect((await res.json()).error).toMatch(/expired/);
-  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:old", status: "pending", expired: true });
+  expect((await (await gateApprovals(fleet)).list())[0]).toMatchObject({ id: "approval:old", status: "pending", expired: true });
 });
 
 it.each([
@@ -221,7 +221,7 @@ it("answers 503 with a plain reason while the ledger's last line is cut off, and
   const res = await decide({ approvalId: "approval:torn", status: "approved" });
   expect(res.status).toBe(503);
   expect((await res.json()).error).toMatch(/last line is incomplete.*repairs itself at the next recorded call/);
-  expect((await gateApprovals(fleet).list().catch(() => [{ status: "pending" }]))[0].status).toBe("pending");
+  expect((await (await gateApprovals(fleet)).list().catch(() => [{ status: "pending" }]))[0].status).toBe("pending");
   writeFileSync(file, whole);
   expect((await decide({ approvalId: "approval:torn", status: "approved" })).status).toBe(200);
 });
@@ -260,4 +260,20 @@ it("answers 404 without a fleet workspace, and creates none", async () => {
   expect(await (await GET()).json()).toMatchObject({ exists: false, items: [] });
   const { existsSync } = await import("node:fs");
   expect(existsSync(join(root, "absent"))).toBe(false);
+});
+
+it("answers a revocation in shadow mode with what revocation needs, also on a server reachable from the network", async () => {
+  const { POST: revoke } = await import("../revoke/route");
+  process.env.AWP_DASHBOARD_EXPOSED = "1";
+  try {
+    const res = await revoke(
+      new Request("http://localhost:3000/api/gate/revoke", { method: "POST", headers: SAME_ORIGIN, body: JSON.stringify({ id: "grant-x" }) })
+    );
+    expect(res.status).toBe(400);
+    const { error } = await res.json();
+    expect(error).toMatch(/only for a gate with an approver key/);
+    expect(error).not.toMatch(/clear text/);
+  } finally {
+    delete process.env.AWP_DASHBOARD_EXPOSED;
+  }
 });

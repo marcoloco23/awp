@@ -15,7 +15,7 @@ const VIEWS = new Set<ExportView>(["observations", "kind", "repo", "session", "t
 export async function GET(request: Request) {
   try {
     const params = new URL(request.url).searchParams;
-    const ctx = gateContext();
+    const ctx = await gateContext();
     if (!ctx.exists)
       return Response.json({ error: `No fleet workspace at ${ctx.fleet}` }, { status: 404 });
     const view = (params.get("view") ?? "observations") as ExportView;

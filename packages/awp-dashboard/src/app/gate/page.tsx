@@ -10,7 +10,7 @@ export default async function GatePage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  if (!gateContext().exists) return null;
+  if (!(await gateContext()).exists) return null;
   const data = await overviewData(parseFilters(await searchParams));
   return <GateOverview initial={data} />;
 }
