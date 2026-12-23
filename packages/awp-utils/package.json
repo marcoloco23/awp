@@ -14,6 +14,18 @@
     "./gate": {
       "types": "./dist/gate.d.ts",
       "default": "./dist/gate.js"
+    },
+    "./gate-digest": {
+      "types": "./dist/gate-digest.d.ts",
+      "default": "./dist/gate-digest.js"
+    },
+    "./gate-tamper": {
+      "types": "./dist/gate-tamper.d.ts",
+      "default": "./dist/gate-tamper.js"
+    },
+    "./gate-approval": {
+      "types": "./dist/gate-approval.d.ts",
+      "default": "./dist/gate-approval.js"
     }
   },
   "files": [

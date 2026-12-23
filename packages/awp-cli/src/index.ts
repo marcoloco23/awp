@@ -76,6 +76,15 @@ import {
   gateStatusCommand,
   gateUninstallCommand,
 } from "./commands/gate.js";
+import {
+  gateApprovalsCommand,
+  gateApproveCommand,
+  gateDenyCommand,
+  gateKeyCommand,
+  gateModeCommand,
+  gateRevokeCommand,
+  gateSignCommand,
+} from "./commands/gate-enforce.js";
 import { dashboardCommand } from "./commands/dashboard.js";
 import {
   experimentSocietyCreateCommand,
@@ -835,6 +844,8 @@ gate
   .argument("<project-dir>", "Project directory")
   .option("--print", "Show the settings file it would write, without writing")
   .option("--sync", "Let Claude Code wait for the hook instead of running it in the background")
+  .option("--enforce", "Install the hook that can stop a call in a class set to enforce")
+  .option("--strict", "With --enforce: block the tool call when the hook itself fails or times out")
   .action(gateInstallCommand);
 
 gate
@@ -867,6 +878,60 @@ gate
   .option("--branch <name>", "Current git branch (defaults to the branch of --cwd)")
   .option("--json", "Output as JSON")
   .action(gateCheckCommand);
+
+gate
+  .command("mode")
+  .description("Show the mode of each class, or set one: shadow (record) or enforce (stop until approved)")
+  .argument("[class]", "Class, or <class>/<kind>")
+  .argument("[mode]", "shadow or enforce")
+  .option("--project <dir>", "Set it for one project only; a project can only add enforce")
+  .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
+  .option("--json", "Output as JSON")
+  .action(gateModeCommand);
+
+gate
+  .command("key")
+  .description("The approver key that signs approvals: show, init or rotate")
+  .argument("[action]", "show (default), init or rotate")
+  .option("--passphrase-stdin", "Read the new passphrase from stdin instead of the terminal")
+  .option("--json", "Output as JSON")
+  .action(gateKeyCommand);
+
+gate
+  .command("sign")
+  .description("Sign gate/policy.json with the approver key after editing it by hand")
+  .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
+  .action(gateSignCommand);
+
+gate
+  .command("approvals")
+  .description("List what sessions are waiting for, what was decided, and the grants in force")
+  .option("--pending", "Only requests that are waiting")
+  .option("--json", "Output as JSON")
+  .action(gateApprovalsCommand);
+
+gate
+  .command("approve")
+  .description("Approve a waiting request; asks for the approver's passphrase")
+  .argument("<id>", "Approval id, e.g. gate-1a2b3c4d")
+  .option("--scope <scope>", "once (default), session or repo", "once")
+  .option("--minutes <n>", "Length of a session or repo grant, at most 1440")
+  .option("--note <text>", "Note stored with the decision")
+  .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
+  .action(gateApproveCommand);
+
+gate
+  .command("deny")
+  .description("Deny a waiting request")
+  .argument("<id>", "Approval id")
+  .option("--reason <text>", "Reason stored with the decision")
+  .action(gateDenyCommand);
+
+gate
+  .command("revoke")
+  .description("Take back a grant for a session or a repository")
+  .argument("<grant-id>", "Grant id, e.g. grant-1a2b3c4d")
+  .action(gateRevokeCommand);
 
 gate
   .command("hook")

@@ -188,6 +188,174 @@ async function readStdin(): Promise<string | undefined> {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Enforcing entry (`gate-hook.js --enforce`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** After this long, plus the configured wait for a decision, the enforcing hook answers with what it has */
+export const GATE_ENFORCE_TIMEOUT_MS = 5000;
+
+/** The decision as Claude Code reads it from a `PreToolUse` hook's stdout; nothing for a call that passes */
+export function claudeCodeOutput(decision: {
+  action: "pass" | "deny" | "block" | "ask";
+  reason?: string;
+}): string {
+  if (decision.action === "pass") return "";
+  return (
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        // A blocked call is a denial with the way forward in its reason
+        permissionDecision: decision.action === "ask" ? "ask" : "deny",
+        permissionDecisionReason: decision.reason ?? "AWP gate: denied.",
+      },
+    }) + "\n"
+  );
+}
+
+/**
+ * Process entry of the enforcing hook. Reads the `PreToolUse` JSON from stdin
+ * and prints either nothing (the call goes on through Claude Code's own
+ * permission flow) or one JSON object with the decision `deny` or `ask`. The
+ * exit code is always 0: Claude Code reads a decision only from a hook that
+ * exits 0. A call with no part in an enforced class is handled exactly as the
+ * shadow hook handles it.
+ */
+export async function gateEnforceMain(): Promise<never> {
+  const print = process.stdout.write.bind(process.stdout);
+  // Nothing but the decision may reach the session
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  const fleet = fleetDir();
+  const answer = (output: string): never => {
+    if (output === "") process.exit(0);
+    // Exit only when the decision is written: a pipe takes it asynchronously
+    print(output, () => process.exit(0));
+    return undefined as never;
+  };
+  /** Set once the call is known to be enforced: what to answer when the time runs out */
+  let onTimeout: { closed: boolean; classes: string[] } | undefined;
+  let budgetMs = GATE_ENFORCE_TIMEOUT_MS;
+  const begun = Date.now();
+  const giveUp = (): void => {
+    releaseOwnLocksSync(fleet);
+    drop();
+    if (!onTimeout) process.exit(0);
+    for (const cls of onTimeout.classes)
+      tally(fleet, `${onTimeout.closed ? "!failclosed" : "!failopen"}:${cls}`);
+    logGateLine(fleet, onTimeout.closed ? "fail-closed" : "fail-open", "the hook ran out of time");
+    answer(
+      onTimeout.closed
+        ? claudeCodeOutput({
+            action: "deny",
+            reason:
+              "AWP gate: could not decide this call in time, and its class is set to stop then. Retry later.",
+          })
+        : ""
+    );
+  };
+  const timer = setInterval(() => {
+    if (Date.now() - begun >= budgetMs) giveUp();
+  }, 50);
+  timer.unref();
+  process.on("uncaughtException", giveUp);
+  process.on("unhandledRejection", giveUp);
+  try {
+    const raw = await readStdin();
+    if (raw === undefined || !isFleetWorkspace(fleet)) process.exit(0);
+    let input: PreToolUseInput & { permission_mode?: unknown; agent_id?: unknown };
+    try {
+      input = JSON.parse(raw) as typeof input;
+    } catch {
+      logGateError(fleet, "input", "hook input is not JSON");
+      process.exit(0);
+    }
+    const tool = text(input?.tool_name);
+    if (input === null || typeof input !== "object" || input.hook_event_name !== "PreToolUse" || !tool)
+      process.exit(0);
+    const enforce = await import("./gate-enforce.js");
+    const call = {
+      harness: "claude-code",
+      sessionId: text(input.session_id) ?? "unknown",
+      tool: cleanName(tool, TOOL_NAME_MAX),
+      input: capInput(input.tool_input),
+      cwd: text(input.cwd) ?? process.cwd(),
+      ...(text(input.tool_use_id) !== undefined ? { toolUseId: text(input.tool_use_id) } : {}),
+      ...(text(input.permission_mode) !== undefined
+        ? { permissionMode: text(input.permission_mode) }
+        : {}),
+      ...(text(input.agent_id) !== undefined ? { agentId: text(input.agent_id) } : {}),
+    };
+    const options = {
+      cliDir: enforce.cliDirOf(import.meta.url),
+      remaining: () => budgetMs - (Date.now() - begun),
+      onEnforced: (parts: { class: string; mode: string }[], closed: boolean) => {
+        onTimeout = {
+          closed,
+          classes: [...new Set(parts.filter((p) => p.mode === "enforce").map((p) => p.class))],
+        };
+      },
+    };
+    let decision = await enforce.decideGateCall(fleet, call, options);
+    const settings = enforce.settingsOrUndefined(fleet);
+    if (settings) enforce.notifyIfDue(fleet, settings);
+    if (decision.via === "not-enforced") {
+      await handleGateHookInput(raw);
+      process.exit(0);
+    }
+    if (decision.action === "block" && decision.approvalId && settings && settings.waitSeconds > 0) {
+      // A quick answer lets the call through without a retry
+      budgetMs += settings.waitSeconds * 1000;
+      if (await enforce.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
+        decision = await enforce.decideGateCall(fleet, call, options);
+    }
+    answer(claudeCodeOutput(decision));
+  } catch (err) {
+    logGateError(fleet, "enforce", err);
+    giveUp();
+  }
+  return new Promise<never>(() => undefined);
+}
+
+/**
+ * Process entry of the `PostToolUse` side (`gate-hook.js --post`): a call the
+ * gate handed to Claude Code's own prompt has run, so the person allowed it
+ * there. Prints nothing and always exits 0.
+ */
+export async function gatePostMain(): Promise<never> {
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  const fleet = fleetDir();
+  setTimeout(() => {
+    releaseOwnLocksSync(fleet);
+    process.exit(0);
+  }, GATE_ENFORCE_TIMEOUT_MS);
+  try {
+    const raw = await readStdin();
+    const input = raw === undefined ? null : (JSON.parse(raw) as PreToolUseInput | null);
+    const toolUseId = text(input?.tool_use_id);
+    const event = input?.hook_event_name;
+    if (
+      input &&
+      toolUseId !== undefined &&
+      (event === "PostToolUse" || event === "PostToolUseFailure") &&
+      isFleetWorkspace(fleet)
+    ) {
+      const enforce = await import("./gate-enforce.js");
+      if (enforce.wasAsked(fleet, cleanName(toolUseId, ID_MAX)))
+        await enforce.recordAskAllowed(fleet, {
+          harness: "claude-code",
+          sessionId: text(input.session_id) ?? "unknown",
+          tool: cleanName(text(input.tool_name) ?? "unknown", TOOL_NAME_MAX),
+          toolUseId: cleanName(toolUseId, ID_MAX),
+        });
+    }
+  } catch (err) {
+    logGateError(fleet, "post", err);
+  }
+  process.exit(0);
+}
+
 /**
  * Process entry of the hook. Fails open on everything: no output, exit code 0,
  * and a hard stop after `GATE_HOOK_TIMEOUT_MS`.

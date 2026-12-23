@@ -3,9 +3,13 @@
 /**
  * Fast entry of `awp gate hook`: the same hook without loading the rest of the
  * CLI, which costs more start-up time than a tool call should wait for.
+ * Without an argument it is the shadow hook, which never blocks.
  * `awp gate install` points a project's Claude Code settings at this file.
  */
 
-import { gateHookMain } from "./lib/gate-hook.js";
+import { gateEnforceMain, gateHookMain, gatePostMain } from "./lib/gate-hook.js";
 
-void gateHookMain();
+// `--enforce`: the synchronous hook that can stop a call. `--post`: its PostToolUse side.
+if (process.argv.includes("--enforce")) void gateEnforceMain();
+else if (process.argv.includes("--post")) void gatePostMain();
+else void gateHookMain();

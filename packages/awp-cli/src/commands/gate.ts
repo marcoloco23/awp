@@ -28,18 +28,36 @@ import {
   foldTally,
   gateActor,
   gateHookHandler,
+  gateHookKind,
   gateHookTarget,
+  gatePostHandler,
   hasGateHook,
   loadFleetPolicy,
   parseSince,
   readObservations,
   readTally,
   removeGateHook,
+  setGatePostHooks,
   settingsText,
   type GateLedger,
   type GateReport,
 } from "../lib/gate.js";
 import { gateHookMain } from "../lib/gate-hook.js";
+import {
+  anyEnforced,
+  listGateApprovals,
+  listScopedGrants,
+  parseGateSettings,
+  loadProjectGate,
+  readGateEvents,
+  replayEnforce,
+  summarizeEnforcement,
+  type EnforcementSummary,
+  type GateApprovalView,
+  type GateReplay,
+  type GrantView,
+} from "../lib/gate-enforce.js";
+import { approvalLine, modeTable, trustStatus } from "./gate-enforce.js";
 
 /** `dist/gate-hook.js` next to the CLI entry that is running */
 const HOOK_ENTRY = fileURLToPath(new URL("../gate-hook.js", import.meta.url));
@@ -181,8 +199,9 @@ async function rememberProject(project: string, installed: boolean): Promise<voi
 /** awp gate install <project-dir> — add the hook to the project's .claude/settings.local.json */
 export async function gateInstallCommand(
   projectDir: string,
-  options: { print?: boolean; sync?: boolean }
+  options: { print?: boolean; sync?: boolean; enforce?: boolean; strict?: boolean }
 ): Promise<void> {
+  if (options.strict && !options.enforce) fail("--strict belongs to --enforce.");
   const project = requireProjectDir(projectDir);
   const file = settingsPath(project);
   const from = await readSettings(file);
@@ -191,7 +210,16 @@ export async function gateInstallCommand(
   try {
     next = addGateHook(
       settings,
-      gateHookHandler(process.execPath, HOOK_ENTRY, { sync: options.sync })
+      gateHookHandler(process.execPath, HOOK_ENTRY, {
+        sync: options.sync,
+        enforce: options.enforce,
+        strict: options.strict,
+      })
+    );
+    // The enforcing hook hears from Claude Code when a call it handed to the prompt ran
+    next = setGatePostHooks(
+      next,
+      options.enforce ? gatePostHandler(process.execPath, HOOK_ENTRY) : undefined
     );
   } catch (err) {
     fail(`${file}: ${(err as Error).message}. Nothing was changed.`);
@@ -207,7 +235,11 @@ export async function gateInstallCommand(
     console.log(`The gate hook is already installed in ${file}.`);
   } else {
     await writeSettings(from, content);
-    console.log(`Installed the gate hook in ${file}.`);
+    console.log(`Installed the ${options.enforce ? "enforcing gate hook" : "gate hook"} in ${file}.`);
+    if (options.enforce)
+      console.log(
+        'It stops calls only in classes that are set to enforce ("awp gate mode"); everything else is recorded as before.'
+      );
     console.log(
       "Sessions that are already running in this project pick it up when Claude Code reloads its settings."
     );
@@ -231,7 +263,7 @@ export async function gateUninstallCommand(
   const { settings } = from;
   let next: unknown;
   try {
-    next = removeGateHook(settings);
+    next = setGatePostHooks(removeGateHook(settings), undefined);
   } catch (err) {
     fail(`${file}: ${(err as Error).message}. Nothing was changed.`);
   }
@@ -255,6 +287,10 @@ export async function gateUninstallCommand(
 async function projectState(project: string): Promise<{
   hook: "installed" | "installed but not running" | "not installed" | "missing";
   problem?: string;
+  /** How the hook runs: only `enforce` can stop a call */
+  kind?: "enforce" | "sync" | "async";
+  /** Classes this project enforces on its own (`.awp/gate.json`) */
+  ownModes?: Record<string, string>;
 }> {
   if (!existsSync(project)) return { hook: "missing" };
   let settings: unknown;
@@ -266,9 +302,17 @@ async function projectState(project: string): Promise<{
   if (!hasGateHook(settings)) return { hook: "not installed" };
   const target = gateHookTarget(settings);
   const gone = target && [target.entry, target.node].find((path) => !existsSync(path));
+  const kind = gateHookKind(settings);
+  let ownModes: Record<string, string> | undefined;
+  try {
+    ownModes = loadProjectGate(project)?.modes;
+  } catch {
+    // An unreadable project gate file: the hook reports it on the next call
+  }
+  const extra = { ...(kind ? { kind } : {}), ...(ownModes ? { ownModes } : {}) };
   return gone !== undefined
-    ? { hook: "installed but not running", problem: `${gone} does not exist` }
-    : { hook: "installed" };
+    ? { hook: "installed but not running", problem: `${gone} does not exist`, ...extra }
+    : { hook: "installed", ...extra };
 }
 
 /** Read the ledger, or exit 1 with the reason it cannot be read */
@@ -318,6 +362,29 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       (err: Error) => ({ error: err.message })
     );
     const projects = (await loadJsonFile<string[]>(paths.projects)) ?? [];
+    const settings = await loadFleetPolicy(fleet).then(
+      (p) => parseGateSettings(p.policy),
+      () => undefined
+    );
+    const trust = await trustStatus(fleet);
+    const enforcing = settings !== undefined && anyEnforced(settings);
+    if (enforcing || trust.keyFile) {
+      const gateEvents = readGateEvents(fleet);
+      const approvals = await listGateApprovals(fleet, { now }).catch(() => []);
+      Object.assign(status, {
+        mode: enforcing ? "enforce" : "shadow",
+        classes: settings ? modeTable(settings) : [],
+        strategy: settings?.strategy,
+        approverKey: trust.key,
+        policySignature: trust.policySignature,
+        pendingApprovals: approvals.filter((a) => a.status === "pending"),
+        unsignedDecisions: approvals.filter(
+          (a) => a.status === "approved" && a.signature !== "valid"
+        ).length,
+        grants: listScopedGrants(fleet, gateEvents, { now }),
+        enforcement: summarizeEnforcement(gateEvents, await readTally(fleet), new Date(0), now),
+      });
+    }
     Object.assign(status, {
       policy,
       projects: await Promise.all(
@@ -345,15 +412,35 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
   console.log(
     `Fleet workspace: ${fleet}${initialised ? "" : ' (not initialised: run "awp gate init")'}`
   );
-  console.log("Mode: shadow (records, never blocks)");
+  const classes = status.classes as ReturnType<typeof modeTable> | undefined;
+  const enforcedNames = (classes ?? []).flatMap((c) =>
+    c.mode === "enforce"
+      ? [c.class]
+      : Object.entries(c.kinds)
+          .filter(([, m]) => m === "enforce")
+          .map(([kind]) => `${c.class}/${kind}`)
+  );
+  if (status.mode === "enforce")
+    console.log(`Mode: ENFORCE for ${enforcedNames.join(", ")}; shadow for everything else`);
+  else console.log("Mode: shadow (records, never blocks)");
   console.log(`Hook entry: ${HOOK_ENTRY}`);
   if (!initialised) return;
   const policy = status.policy as { id?: string; hash?: string; error?: string };
   console.log(`Policy: ${policy.error ?? `${policy.id} (${policy.hash})`}`);
   const projects = status.projects as { dir: string; hook: string; problem?: string }[];
   console.log(`Projects: ${projects.length === 0 ? "none" : projects.length}`);
-  for (const p of projects) {
-    console.log(`  ${p.dir} (${p.hook}${p.problem ? `: ${p.problem}` : ""})`);
+  for (const p of projects as (typeof projects[number] & {
+    kind?: string;
+    ownModes?: Record<string, string>;
+  })[]) {
+    const own = Object.keys(p.ownModes ?? {});
+    console.log(
+      `  ${p.dir} (${p.hook}${p.problem ? `: ${p.problem}` : ""}${p.kind === "enforce" ? ", enforcing hook" : ""}${own.length > 0 ? `, enforces on its own: ${own.join(", ")}` : ""})`
+    );
+    if (p.hook === "installed" && p.kind !== "enforce" && (status.mode === "enforce" || own.length > 0))
+      console.log(
+        `    NOT ENFORCED HERE: this project has the shadow hook, which never stops a call. Run: awp gate install --enforce ${p.dir}`
+      );
     if (p.problem)
       console.log(
         `    Nothing is recorded for this project. Build the CLI, then run: awp gate install ${p.dir}`
@@ -373,6 +460,88 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     console.log(`Cut-off log lines set aside: ${status.logRepairs as number}`);
   console.log(`Hook errors: ${status.errors as number}`);
   console.log(`Last error: ${(status.lastError as string | null) ?? "none"}`);
+  if (classes) printEnforcementStatus(status);
+}
+
+/** The enforcement part of `awp gate status`: shown once a class is enforced or an approver key exists */
+function printEnforcementStatus(status: Record<string, unknown>): void {
+  const classes = status.classes as ReturnType<typeof modeTable>;
+  const key = status.approverKey as { keyId: string; source: string; file: string } | null;
+  const enforcement = status.enforcement as EnforcementSummary;
+  const pending = status.pendingApprovals as GateApprovalView[];
+  const grants = status.grants as GrantView[];
+  console.log("");
+  console.log("Enforcement:");
+  for (const c of classes) {
+    const kinds = Object.entries(c.kinds)
+      .map(([kind, m]) => `${kind}: ${m}`)
+      .join(", ");
+    console.log(
+      `  ${c.class.padEnd(16)} ${c.mode.padEnd(8)} when the gate cannot decide: ${c.onError === "allow" ? "ALLOW (fail open)" : "deny"}${kinds ? `   (${kinds})` : ""}`
+    );
+  }
+  console.log(`  A call that needs approval is: ${status.strategy === "ask" ? "handed to the session's own permission prompt (ask)" : "blocked until a person approves (queue)"}`);
+  console.log(
+    key
+      ? `  Approver key: ${key.keyId}, trusted from ${key.file}${key.source === "fleet" ? " (a file sessions could replace; see the threat model in docs/GATE.md)" : " (system file)"}`
+      : "  Approver key: NONE THE GATE TRUSTS: no approval can be accepted"
+  );
+  console.log(`  Policy signature: ${status.policySignature as string}`);
+  if (status.policySignature !== "valid" && key)
+    console.log('    Every risky call is stopped until a person runs "awp gate sign".');
+  console.log(`  Waiting for approval: ${pending.length}`);
+  for (const a of pending) console.log(`    ${approvalLine(a)}`);
+  console.log(`  Grants in force: ${grants.filter((g) => !g.problem).length}`);
+  for (const g of grants)
+    console.log(
+      `    ${g.grantId}  ${g.scope} ${g.scope === "repo" ? g.repoId : g.session}  ${g.class}/${g.kind}  ${g.target ?? "-"}  ${g.minutesLeft} min left, used ${g.uses}x${g.problem ? `  NOT ACCEPTED: ${g.problem}` : ""}`
+    );
+  const byClass = (counts: Record<string, number>): string =>
+    Object.entries(counts)
+      .map(([cls, n]) => `${cls} ${n}`)
+      .join(", ");
+  console.log(
+    `  FAIL-OPEN (enforced calls let through because the gate could not decide): ${enforcement.failOpen.total}${enforcement.failOpen.total > 0 ? ` (${byClass(enforcement.failOpen.byClass)}${enforcement.failOpen.last ? `; last ${enforcement.failOpen.last}` : ""})` : ""}`
+  );
+  console.log(
+    `  Stopped because the gate could not decide: ${enforcement.failClosed.total}${enforcement.failClosed.total > 0 ? ` (${byClass(enforcement.failClosed.byClass)})` : ""}`
+  );
+  if ((status.unsignedDecisions as number) > 0 || enforcement.ignoredDecisions > 0)
+    console.log(
+      `  Decisions without a valid signature: ${status.unsignedDecisions as number} in the store, ignored ${enforcement.ignoredDecisions} times`
+    );
+  const t = enforcement.lastTamper;
+  console.log(
+    `  Tamper attempts denied: ${enforcement.tamperAttempts}${t ? `; last ${t.at} by session ${t.session}: ${t.summary}` : ""}`
+  );
+}
+
+/** What enforce would have done with the shadow observations, and what it did */
+function printEnforceEvidence(replay: GateReplay, enforcement: EnforcementSummary): void {
+  console.log("");
+  console.log("If these classes had been enforced (replay of the shadow observations):");
+  if (replay.classes.length === 0) console.log("  (no call would have needed approval)");
+  for (const c of replay.classes) {
+    console.log(
+      `  ${c.class}: ${c.asks} asks${c.asksPerDay === null ? "" : ` (${c.asksPerDay} per day)`}, about ${c.blockedMinutes} min blocked at ${replay.assumedResponseMinutes} min per answer`
+    );
+    console.log(
+      `      a grant given at the first ask would have covered: session 15 min ${c.covered.session15}, session 60 min ${c.covered.session60}, repo 15 min ${c.covered.repo15}, repo 60 min ${c.covered.repo60}`
+    );
+  }
+  const decisions = Object.entries(enforcement.decisions);
+  if (decisions.length === 0 && enforcement.failOpen.total === 0 && enforcement.failClosed.total === 0)
+    return;
+  console.log("");
+  console.log(
+    `Enforced parts: ${decisions.map(([d, n]) => `${d} ${n}`).join(", ") || "none"}`
+  );
+  console.log(
+    `FAIL-OPEN (enforced calls let through because the gate could not decide): ${enforcement.failOpen.total}   stopped for the same reason: ${enforcement.failClosed.total}`
+  );
+  console.log(
+    `Tamper attempts denied: ${enforcement.tamperAttempts}   decisions without a valid signature ignored: ${enforcement.ignoredDecisions}`
+  );
 }
 
 function printReport(report: GateReport, tornLastLine: boolean): void {
@@ -451,10 +620,22 @@ export async function gateReportCommand(options: {
     fail((err as Error).message);
   }
   const ledger = await readLedger(fleet);
-  const report = buildGateReport(ledger.events, await readTally(fleet), since, now);
+  const tallyDays = await readTally(fleet);
+  const report = buildGateReport(ledger.events, tallyDays, since, now);
+  const replay = replayEnforce(ledger.events, since, now);
+  const enforcement = summarizeEnforcement(readGateEvents(fleet), tallyDays, since, now);
   if (options.json)
-    console.log(JSON.stringify({ ...report, tornLastLine: ledger.tornLastLine }, null, 2));
-  else printReport(report, ledger.tornLastLine);
+    console.log(
+      JSON.stringify(
+        { ...report, tornLastLine: ledger.tornLastLine, enforceReplay: replay, enforcement },
+        null,
+        2
+      )
+    );
+  else {
+    printReport(report, ledger.tornLastLine);
+    printEnforceEvidence(replay, enforcement);
+  }
 }
 
 /** awp gate check — classify one tool call and show the verdict, without recording anything */
