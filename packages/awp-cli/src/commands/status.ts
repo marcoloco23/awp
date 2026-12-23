@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { AWP_VERSION, MEMORY_DIR, ARTIFACTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, MEMORY_DIR, ARTIFACTS_DIR, SCAFFOLD_FILES } from "@agent-workspace/core";
 import { inspectWorkspace } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
@@ -49,6 +49,8 @@ interface StatusData {
   health: {
     status: "healthy" | "warnings";
     warnings: string[];
+    /** Information that does not affect `status`, such as optional files not present */
+    notes: string[];
   };
 }
 
@@ -75,7 +77,7 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
     reputation: [],
     contracts: { total: 0, byStatus: {} },
     knowledge: { artifactCount: 0, memoryLogCount: 0 },
-    health: { status: "healthy", warnings: [] },
+    health: { status: "healthy", warnings: [], notes: [] },
   };
 
   // --- Collect Projects ---
@@ -173,6 +175,14 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
   if (!allRequired) {
     const missing = info.files.required.filter((f) => !f.exists || !f.valid).map((f) => f.file);
     warnings.push(`Required files missing or invalid: ${missing.join(", ")}`);
+  }
+
+  // The optional files `awp init` creates: a note, not a warning
+  const missingOptional = info.files.optional
+    .filter((f) => !f.exists && (SCAFFOLD_FILES as readonly string[]).includes(f.file))
+    .map((f) => f.file);
+  if (missingOptional.length > 0) {
+    statusData.health.notes.push(`Optional files not present: ${missingOptional.join(", ")}`);
   }
 
   // Check contracts past deadline
@@ -306,5 +316,8 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
     for (const w of statusData.health.warnings) {
       console.log(`  [WARN] ${w}`);
     }
+  }
+  for (const n of statusData.health.notes) {
+    console.log(`  [INFO] ${n}`);
   }
 }

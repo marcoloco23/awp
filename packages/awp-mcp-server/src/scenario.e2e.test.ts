@@ -157,6 +157,35 @@ describe("MCP protocol end-to-end agent scenario", () => {
       expect(graph.isValid).toBe(true);
       expect(graph.blocked.synthesize).toContain("research");
 
+      // A bare slug resolves within the project; an entry naming no task is reported
+      await client.callTool({
+        name: "awp_task_create",
+        arguments: {
+          projectSlug: "q3",
+          taskSlug: "publish",
+          title: "Publish",
+          blockedBy: ["synthesize", "missing-task"],
+        },
+      });
+      const graphSlugs = await callJson<{
+        blocked: Record<string, string[]>;
+        criticalPath: { slug: string }[];
+        unresolved: { task: string; dependency: string; reason: string }[];
+      }>(client, "awp_task_graph", { projectSlug: "q3" });
+      expect(graphSlugs.blocked.publish).toEqual(["synthesize"]);
+      expect(graphSlugs.criticalPath.map((n) => n.slug)).toEqual([
+        "research",
+        "synthesize",
+        "publish",
+      ]);
+      expect(graphSlugs.unresolved).toEqual([
+        {
+          task: "publish",
+          dependency: "missing-task",
+          reason: "no task with this slug in project q3",
+        },
+      ]);
+
       // 4. Artifact write → read → update → search → version bump
       await client.callTool({
         name: "awp_artifact_write",
@@ -197,7 +226,7 @@ describe("MCP protocol end-to-end agent scenario", () => {
         arguments: { projectSlug: "q3", taskSlug: "research", status: "completed" },
       });
       const graphAfter = await callJson<{ blocked: Record<string, string[]> }>(client, "awp_task_graph", { projectSlug: "q3" });
-      expect(Object.keys(graphAfter.blocked)).toHaveLength(0);
+      expect(graphAfter.blocked).toEqual({ publish: ["synthesize"] });
 
       // 6. Reputation signals
       await client.callTool({
@@ -270,7 +299,7 @@ describe("MCP protocol end-to-end agent scenario", () => {
         artifacts: { count: number };
         contracts: { count: number };
         reputation: { count: number };
-        health: { ok: boolean };
+        health: { ok: boolean; notes: string[] };
       }>(client, "awp_workspace_status");
       expect(status.manifest.name).toBe("agent-alpha");
       expect(status.projects.list.some((p) => p.slug === "q3")).toBe(true);
@@ -278,6 +307,10 @@ describe("MCP protocol end-to-end agent scenario", () => {
       expect(status.contracts.count).toBeGreaterThan(0);
       expect(status.reputation.count).toBeGreaterThan(0);
       expect(status.health.ok).toBe(true);
+      // The fixture has no AGENTS.md, TOOLS.md or HEARTBEAT.md: noted, not a warning
+      expect(status.health.notes).toEqual([
+        "Optional files not present: AGENTS.md, TOOLS.md, HEARTBEAT.md",
+      ]);
 
       // 10. Federate: push artifact + signals to peer workspace
       await client.callTool({

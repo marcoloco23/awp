@@ -42,12 +42,26 @@ export interface GraphAnalysis {
   sorted: string[] | null;
   /** Detected cycles (each cycle is an array of task IDs) */
   cycles: string[][];
-  /** Critical path (longest dependency chain) */
+  /** Critical path: every task ID of the longest dependency chain, first dependency first */
   criticalPath: string[];
   /** Tasks blocked by incomplete dependencies: task ID -> blocking task IDs */
   blocked: Map<string, string[]>;
   /** True if the graph is a valid DAG (no cycles) */
   isValid: boolean;
+  /** `blockedBy` entries that name no task of the graph; they add no edge */
+  unresolved: UnresolvedDependency[];
+}
+
+/**
+ * A `blockedBy` entry that does not name a task of the graph.
+ */
+export interface UnresolvedDependency {
+  /** Task whose `blockedBy` holds the entry */
+  taskId: string;
+  /** The entry as written */
+  dependency: string;
+  /** Why it was not resolved */
+  reason: string;
 }
 
 /**
@@ -287,13 +301,57 @@ export function getBlockedTasks(graph: DependencyGraph): Map<string, string[]> {
 }
 
 /**
+ * Resolve every `blockedBy` entry to a task ID of the graph.
+ *
+ * A full ID (`task:<project>/<slug>`) is kept when that task is in the graph. A bare
+ * slug resolves to the task of that slug in the same project. Any other entry is left
+ * out of the returned nodes and listed in `unresolved` with the reason.
+ *
+ * @param tasks - Array of task nodes
+ * @returns Nodes whose `blockedBy` holds only task IDs of the graph, and the entries that were not resolved
+ */
+export function resolveDependencies(tasks: TaskNode[]): {
+  tasks: TaskNode[];
+  unresolved: UnresolvedDependency[];
+} {
+  const ids = new Set(tasks.map((task) => task.id));
+  const unresolved: UnresolvedDependency[] = [];
+
+  const resolved = tasks.map((task) => {
+    const project = getProjectSlug(task.id);
+    const blockedBy: string[] = [];
+    for (const dependency of task.blockedBy) {
+      const isId = /^task:[^/]+\/[^/]+$/.test(dependency);
+      const isSlug = /^[^:/\\]+$/.test(dependency);
+      const id = isSlug ? `task:${project}/${dependency}` : dependency;
+      if ((isId || isSlug) && ids.has(id)) {
+        blockedBy.push(id);
+        continue;
+      }
+      const reason = isSlug
+        ? `no task with this slug in project ${project}`
+        : isId && getProjectSlug(dependency) !== project
+          ? `a task in project ${getProjectSlug(dependency)}: the graph covers project ${project} only`
+          : isId
+            ? `no task with this id in project ${project}`
+            : "not a task id (task:<project>/<slug>) or a task slug";
+      unresolved.push({ taskId: task.id, dependency, reason });
+    }
+    return { ...task, blockedBy };
+  });
+
+  return { tasks: resolved, unresolved };
+}
+
+/**
  * Perform a complete analysis of the task dependency graph.
  *
  * @param tasks - Array of task nodes
- * @returns Full graph analysis including sort, cycles, critical path, and blocked tasks
+ * @returns Full graph analysis including sort, cycles, critical path, blocked tasks and unresolved dependencies
  */
 export function analyzeGraph(tasks: TaskNode[]): GraphAnalysis {
-  const graph = buildGraph(tasks);
+  const { tasks: resolved, unresolved } = resolveDependencies(tasks);
+  const graph = buildGraph(resolved);
   const sorted = topologicalSort(graph);
   const cycles = detectCycles(graph);
   const criticalPath = findCriticalPath(graph);
@@ -305,6 +363,7 @@ export function analyzeGraph(tasks: TaskNode[]): GraphAnalysis {
     criticalPath,
     blocked,
     isValid: cycles.length === 0,
+    unresolved,
   };
 }
 

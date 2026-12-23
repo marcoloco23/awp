@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, writeFile, rm, access, cp, mkdtemp, readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
 import { openSocietyStore } from "@agent-workspace/store";
@@ -257,6 +258,37 @@ describe("artifact tools", () => {
     expect(noSource.isError).toBe(true);
   });
 
+  it("refuses a new slug over 100 characters but keeps updating an existing one", async () => {
+    const { handlers, server } = createFakeServer();
+    registerArtifactTools(server as never);
+    const long = "x".repeat(101);
+
+    const refused = await call(handlers, "awp_artifact_write", {
+      slug: long,
+      title: "Too long",
+      content: "Body.",
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("at most 100 characters");
+    await expect(access(join(WS, "artifacts", `${long}.md`))).rejects.toThrow();
+
+    // A record that already has a longer name (written before the cap) stays writable
+    const legacy = "y".repeat(150);
+    await call(handlers, "awp_artifact_write", { slug: "seed", title: "Seed", content: "Seed." });
+    const seed = await readFile(join(WS, "artifacts", "seed.md"), "utf-8");
+    await writeFile(
+      join(WS, "artifacts", `${legacy}.md`),
+      seed.replace("artifact:seed", `artifact:${legacy}`)
+    );
+    const updated = await call(handlers, "awp_artifact_write", {
+      slug: legacy,
+      title: "Legacy",
+      content: "Updated.",
+    });
+    expect(updated.isError).toBe(false);
+    expect(await readFile(join(WS, "artifacts", `${legacy}.md`), "utf-8")).toContain("Updated.");
+  });
+
   it("write + list + read + search round-trip", async () => {
     const { handlers, server } = createFakeServer();
     registerArtifactTools(server as never);
@@ -354,6 +386,76 @@ describe("contract tools", () => {
       scores: { completeness: 0.9, accuracy: 0.85, clarity: 0.8, timeliness: 1.0 },
     });
     expect(ev.isError).toBe(false);
+  });
+
+  it("evaluate fails as a whole when the delegate's profile is unreadable", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    const create = await call(handlers, "awp_contract_create", {
+      slug: "job",
+      delegate: "did:awp:bob",
+      delegateSlug: "bob",
+      description: "Job",
+    });
+    expect(create.isError).toBe(false);
+    const broken = '---\ntype: [unclosed\nid: "no end quote\n---\n\nHand-written notes.\n';
+    await mkdir(join(WS, "reputation"), { recursive: true });
+    await writeFile(join(WS, "reputation", "bob.md"), broken);
+    const contractBefore = await readFile(join(WS, "contracts", "job.md"), "utf-8");
+    const scores = { completeness: 0.9, accuracy: 0.9, clarity: 0.9, timeliness: 0.9 };
+
+    const ev = await call(handlers, "awp_contract_evaluate", { slug: "job", scores });
+    expect(ev.isError).toBe(true);
+    expect(ev.text).toMatch(/Refusing to overwrite reputation\/bob\.md.*could not be read/);
+    expect(await readFile(join(WS, "contracts", "job.md"), "utf-8")).toBe(contractBefore);
+    expect(await readFile(join(WS, "reputation", "bob.md"), "utf-8")).toBe(broken);
+
+    // Without the unreadable file the evaluation goes through as before
+    await rm(join(WS, "reputation", "bob.md"));
+    const ok = await call(handlers, "awp_contract_evaluate", { slug: "job", scores });
+    expect(ok.isError).toBe(false);
+    expect(ok.text).toContain("Evaluated contracts/job.md");
+  });
+
+  it("evaluate also fails when the unreadable profile differs from delegateSlug only in case", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    await call(handlers, "awp_contract_create", {
+      slug: "job",
+      delegate: "did:awp:bob",
+      delegateSlug: "bob",
+      description: "Job",
+    });
+    // A contract written before delegate slugs were checked
+    const path = join(WS, "contracts", "job.md");
+    await writeFile(path, (await readFile(path, "utf-8")).replace("delegateSlug: bob", "delegateSlug: Bob"));
+    await mkdir(join(WS, "reputation"), { recursive: true });
+    await writeFile(join(WS, "reputation", "bob.md"), '---\ntype: [unclosed\n---\n\nnotes\n');
+    const contractBefore = await readFile(path, "utf-8");
+
+    const ev = await call(handlers, "awp_contract_evaluate", {
+      slug: "job",
+      scores: { completeness: 0.9, accuracy: 0.9, clarity: 0.9, timeliness: 0.9 },
+    });
+    expect(ev.isError).toBe(true);
+    expect(ev.text).toMatch(/reputation\/bob\.md.*could not be read/);
+    expect(await readFile(path, "utf-8")).toBe(contractBefore);
+  });
+
+  it("create refuses a new delegateSlug that is not a valid slug", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    for (const delegateSlug of ["Bob", "../escape", "a/b", "x".repeat(101)]) {
+      const r = await call(handlers, "awp_contract_create", {
+        slug: "job",
+        delegate: "did:awp:bob",
+        delegateSlug,
+        description: "Job",
+      });
+      expect(r.isError, delegateSlug).toBe(true);
+      expect(r.text).toMatch(/delegate slug/);
+    }
+    expect(existsSync(join(WS, "contracts", "job.md"))).toBe(false);
   });
 });
 

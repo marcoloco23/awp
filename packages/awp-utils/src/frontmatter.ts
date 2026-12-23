@@ -16,7 +16,14 @@ export interface ParsedDocument {
 // The opening fence may be preceded by a BOM and blank lines: an editor or a paste that
 // shifts the block down must not make it read as absent. The fence itself starts at
 // column 0, so an indented "---" (a code block, a nested list) never opens frontmatter.
+// The closing fence is a line of its own at column 0 too: "a ---" or an indented "---"
+// inside the YAML (a block scalar) does not end the block.
 const FRONTMATTER_REGEX =
+  /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+// The rule before 0.12, which also closed at an indented "---" or one at the end of a
+// line ("title: t---"). Used only when the strict rule finds no mapping, so files that
+// were records before stay records.
+const LENIENT_FRONTMATTER_REGEX =
   /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 const EMPTY_FRONTMATTER_REGEX =
   /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
@@ -58,7 +65,28 @@ function splitFrontmatter(raw: string): ParsedDocument | null {
     return { data: {}, content: emptyMatch[1] ?? "" };
   }
 
-  const match = FRONTMATTER_REGEX.exec(raw);
+  let strictError: unknown;
+  try {
+    const strict = mappingBlock(FRONTMATTER_REGEX.exec(raw));
+    if (strict) return strict;
+  } catch (err) {
+    strictError = err;
+  }
+  const lenientMatch = LENIENT_FRONTMATTER_REGEX.exec(raw);
+  if (lenientMatch) {
+    try {
+      // A mapping, or null: a block that is not a mapping was body text before 0.12 too
+      return mappingBlock(lenientMatch);
+    } catch {
+      // Not YAML under the old rule either: the strict rule's result stands
+    }
+  }
+  if (strictError !== undefined) throw strictError;
+  return null;
+}
+
+/** The frontmatter of a fence match, or null when there is no match or its YAML is not a mapping. */
+function mappingBlock(match: RegExpExecArray | null): ParsedDocument | null {
   if (!match) return null;
 
   const [, yamlBlock, content] = match;

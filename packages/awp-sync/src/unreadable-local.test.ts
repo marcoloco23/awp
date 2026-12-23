@@ -144,20 +144,24 @@ describe("signal pull with an unreadable local profile", () => {
     // importSignals would create reputation/did-awp-subj.md for this subject
     await writeFile(join(local, "reputation", "did-awp-subj.md"), BROKEN);
 
-    await expect(importSignals(local, batch)).rejects.toThrow(
-      /Refusing to overwrite reputation\/did-awp-subj\.md/
-    );
+    const result = await importSignals(local, batch);
+    expect(result.heldBack).toEqual([
+      {
+        subjectDid: "did:awp:subj",
+        reason: expect.stringMatching(/reputation\/did-awp-subj\.md/),
+      },
+    ]);
     expect(await readFile(join(local, "reputation", "did-awp-subj.md"), "utf-8")).toBe(BROKEN);
   });
 
-  it("an unreadable profile under another name is left byte-identical", async () => {
+  it("an unreadable profile under another name is left byte-identical and no second profile is created", async () => {
     const batch = await remoteBatch();
     await writeFile(join(local, "reputation", "subj.md"), BROKEN);
 
-    expect(await importSignals(local, batch)).toBe(1);
+    const result = await importSignals(local, batch);
+    expect(result.unreadable.map((f) => f.path)).toEqual(["reputation/subj.md"]);
+    expect(result.heldBack.map((h) => h.subjectDid)).toEqual(["did:awp:subj"]);
     expect(await readFile(join(local, "reputation", "subj.md"), "utf-8")).toBe(BROKEN);
-    expect(await readFile(join(local, "reputation", "did-awp-subj.md"), "utf-8")).toContain(
-      "agentDid: did:awp:subj"
-    );
+    await expect(readFile(join(local, "reputation", "did-awp-subj.md"))).rejects.toThrow(/ENOENT/);
   });
 });

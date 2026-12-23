@@ -3,8 +3,13 @@ import { resolve, relative, isAbsolute } from "node:path";
 /** Pattern for valid slugs (lowercase alphanumeric with hyphens, not starting with hyphen) */
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
-/** Maximum slug length */
-const MAX_SLUG_LENGTH = 100;
+/**
+ * Maximum length of a new slug. A slug is ASCII, so this is also its size in bytes.
+ * File names are limited to 255 bytes, and the longest name built from a slug is a
+ * lock helper of a sync conflict file, `.<slug>.conflict.json.lock.break.<pid>.<uuid>.tmp`:
+ * 75 bytes more than the slug with a 7-digit pid. 100 stays well below the 180 that leaves.
+ */
+export const MAX_SLUG_LENGTH = 100;
 
 // ============================================================================
 // Agent-Friendly Normalization
@@ -235,7 +240,8 @@ export class UnsafeNameError extends Error {
 /**
  * Assert that a slug is exactly a valid slug, without rewriting it.
  *
- * Enforces the slug pattern the AWP JSON schemas define (`^[a-z0-9][a-z0-9-]*$`).
+ * Enforces the slug pattern the AWP JSON schemas define (`^[a-z0-9][a-z0-9-]*$`)
+ * and `MAX_SLUG_LENGTH`. Call it where a new name enters, not on existing records.
  * Unlike `sanitizeSlug` nothing is trimmed or lowercased, so two different inputs
  * can never resolve to the same file.
  *
@@ -244,9 +250,9 @@ export class UnsafeNameError extends Error {
  * @throws Error if the slug does not match the pattern
  */
 export function assertSlug(slug: string, label = "slug"): void {
-  if (typeof slug !== "string" || !SLUG_PATTERN.test(slug)) {
+  if (typeof slug !== "string" || !validateSlug(slug)) {
     throw new UnsafeNameError(
-      `Invalid ${label}: ${JSON.stringify(slug)}. Must be lowercase alphanumeric with hyphens, not starting with a hyphen.`
+      `Invalid ${label}: ${JSON.stringify(slug)}. Must be lowercase alphanumeric with hyphens, not starting with a hyphen, at most ${MAX_SLUG_LENGTH} characters.`
     );
   }
 }

@@ -14,9 +14,16 @@ import { loadSyncState, saveSyncState, computeArtifactDiff } from "./sync-state.
 import { createTransport } from "./transport/index.js";
 import { scanLocalArtifacts, pullArtifacts, pushArtifacts, buildFilter } from "./operations/artifact-sync.js";
 import { exportSignals, importSignals } from "./operations/signal-sync.js";
-import type { SyncResult, SyncDiffEntry, SyncOptions } from "./types.js";
+import type {
+  ExportedSignalBatch,
+  SignalSyncResult,
+  SyncResult,
+  SyncDiffEntry,
+  SyncState,
+  SyncOptions,
+} from "./types.js";
 
-/** Diff entries skipped to protect a local file that could not be read. */
+/** Diff entries skipped to protect a file that could not be read or differs only by case. */
 function refusedEntries(diffEntries: SyncDiffEntry[]): { slug: string; reason: string }[] {
   return diffEntries.filter((e) => e.refused).map((e) => ({ slug: e.slug, reason: e.reason }));
 }
@@ -40,9 +47,10 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const filter = buildFilter(options);
+      // A push sees every remote name, as push() does
       const [localArtifacts, remoteArtifacts] = await Promise.all([
         scanLocalArtifacts(this.workspace),
-        transport.listArtifacts(filter),
+        transport.listArtifacts(direction === "push" ? undefined : filter),
       ]);
 
       // Apply slug filter to local artifacts too
@@ -143,9 +151,10 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const filter = buildFilter(options);
+      // Every remote name: one the filter leaves out can still be the file a push writes
       const [localArtifacts, remoteArtifacts] = await Promise.all([
         scanLocalArtifacts(this.workspace),
-        transport.listArtifacts(filter),
+        transport.listArtifacts(),
       ]);
 
       const slugPattern = filter?.slugPattern;
@@ -168,6 +177,7 @@ export class SyncEngine {
           updated: diffEntries.filter((e) => e.action === "push").map((e) => e.slug),
           conflicts: diffEntries.filter((e) => e.action === "conflict").map((e) => e.slug),
           skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+          refused: refusedEntries(diffEntries),
           signalsSynced: 0,
         };
       }
@@ -187,6 +197,7 @@ export class SyncEngine {
         updated: pushed,
         conflicts,
         skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+        refused: refusedEntries(diffEntries),
         signalsSynced: 0,
       };
     } finally {
@@ -197,9 +208,12 @@ export class SyncEngine {
   }
 
   /**
-   * Pull reputation signals from a remote workspace.
+   * Pull reputation signals from a remote workspace. Signals of readable profiles are
+   * imported; reputation files that cannot be read, on either side, are reported, and
+   * the watermark then stays where it was so their signals follow once fixed (an
+   * import skips signals it already has).
    */
-  async pullSignals(remoteName: string, since?: string): Promise<number> {
+  async pullSignals(remoteName: string, since?: string): Promise<SignalSyncResult> {
     const remote = await getRemote(this.workspace, remoteName);
     if (!remote) throw new Error(`Remote "${remoteName}" not found`);
 
@@ -208,20 +222,20 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const syncState = await loadSyncState(this.workspace, remoteName);
-      const sinceTimestamp = since || syncState.signals.lastSyncedTimestamp;
+      const sinceTimestamp = since || watermark(syncState, "pulledThrough");
 
       const batch = await transport.readSignalsSince(sinceTimestamp);
-      const imported = await importSignals(this.workspace, batch);
+      const result = signalResult(batch, await importSignals(this.workspace, batch), "remote");
 
       // Update signal sync state
-      syncState.signals.lastSyncedTimestamp = batch.exportedAt;
-      syncState.signals.signalCount += imported;
+      advanceWatermark(syncState, "pulledThrough", isComplete(result) ? batch.exportedAt : undefined);
+      syncState.signals.signalCount += result.imported;
       syncState.lastSync = new Date().toISOString();
       await saveSyncState(this.workspace, remoteName, syncState);
 
       await touchRemoteSync(this.workspace, remoteName);
 
-      return imported;
+      return result;
     } finally {
       await transport.disconnect();
     }
@@ -229,9 +243,10 @@ export class SyncEngine {
 
   /**
    * Push reputation signals to a remote workspace.
-   * Exports local signals and writes them into the remote workspace.
+   * Exports local signals and writes them into the remote workspace. Unreadable
+   * reputation files are handled as in `pullSignals`.
    */
-  async pushSignals(remoteName: string): Promise<number> {
+  async pushSignals(remoteName: string): Promise<SignalSyncResult> {
     const remote = await getRemote(this.workspace, remoteName);
     if (!remote) throw new Error(`Remote "${remoteName}" not found`);
 
@@ -249,22 +264,22 @@ export class SyncEngine {
     }
 
     const syncState = await loadSyncState(this.workspace, remoteName);
-    const batch = await exportSignals(this.workspace, syncState.signals.lastSyncedTimestamp);
+    const batch = await exportSignals(this.workspace, watermark(syncState, "pushedThrough"));
 
-    if (batch.signals.length === 0) return 0;
+    if (batch.signals.length === 0) return signalResult(batch, undefined, "local");
 
     // Import signals directly into the remote workspace
-    const imported = await importSignals(remote.url, batch);
+    const result = signalResult(batch, await importSignals(remote.url, batch), "local");
 
     // Update signal sync state
-    syncState.signals.lastSyncedTimestamp = batch.exportedAt;
-    syncState.signals.signalCount += imported;
+    advanceWatermark(syncState, "pushedThrough", isComplete(result) ? batch.exportedAt : undefined);
+    syncState.signals.signalCount += result.imported;
     syncState.lastSync = new Date().toISOString();
     await saveSyncState(this.workspace, remoteName, syncState);
 
     await touchRemoteSync(this.workspace, remoteName);
 
-    return imported;
+    return result;
   }
 
   /** Update sync state watermarks after a pull operation */
@@ -324,4 +339,53 @@ export class SyncEngine {
     syncState.lastSync = new Date().toISOString();
     await saveSyncState(this.workspace, remoteName, syncState);
   }
+}
+
+/**
+ * One result from the sending side's batch and the receiving side's import. Paths are
+ * prefixed with the side they are on when it is not the side the command runs in.
+ */
+function signalResult(
+  batch: ExportedSignalBatch,
+  received: SignalSyncResult | undefined,
+  batchSide: "local" | "remote"
+): SignalSyncResult {
+  const sent = (path: string) => (batchSide === "remote" ? `remote:${path}` : path);
+  const got = (path: string) => (batchSide === "local" ? `remote:${path}` : path);
+  return {
+    imported: received?.imported ?? 0,
+    unreadable: [
+      ...(batch.unreadable ?? []).map((f) => ({ ...f, path: sent(f.path) })),
+      ...(received?.unreadable ?? []).map((f) => ({ ...f, path: got(f.path) })),
+    ],
+    heldBack: received?.heldBack ?? [],
+    notRecords: [...(batch.notRecords ?? []).map(sent), ...(received?.notRecords ?? []).map(got)],
+  };
+}
+
+/**
+ * Whether the watermark may move past this batch: every reputation file on either side
+ * was read, and every subject's signals were placed on the receiving side
+ */
+function isComplete(result: SignalSyncResult): boolean {
+  return result.unreadable.length === 0 && result.heldBack.length === 0;
+}
+
+type SignalDirection = "pulledThrough" | "pushedThrough";
+
+/** Where a direction's sync starts: its own watermark, else the single one of 0.11 */
+function watermark(state: SyncState, direction: SignalDirection): string {
+  return state.signals[direction] ?? state.signals.lastSyncedTimestamp;
+}
+
+/**
+ * Move a direction's watermark to `to` (left where it is when undefined), set both
+ * directions, and keep the 0.11 field at the earlier of them for older versions.
+ */
+function advanceWatermark(state: SyncState, direction: SignalDirection, to: string | undefined): void {
+  const pulled = direction === "pulledThrough" && to ? to : watermark(state, "pulledThrough");
+  const pushed = direction === "pushedThrough" && to ? to : watermark(state, "pushedThrough");
+  state.signals.pulledThrough = pulled;
+  state.signals.pushedThrough = pushed;
+  state.signals.lastSyncedTimestamp = new Date(pulled) < new Date(pushed) ? pulled : pushed;
 }

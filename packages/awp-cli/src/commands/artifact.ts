@@ -1,5 +1,6 @@
 import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter, ProvenanceEntry } from "@agent-workspace/core";
+import { MAX_SLUG_LENGTH } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail } from "../lib/cli-utils.js";
 import {
   validateSlug,
@@ -21,7 +22,7 @@ export async function artifactCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*`);
+    console.error(`Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*, at most ${MAX_SLUG_LENGTH} characters`);
     process.exit(1);
   }
 

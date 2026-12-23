@@ -9,7 +9,7 @@
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { AWP_VERSION } from "@agent-workspace/core";
+import { PACKAGE_VERSION } from "./version.js";
 import { registerArtifactTools } from "./tools/artifact.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerContractTools } from "./tools/contract.js";
@@ -136,7 +136,7 @@ export function createAwpMcpServer(options?: CreateAwpMcpServerOptions): {
 
   const server = new McpServer({
     name: options?.name ?? (role === "admin" ? "awp-workspace" : `awp-workspace-${role}`),
-    version: AWP_VERSION,
+    version: PACKAGE_VERSION,
   });
 
   // Wrap registerTool to enforce exact role-filtered toolsets deterministically

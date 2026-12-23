@@ -2,6 +2,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   REQUIRED_FILES,
+  SCAFFOLD_FILES,
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
   REPUTATION_DIR,
@@ -183,7 +184,10 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
         console.log(`  [SKIP] ${file} — no AWP frontmatter`);
       }
     } catch {
-      // Optional file doesn't exist — fine
+      // Optional file doesn't exist — noted for the files `awp init` creates
+      if ((SCAFFOLD_FILES as readonly string[]).includes(file)) {
+        console.log(`  [INFO] ${file} — optional file not present`);
+      }
     }
   }
 

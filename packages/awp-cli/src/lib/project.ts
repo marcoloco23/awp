@@ -12,15 +12,9 @@ import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 import { fileExists } from "./workspace.js";
 import { computeDecayedScore } from "./reputation.js";
 
-const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const TASK_ID_PATTERN = /^task:[a-z0-9][a-z0-9-]*\/([a-z0-9][a-z0-9-]*)$/;
 
-/**
- * Validate a slug.
- */
-export function validateSlug(slug: string): boolean {
-  return SLUG_PATTERN.test(slug);
-}
+export { validateSlug } from "@agent-workspace/utils";
 
 /**
  * Get the file path for a project slug.
