@@ -1,4 +1,11 @@
-import { existsSync, lstatSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import {
   access,
   chmod,
@@ -7,8 +14,10 @@ import {
   readFile,
   realpath,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -23,7 +32,31 @@ import {
   type GateToolCall,
 } from "@agent-workspace/utils/gate";
 import { initCommand } from "./init.js";
-import { fleetDir, gatePaths, gitInfo, isFleetWorkspace, localDay } from "../lib/gate-fast.js";
+import {
+  fleetDir,
+  gatePaths,
+  gitCommonDir,
+  gitInfo,
+  isFleetWorkspace,
+  localDay,
+  USER_REPOS_FILE,
+} from "../lib/gate-fast.js";
+import {
+  gitIgnores,
+  mainCheckoutDir,
+  occupied,
+  otherWorktrees,
+  readText,
+  readWorktreeScript,
+  repoLayout,
+  worktreeChainLine,
+  WORKTREE_HOOK_MARK,
+  worktreeHookPaths,
+  worktreeHookState,
+  worktreeScript,
+  worktreeStub,
+  type RepoLayout,
+} from "../lib/gate-worktrees.js";
 import {
   addGateHook,
   buildGateReport,
@@ -34,7 +67,9 @@ import {
   gateHookHandler,
   gateHookKind,
   gateHookTarget,
+  gateHookVariant,
   gatePostHandler,
+  gateUserHookHandler,
   hasGateHook,
   loadFleetPolicy,
   parseSince,
@@ -125,7 +160,7 @@ interface SettingsFile {
   settings: unknown;
 }
 
-/** Read a project's local Claude Code settings, following a symlink to the file that holds them */
+/** Read a project's local Claude Code settings, following a symlink to the file that holds them. Throws with the reason it cannot. */
 async function readSettings(file: string): Promise<SettingsFile> {
   let target = file;
   let raw: string | undefined;
@@ -136,13 +171,13 @@ async function readSettings(file: string): Promise<SettingsFile> {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     // No file yet; a link to nowhere is not followed
     if (statSync(file, { throwIfNoEntry: false }) === undefined && existsSyncNoFollow(file))
-      fail(`${file} is a link to a file that does not exist. Nothing was changed.`);
+      throw new Error(`${file} is a link to a file that does not exist. Nothing was changed.`);
   }
   if (raw === undefined) return { file, target, raw, settings: {} };
   try {
     return { file, target, raw, settings: JSON.parse(raw) as unknown };
   } catch {
-    return fail(
+    throw new Error(
       `${file} is not valid JSON. Nothing was changed; fix the file, then run the command again.`
     );
   }
@@ -150,7 +185,7 @@ async function readSettings(file: string): Promise<SettingsFile> {
 
 /**
  * Write the settings back to the file that holds them, keeping its mode. A
- * read-only file is refused, not replaced.
+ * read-only file is refused, not replaced. Throws with the reason it cannot.
  */
 async function writeSettings(from: SettingsFile, content: string): Promise<void> {
   if (from.raw === undefined) {
@@ -161,7 +196,7 @@ async function writeSettings(from: SettingsFile, content: string): Promise<void>
   try {
     await access(from.target, constants.W_OK);
   } catch {
-    fail(
+    throw new Error(
       `${from.file} is read-only. Nothing was changed; make it writable, then run the command again.`
     );
   }
@@ -169,17 +204,50 @@ async function writeSettings(from: SettingsFile, content: string): Promise<void>
   try {
     await atomicWriteFile(from.target, content);
   } catch (err) {
-    fail(`Cannot write ${from.target}: ${(err as Error).message}. Nothing was changed.`);
+    throw new Error(`Cannot write ${from.target}: ${(err as Error).message}. Nothing was changed.`);
   }
   await chmod(from.target, mode & 0o7777);
 }
 
-/** The new text of the settings file, or exit with the reason it cannot be written back */
-function nextSettingsText(from: SettingsFile, next: unknown): string {
+/** A settings file and what a command makes of it */
+interface SettingsChange {
+  from: SettingsFile;
+  /** False when the settings stay as they are */
+  changed: boolean;
+  /** The text the file gets (its own text when nothing changes) */
+  content: string;
+}
+
+/** Read a settings file and apply `change` to it; throws with the reason it cannot be done */
+async function planSettings(
+  file: string,
+  change: (settings: unknown) => unknown
+): Promise<SettingsChange> {
+  const from = await readSettings(file);
+  let next: unknown;
   try {
-    return settingsText(next, from.raw);
+    next = change(from.settings);
   } catch (err) {
-    return fail(`${from.file}: ${(err as Error).message}. Nothing was changed.`);
+    throw new Error(`${file}: ${(err as Error).message}. Nothing was changed.`);
+  }
+  const changed = next !== from.settings;
+  if (!changed && from.raw !== undefined) return { from, changed, content: from.raw };
+  try {
+    return { from, changed, content: settingsText(next, from.raw) };
+  } catch (err) {
+    throw new Error(`${from.file}: ${(err as Error).message}. Nothing was changed.`);
+  }
+}
+
+/** `planSettings`, or exit with its reason */
+async function planSettingsOrFail(
+  file: string,
+  change: (settings: unknown) => unknown
+): Promise<SettingsChange> {
+  try {
+    return await planSettings(file, change);
+  } catch (err) {
+    return fail((err as Error).message);
   }
 }
 
@@ -200,48 +268,319 @@ async function rememberProject(project: string, installed: boolean): Promise<voi
     if (installed) known.add(project);
     else known.delete(project);
     await atomicWriteFile(file, JSON.stringify([...known].sort(), null, 2) + "\n");
+    await writeUserRepos(fleet, [...known]);
   });
 }
 
-/** awp gate install <project-dir> — add the hook to the project's .claude/settings.local.json */
-export async function gateInstallCommand(
-  projectDir: string,
-  options: { print?: boolean; sync?: boolean; enforce?: boolean; strict?: boolean }
-): Promise<void> {
-  if (options.strict && !options.enforce) fail("--strict belongs to --enforce.");
-  const project = requireProjectDir(projectDir);
-  const file = settingsPath(project);
-  const from = await readSettings(file);
-  const { settings } = from;
-  let next: unknown;
-  try {
-    next = addGateHook(
-      settings,
-      gateHookHandler(process.execPath, HOOK_ENTRY, {
-        sync: options.sync,
-        enforce: options.enforce,
-        strict: options.strict,
-      })
-    );
-    // The enforcing hook hears from Claude Code when a call it handed to the prompt ran
-    next = setGatePostHooks(
-      next,
-      options.enforce ? gatePostHandler(process.execPath, HOOK_ENTRY) : undefined
-    );
-  } catch (err) {
-    fail(`${file}: ${(err as Error).message}. Nothing was changed.`);
+/** The git directories of the installed projects, for the user-level hook (`gate/user-repos`) */
+async function writeUserRepos(fleet: string, projects: string[]): Promise<void> {
+  // One path per line: a git directory with a line end in its path cannot be listed
+  const dirs = new Set(
+    projects.flatMap((dir) => gitCommonDir(dir) ?? []).filter((dir) => !dir.includes("\n"))
+  );
+  await atomicWriteFile(join(fleet, USER_REPOS_FILE), [...dirs].sort().join("\n") + "\n");
+}
+
+/** Where the user-level hook goes: Claude Code's user settings */
+const userSettingsPath = (): string => join(homedir(), ".claude", "settings.json");
+
+/** A worktree's settings file and what install or uninstall makes of it, or why it is left alone */
+type WorktreeTarget =
+  | { dir: string; file: string; plan: SettingsChange }
+  | { dir: string; file: string; skipped: string }
+  | { dir: string; file: string; kept: GateVariant };
+
+type GateVariant = NonNullable<ReturnType<typeof gateHookVariant>>;
+const VARIANT_RANK: Record<GateVariant, number> = { shadow: 1, enforce: 2, strict: 3 };
+const VARIANT_NAME: Record<GateVariant, string> = {
+  shadow: "shadow",
+  enforce: "enforcing",
+  strict: "strict enforcing",
+};
+
+/**
+ * The worktrees' settings and what `change` makes of each. With `stronger`, an
+ * entry of a stronger kind than the one asked for is kept, not lowered.
+ */
+async function planWorktrees(
+  layout: RepoLayout | undefined,
+  change: (settings: unknown) => unknown,
+  stronger?: (settings: unknown) => GateVariant | undefined
+): Promise<WorktreeTarget[]> {
+  const targets: WorktreeTarget[] = [];
+  for (const { dir, missing, worktree } of layout ? otherWorktrees(layout) : []) {
+    const file = settingsPath(dir);
+    if (missing) {
+      targets.push({
+        dir,
+        file,
+        skipped: worktree.prunable
+          ? `the worktree's directory is missing ("git worktree prune" removes its entry)`
+          : "the directory does not exist in this worktree",
+      });
+      continue;
+    }
+    try {
+      const plan = await planSettings(file, change);
+      const kept = stronger?.(plan.from.settings);
+      targets.push(kept ? { dir, file, kept } : { dir, file, plan });
+    } catch (err) {
+      targets.push({ dir, file, skipped: (err as Error).message });
+    }
   }
-  const content =
-    next === settings && from.raw !== undefined ? from.raw : nextSettingsText(from, next);
-  if (options.print) {
-    console.log(`# ${file}${next === settings ? " (no change)" : ""}`);
-    process.stdout.write(content);
+  return targets;
+}
+
+/** Write the planned worktree settings; one line each */
+async function writeWorktrees(
+  targets: WorktreeTarget[],
+  done: string,
+  already: string
+): Promise<void> {
+  for (const t of targets) {
+    if ("skipped" in t) {
+      console.log(`  Skipped the worktree ${t.dir}: ${t.skipped}`);
+      continue;
+    }
+    if ("kept" in t) {
+      console.log(
+        `  Kept the ${VARIANT_NAME[t.kept]} entry in ${t.file}: it is stronger than the one asked for. To lower it as well, run the install again with --downgrade.`
+      );
+      continue;
+    }
+    if (!t.plan.changed) {
+      console.log(`  Worktree: ${already} ${t.file}.`);
+      continue;
+    }
+    try {
+      await writeSettings(t.plan.from, t.plan.content);
+      console.log(`  Worktree: ${done} ${t.file}.`);
+    } catch (err) {
+      console.log(`  Skipped the worktree ${t.dir}: ${(err as Error).message}`);
+    }
+  }
+}
+
+function printPlans(main: { file: string; plan: SettingsChange }, targets: WorktreeTarget[]): void {
+  console.log(`# ${main.file}${main.plan.changed ? "" : " (no change)"}`);
+  process.stdout.write(main.plan.content);
+  for (const t of targets) {
+    if ("skipped" in t) {
+      console.log(`# ${t.file} (skipped: ${t.skipped})`);
+      continue;
+    }
+    if ("kept" in t) {
+      console.log(`# ${t.file} (kept: its ${VARIANT_NAME[t.kept]} entry is stronger)`);
+      continue;
+    }
+    console.log(`# ${t.file}${t.plan.changed ? "" : " (no change)"}`);
+    process.stdout.write(t.plan.content);
+  }
+}
+
+/**
+ * Add (with `content`) or remove (undefined) this project's entry in the
+ * script that git's `post-checkout` hook runs for a new worktree, and the hook
+ * itself when the repository has none of its own. Anything else at the hook's
+ * path, a link to nowhere included, is never changed: the line that chains the
+ * gate's script is printed instead. `keep` says when an entry already there
+ * stays (a stronger kind). Under a lock, so that two installs at once keep
+ * each other's entries.
+ */
+async function updateWorktreeHook(
+  layout: RepoLayout,
+  content: string | undefined,
+  print: boolean,
+  keep?: (entry: string) => GateVariant | undefined
+): Promise<void> {
+  const { script, stub, writable } = worktreeHookPaths(layout);
+  const key = layout.rel === "" ? "." : layout.rel;
+  if (content !== undefined && !writable) {
+    console.log(
+      `New worktrees: core.hooksPath sends git's hooks to ${layout.hooksDir}, so the gate writes no git hook. A worktree created from now on has no gate hook until you run this install again ("awp gate status" lists such worktrees).`
+    );
     return;
   }
-  if (next === settings) {
+  const stubText = worktreeStub(script);
+  const next = (entries: Map<string, string>): string | undefined => {
+    const before = entries.get(key);
+    if (content === undefined) entries.delete(key);
+    else if (before === undefined || !keep?.(before)) entries.set(key, content);
+    return entries.size > 0 ? worktreeScript(entries) : undefined;
+  };
+  if (print) {
+    const nextScript = next(readWorktreeScript(readText(script)));
+    if (nextScript !== undefined) {
+      console.log(`# ${script}`);
+      process.stdout.write(nextScript);
+      const hook = readText(stub);
+      if (!occupied(stub) || hook?.includes(WORKTREE_HOOK_MARK)) {
+        console.log(`# ${stub}`);
+        process.stdout.write(stubText);
+      }
+    }
+    return;
+  }
+  if (content === undefined && !occupied(dirname(script))) return;
+  await mkdir(dirname(script), { recursive: true });
+  await withFileLock(script, async () => {
+    const nextScript = next(readWorktreeScript(readText(script)));
+    const hook = readText(stub);
+    const there = occupied(stub);
+    const ours = hook !== undefined && hook.includes(WORKTREE_HOOK_MARK);
+    if (nextScript === undefined) {
+      const had = occupied(script);
+      if (had) await unlink(script);
+      if (ours && hook === stubText) await unlink(stub);
+      else if (ours)
+        console.log(
+          `Left ${stub}: it carries the gate's mark but is not what the gate wrote. Delete it if nothing in it is needed.`
+        );
+      else if (had && hook !== undefined && hook.includes(script))
+        console.log(
+          `Removed ${script}. ${stub} still names it; that line does nothing without the file, and you can delete it.`
+        );
+      return;
+    }
+    if (readText(script) !== nextScript) await atomicWriteFile(script, nextScript);
+    await chmod(script, 0o755);
+    if (!there || (ours && hook !== stubText)) {
+      await atomicWriteFile(stub, stubText);
+      await chmod(stub, 0o755);
+    }
+    if (content === undefined) return;
+    if (there && !ours && !hook?.includes(script)) {
+      console.log(
+        `New worktrees: NOT COVERED. ${stub} belongs to the repository and was left alone. To give new worktrees the gate hook, add this line to it:`
+      );
+      console.log(`  ${worktreeChainLine(script)}`);
+    } else console.log(`New worktrees get the hook entry from git's post-checkout hook (${stub}).`);
+  });
+}
+
+/** The lines the gate adds to `<git dir>/info/exclude`; uninstall removes exactly these */
+const EXCLUDE_LINES = [
+  "# Added by awp gate install for Claude Code's local settings; awp gate uninstall removes these two lines",
+  "**/.claude/settings.local.json",
+].join("\n");
+
+/**
+ * Keep the gate's settings files out of `git status`: add a line to the
+ * repository's `info/exclude` unless git already ignores the file, and take it
+ * out again (only the gate's own lines, unchanged) when no project of the
+ * repository has the gate any more.
+ */
+async function updateExclude(
+  layout: RepoLayout,
+  project: string,
+  add: boolean,
+  print: boolean
+): Promise<void> {
+  const file = join(layout.commonDir, "info", "exclude");
+  const has = (text: string | undefined): boolean =>
+    text !== undefined &&
+    (text.startsWith(`${EXCLUDE_LINES}\n`) || text.includes(`\n${EXCLUDE_LINES}\n`));
+  if (add) {
+    if (gitIgnores(project, ".claude/settings.local.json") !== false) return;
+    if (print) {
+      console.log(`# ${file} (appended)`);
+      console.log(EXCLUDE_LINES);
+      return;
+    }
+    await mkdir(dirname(file), { recursive: true });
+    await withFileLock(file, async () => {
+      const text = readText(file) ?? "";
+      if (has(text)) return;
+      await atomicWriteFile(
+        file,
+        `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${EXCLUDE_LINES}\n`
+      );
+      console.log(
+        `Added "**/.claude/settings.local.json" to ${file}, so that git status does not list the gate's settings files ("awp gate uninstall" takes it out again).`
+      );
+    });
+    return;
+  }
+  if (print || !has(readText(file))) return;
+  const fleet = fleetDir();
+  const left = isFleetWorkspace(fleet)
+    ? ((await loadJsonFile<string[]>(gatePaths(fleet).projects)) ?? [])
+    : [];
+  if (left.some((dir) => gitCommonDir(dir) === layout.commonDir)) return;
+  await withFileLock(file, async () => {
+    const text = readText(file);
+    if (text === undefined || !has(text)) return;
+    const at = text.startsWith(`${EXCLUDE_LINES}\n`) ? 0 : text.indexOf(`\n${EXCLUDE_LINES}\n`) + 1;
+    await atomicWriteFile(file, text.slice(0, at) + text.slice(at + EXCLUDE_LINES.length + 1));
+    console.log(`Removed the gate's lines from ${file}.`);
+  });
+}
+
+/** awp gate install <project-dir> — add the hook to the project's .claude/settings.local.json and its worktrees' */
+export async function gateInstallCommand(
+  projectDir: string | undefined,
+  options: {
+    print?: boolean;
+    sync?: boolean;
+    enforce?: boolean;
+    strict?: boolean;
+    user?: boolean;
+    downgrade?: boolean;
+  }
+): Promise<void> {
+  if (options.strict && !options.enforce) fail("--strict belongs to --enforce.");
+  if (options.user) return gateUserInstall(projectDir, options);
+  if (projectDir === undefined) return fail("Give a project directory, or --user.");
+  const project = requireProjectDir(projectDir);
+  const file = settingsPath(project);
+  const change = (settings: unknown): unknown =>
+    // The enforcing hook hears from Claude Code when a call it handed to the prompt ran
+    setGatePostHooks(
+      addGateHook(
+        settings,
+        gateHookHandler(process.execPath, HOOK_ENTRY, {
+          sync: options.sync,
+          enforce: options.enforce,
+          strict: options.strict,
+        })
+      ),
+      options.enforce ? gatePostHandler(process.execPath, HOOK_ENTRY) : undefined
+    );
+  // An entry elsewhere that is stronger than the one asked for stays, unless --downgrade
+  const asked: GateVariant = options.strict ? "strict" : options.enforce ? "enforce" : "shadow";
+  const stronger = (settings: unknown): GateVariant | undefined => {
+    const there = gateHookVariant(settings);
+    return there && !options.downgrade && VARIANT_RANK[there] > VARIANT_RANK[asked]
+      ? there
+      : undefined;
+  };
+  const keepEntry = (entry: string): GateVariant | undefined => {
+    try {
+      return stronger(JSON.parse(entry));
+    } catch {
+      return undefined;
+    }
+  };
+  const plan = await planSettingsOrFail(file, change);
+  const layout = repoLayout(project);
+  const worktrees = await planWorktrees(layout, change, stronger);
+  const fresh = settingsText(change({}), undefined);
+  if (options.print) {
+    printPlans({ file, plan }, worktrees);
+    if (layout) {
+      await updateWorktreeHook(layout, fresh, true, keepEntry);
+      await updateExclude(layout, project, true, true);
+    }
+    return;
+  }
+  if (!plan.changed) {
     console.log(`The gate hook is already installed in ${file}.`);
   } else {
-    await writeSettings(from, content);
+    try {
+      await writeSettings(plan.from, plan.content);
+    } catch (err) {
+      fail((err as Error).message);
+    }
     console.log(
       `Installed the ${options.enforce ? "enforcing gate hook" : "gate hook"} in ${file}.`
     );
@@ -253,7 +592,21 @@ export async function gateInstallCommand(
       "Sessions that are already running in this project pick it up when Claude Code reloads its settings."
     );
   }
-  await rememberProject(project, true);
+  await writeWorktrees(
+    worktrees,
+    "installed the gate hook in",
+    "the gate hook is already installed in"
+  );
+  if (layout) {
+    await updateWorktreeHook(layout, fresh, false, keepEntry);
+    await updateExclude(layout, project, true, false);
+  }
+  // A project is known by its main checkout, which outlives the worktrees
+  const main = layout ? mainCheckoutDir(layout) : undefined;
+  const record =
+    main !== undefined && layout && layout.worktrees[0].path !== layout.top ? main : project;
+  if (record !== project) console.log(`Recorded the project as its main checkout, ${record}.`);
+  await rememberProject(record, true);
   if (!isFleetWorkspace(fleetDir())) {
     console.log(
       `The fleet workspace ${fleetDir()} does not exist yet: the hook does nothing until you run "awp gate init".`
@@ -261,35 +614,123 @@ export async function gateInstallCommand(
   }
 }
 
-/** awp gate uninstall <project-dir> — remove the hook from the project's settings */
+/** awp gate uninstall <project-dir> — remove the hook from the project's settings and its worktrees' */
 export async function gateUninstallCommand(
-  projectDir: string,
-  options: { print?: boolean }
+  projectDir: string | undefined,
+  options: { print?: boolean; user?: boolean }
 ): Promise<void> {
+  if (options.user) return gateUserUninstall(projectDir, options);
+  if (projectDir === undefined) return fail("Give a project directory, or --user.");
   const project = requireProjectDir(projectDir);
   const file = settingsPath(project);
-  const from = await readSettings(file);
-  const { settings } = from;
-  let next: unknown;
-  try {
-    next = setGatePostHooks(removeGateHook(settings), undefined);
-  } catch (err) {
-    fail(`${file}: ${(err as Error).message}. Nothing was changed.`);
-  }
-  const content =
-    next === settings && from.raw !== undefined ? from.raw : nextSettingsText(from, next);
+  const change = (settings: unknown): unknown =>
+    setGatePostHooks(removeGateHook(settings), undefined);
+  const plan = await planSettingsOrFail(file, change);
+  const layout = repoLayout(project);
+  const worktrees = await planWorktrees(layout, change);
   if (options.print) {
-    console.log(`# ${file}${next === settings ? " (no change)" : ""}`);
-    process.stdout.write(content);
+    printPlans({ file, plan }, worktrees);
     return;
   }
-  if (next === settings) {
+  if (!plan.changed) {
     console.log(`The gate hook is not installed in ${file}.`);
   } else {
-    await writeSettings(from, content);
+    try {
+      await writeSettings(plan.from, plan.content);
+    } catch (err) {
+      fail((err as Error).message);
+    }
     console.log(`Removed the gate hook from ${file}.`);
   }
+  await writeWorktrees(
+    worktrees,
+    "removed the gate hook from",
+    "the gate hook is not installed in"
+  );
+  if (layout) await updateWorktreeHook(layout, undefined, false);
+  const main = layout ? mainCheckoutDir(layout) : undefined;
   await rememberProject(project, false);
+  if (main !== undefined && main !== project) await rememberProject(main, false);
+  if (layout) await updateExclude(layout, project, false, false);
+}
+
+/** awp gate install --user — the hook in the user's Claude Code settings, acting only in installed projects */
+async function gateUserInstall(
+  projectDir: string | undefined,
+  options: { print?: boolean; sync?: boolean; enforce?: boolean; strict?: boolean }
+): Promise<void> {
+  if (projectDir !== undefined)
+    fail("--user installs one hook for every installed project: give no project directory.");
+  if (options.strict)
+    fail(
+      "--strict is not offered with --user: a missing node binary would block every tool call of every session on this machine."
+    );
+  const file = userSettingsPath();
+  const plan = await planSettingsOrFail(file, (settings) =>
+    addGateHook(
+      settings,
+      gateUserHookHandler(process.execPath, HOOK_ENTRY, {
+        sync: options.sync,
+        enforce: options.enforce,
+      })
+    )
+  );
+  if (options.print) {
+    console.log(`# ${file}${plan.changed ? "" : " (no change)"}`);
+    process.stdout.write(plan.content);
+    return;
+  }
+  if (!plan.changed) console.log(`The user-level gate hook is already installed in ${file}.`);
+  else {
+    try {
+      await writeSettings(plan.from, plan.content);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+    console.log(
+      `Installed the user-level ${options.enforce ? "enforcing gate hook" : "gate hook"} in ${file}.`
+    );
+  }
+  console.log(
+    'It runs for every tool call of every Claude Code session of this user. Outside the repositories of the installed projects ("awp gate status") it ends after a test made of shell built-ins, without starting node (git only for a worktree whose .git file holds a relative path); inside them it does what the project hook does, unless the session\'s own settings already run the project hook. The test looks at the directory Claude Code starts the hook in, which need not follow a cd inside the session.'
+  );
+  const fleet = fleetDir();
+  if (!isFleetWorkspace(fleet)) {
+    console.log(
+      `The fleet workspace ${fleet} does not exist yet: the hook does nothing until you run "awp gate init" and install a project.`
+    );
+    return;
+  }
+  const projects = gatePaths(fleet).projects;
+  await withFileLock(projects, async () =>
+    writeUserRepos(fleet, (await loadJsonFile<string[]>(projects)) ?? [])
+  );
+}
+
+/** awp gate uninstall --user */
+async function gateUserUninstall(
+  projectDir: string | undefined,
+  options: { print?: boolean }
+): Promise<void> {
+  if (projectDir !== undefined)
+    fail("--user removes the user-level hook: give no project directory.");
+  const file = userSettingsPath();
+  const plan = await planSettingsOrFail(file, (settings) => removeGateHook(settings));
+  if (options.print) {
+    console.log(`# ${file}${plan.changed ? "" : " (no change)"}`);
+    process.stdout.write(plan.content);
+    return;
+  }
+  if (!plan.changed) {
+    console.log(`The user-level gate hook is not installed in ${file}.`);
+    return;
+  }
+  try {
+    await writeSettings(plan.from, plan.content);
+  } catch (err) {
+    fail((err as Error).message);
+  }
+  console.log(`Removed the user-level gate hook from ${file}.`);
 }
 
 /** Whether the hook is in a project's settings, and whether what it points at is there */
@@ -323,6 +764,108 @@ async function projectState(project: string): Promise<{
   return gone !== undefined
     ? { hook: "installed but not running", problem: `${gone} does not exist`, ...extra }
     : { hook: "installed", ...extra };
+}
+
+/** Which gate handler a settings file holds: shadow, enforce, strict; undefined for none or an unreadable file */
+function variantOf(file: string): "shadow" | "enforce" | "strict" | undefined {
+  try {
+    return gateHookVariant(JSON.parse(readFileSync(file, "utf-8")));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The command that gives every worktree the hook the project has */
+function installCommandFor(file: string, project: string): string {
+  const variant = variantOf(file);
+  let settings: unknown;
+  try {
+    settings = JSON.parse(readFileSync(file, "utf-8"));
+  } catch {
+    // Not installed
+  }
+  const flags =
+    variant === "strict"
+      ? "--enforce --strict "
+      : variant === "enforce"
+        ? "--enforce "
+        : gateHookKind(settings) === "sync"
+          ? "--sync "
+          : "";
+  return `awp gate install ${flags}${project}`;
+}
+
+/** Why install cannot change a settings file that is there: not JSON, read-only, a link to nothing */
+function settingsProblem(file: string): string | undefined {
+  if (!occupied(file)) return undefined;
+  let text: string;
+  try {
+    text = readFileSync(file, "utf-8");
+  } catch {
+    return existsSync(file) ? "SETTINGS FILE CANNOT BE READ" : "SETTINGS FILE IS A LINK TO NOTHING";
+  }
+  try {
+    JSON.parse(text);
+  } catch {
+    return "SETTINGS FILE NOT VALID JSON";
+  }
+  try {
+    accessSync(file, fsConstants.W_OK);
+  } catch {
+    return "SETTINGS FILE READ-ONLY";
+  }
+  return undefined;
+}
+
+/**
+ * The worktrees of a project's repository and whether each has the gate's
+ * hook entry, of the same kind as the project's. Nothing outside a git
+ * repository, or without git.
+ */
+function worktreeStatus(project: string, userHook: string | undefined): Record<string, unknown> {
+  if (!existsSync(project)) return {};
+  const layout = repoLayout(project);
+  if (!layout) return {};
+  const own = variantOf(settingsPath(project));
+  const fix = installCommandFor(settingsPath(project), project);
+  const worktrees: Record<string, unknown>[] = [];
+  let present = 0;
+  let uncovered = 0;
+  let unwritable = 0;
+  for (const { dir, missing } of otherWorktrees(layout)) {
+    if (missing) {
+      worktrees.push({ dir, hook: "missing" });
+      continue;
+    }
+    present++;
+    const hook = variantOf(settingsPath(dir));
+    const problem = hook === undefined ? settingsProblem(settingsPath(dir)) : undefined;
+    worktrees.push({
+      dir,
+      hook: hook ?? "none",
+      ...(problem ? { problem, file: settingsPath(dir) } : {}),
+      ...(hook === undefined && userHook !== undefined ? { userHook } : {}),
+    });
+    if (own === undefined || (hook ?? userHook) === own) continue;
+    if (problem) unwritable++;
+    else uncovered++;
+  }
+  const next = worktreeHookState(layout);
+  return {
+    worktrees,
+    newWorktrees: {
+      covered: next.covered,
+      ...(next.covered ? { via: next.stub } : { reason: next.reason }),
+      ...(next.modified ? { modified: next.modified } : {}),
+      ...(next.covered ? {} : { fix }),
+      ...(next.reason?.includes("is not the gate's")
+        ? { chainLine: worktreeChainLine(next.script) }
+        : {}),
+    },
+    uncovered,
+    ...(unwritable > 0 ? { unwritable } : {}),
+    ...(uncovered + unwritable > 0 ? { worktreesTotal: present, fix } : {}),
+  };
 }
 
 /**
@@ -375,6 +918,9 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     mode: "shadow",
     hookEntry: HOOK_ENTRY,
   };
+  const userVariant = variantOf(userSettingsPath());
+  const userHook = userVariant ? { file: userSettingsPath(), hook: userVariant } : undefined;
+  if (userHook) status.userHook = userHook;
   if (!initialised) {
     // The enforcing hook counts and logs what it did without a workspace
     const days = await readTally(fleet).catch(() => ({}));
@@ -427,7 +973,11 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       policy,
       interruptedCommit: await interruptedCommitPending(fleet).catch(() => false),
       projects: await Promise.all(
-        projects.map(async (dir) => ({ dir, ...(await projectState(dir)) }))
+        projects.map(async (dir) => ({
+          dir,
+          ...(await projectState(dir)),
+          ...worktreeStatus(dir, userHook?.hook),
+        }))
       ),
       observations: {
         total: report.observations,
@@ -474,6 +1024,7 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     );
   else console.log("Mode: shadow (records, never blocks)");
   console.log(`Hook entry: ${HOOK_ENTRY}`);
+  if (userHook) console.log(`User-level hook: ${userHook.hook} in ${userHook.file}`);
   const without = status.withoutWorkspace as
     | { failOpen: { total: number }; failClosed: { total: number }; lastLog: string | null }
     | undefined;
@@ -506,6 +1057,7 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       console.log(
         `    Nothing is recorded for this project. Build the CLI, then run: awp gate install ${p.dir}`
       );
+    printWorktrees(p, p.hook === "installed" || p.hook === "installed but not running");
   }
   const obs = status.observations as { total: number; today: number; asksToday: number };
   console.log(
@@ -528,6 +1080,69 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       `INTERRUPTED COMMIT PENDING: a store session stopped in the middle of writing (${join(status.workspace as string, ".awp", "store", "commit.json")}). The next writing session finishes it. If it cannot (see "Last error"), nothing is recorded, no approval can be requested, decided or used, and an enforced call follows its class's rule for when the gate cannot decide, until the cause is fixed or the record is moved away.`
     );
   if (classes) printEnforcementStatus(status);
+}
+
+/** The worktree lines of a project in `awp gate status` */
+function printWorktrees(p: Record<string, unknown>, installed: boolean): void {
+  const fix = p.fix as string | undefined;
+  for (const w of (p.worktrees ?? []) as {
+    dir: string;
+    hook: string;
+    userHook?: string;
+    problem?: string;
+    file?: string;
+  }[])
+    console.log(
+      `    worktree ${w.dir}: ${
+        w.problem
+          ? `${w.problem} (${w.file}); install cannot change it: fix the file${fix ? `, then run: ${fix}` : ""}`
+          : w.hook === "none"
+            ? w.userHook
+              ? `no entry of its own; the user-level hook (${w.userHook}) covers it`
+              : "NO GATE HOOK"
+            : w.hook === "missing"
+              ? "directory missing"
+              : w.hook
+      }`
+    );
+  const next = p.newWorktrees as
+    | {
+        covered: boolean;
+        via?: string;
+        reason?: string;
+        modified?: string;
+        fix?: string;
+        chainLine?: string;
+      }
+    | undefined;
+  if (next && installed) {
+    if (next.modified)
+      console.log(
+        `    New worktrees: MODIFIED: ${next.modified}. Run "${next.fix as string}" to write it again.`
+      );
+    if (next.covered)
+      console.log(
+        `    New worktrees: get the hook entry from git's post-checkout hook (${next.via})`
+      );
+    else if (next.reason !== next.modified)
+      console.log(
+        `    New worktrees: NOT COVERED (${next.reason}). ${
+          next.chainLine
+            ? `Add this line to that hook: ${next.chainLine}`
+            : next.reason?.startsWith("core.hooksPath")
+              ? `Run "${next.fix as string}" after creating a worktree.`
+              : `Run: ${next.fix as string}`
+        }`
+      );
+  }
+  if (typeof p.uncovered === "number" && p.uncovered > 0)
+    console.log(
+      `    UNCOVERED: ${p.uncovered} of ${p.worktreesTotal as number} worktrees have no gate hook, or another kind than the project's; Claude Code sessions started there are not gated as this project. Run: ${fix as string}`
+    );
+  if (typeof p.unwritable === "number" && p.unwritable > 0)
+    console.log(
+      `    NOT FIXED BY INSTALL: ${p.unwritable} worktree${p.unwritable === 1 ? "" : "s"} whose settings file install cannot change (listed above); fix the file first.`
+    );
 }
 
 /** The enforcement part of `awp gate status`: shown once a class is enforced or an approver key exists */

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
   cleanName,
+  enforcingUserHookTakes,
   fleetDir,
   gatePaths,
   gitInfo,
@@ -25,6 +26,7 @@ import {
   logGateLine,
   releaseOwnLocksSync,
   tally,
+  userScopeAllows,
   TALLY_DROPPED,
   TALLY_LOST,
   TALLY_OVERFLOW,
@@ -180,6 +182,26 @@ export async function handleGateHookInput(
   }
 }
 
+/**
+ * For the user-level entry (`--user`): false when the call is outside the
+ * repositories of the fleet's installed projects, or the session already runs
+ * the project hook. The directory is the call's (`cwd` of the input), else the
+ * hook's own.
+ */
+function inUserScope(fleet: string, raw: string | undefined, enforce = false): boolean {
+  return userScopeAllows(fleet, callDir(raw), process.env, enforce);
+}
+
+/** The call's directory (`cwd` of the input), else the hook's own */
+function callDir(raw: string | undefined): string {
+  try {
+    return text((JSON.parse(raw ?? "") as PreToolUseInput | null)?.cwd) ?? process.cwd();
+  } catch {
+    // Not JSON
+    return process.cwd();
+  }
+}
+
 /** The hook input; undefined for an input over `GATE_INPUT_MAX_BYTES`, which is not read to its end */
 async function readStdin(): Promise<string | undefined> {
   const chunks: Buffer[] = [];
@@ -225,7 +247,7 @@ export function claudeCodeOutput(decision: {
  * exits 0. A call with no part in an enforced class is handled exactly as the
  * shadow hook handles it.
  */
-export async function gateEnforceMain(): Promise<never> {
+export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Promise<never> {
   const print = process.stdout.write.bind(process.stdout);
   // Nothing but the decision may reach the session
   process.stdout.write = (() => true) as typeof process.stdout.write;
@@ -270,6 +292,7 @@ export async function gateEnforceMain(): Promise<never> {
   process.on("unhandledRejection", giveUp);
   try {
     const raw = await readStdin();
+    if (entry.userScope && !inUserScope(fleet, raw, true)) process.exit(0);
     const fast = await import("./gate-enforce-fast.js");
     const cliDir = fast.cliDirOf(import.meta.url);
     // This entry was installed to enforce: a fleet workspace that is missing is
@@ -457,7 +480,7 @@ export async function gatePostMain(): Promise<never> {
  * Process entry of the hook. Fails open on everything: no output, exit code 0,
  * and a hard stop after `GATE_HOOK_TIMEOUT_MS`.
  */
-export async function gateHookMain(): Promise<never> {
+export async function gateHookMain(options: { userScope?: boolean } = {}): Promise<never> {
   // Nothing this process or a library prints may reach the session
   process.stdout.write = (() => true) as typeof process.stdout.write;
   process.stderr.write = (() => true) as typeof process.stderr.write;
@@ -471,6 +494,10 @@ export async function gateHookMain(): Promise<never> {
   process.on("unhandledRejection", giveUp);
   try {
     const input = await readStdin();
+    if (options.userScope && !inUserScope(fleetDir(), input)) process.exit(0);
+    // The enforcing user-level hook counts and records this call itself
+    if (!options.userScope && enforcingUserHookTakes(fleetDir(), callDir(input), process.env))
+      process.exit(0);
     // A call with more input than is read (a file of tens of megabytes) is neither counted nor recorded
     if (input !== undefined) await handleGateHookInput(input);
   } catch {

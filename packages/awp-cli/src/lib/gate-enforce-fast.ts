@@ -46,6 +46,7 @@ import { readChainIndex, type ChainIndex } from "./gate-chain.js";
 import {
   cleanName,
   gatePaths,
+  gitCommonDir,
   gitInfo,
   logGateLine,
   lowerHost,
@@ -304,13 +305,19 @@ export function projectGateFor(settings: GateSettings, dir: string): ProjectGate
       // A directory that is gone: its path as given
     }
     let repoId: string | undefined;
+    let common: string | undefined;
     for (const [projectDir, entry] of entries) {
       const hit =
         inside(at, projectDir) ||
         inside(real, projectDir) ||
         (entry.repoId !== undefined &&
           entry.repoId.startsWith("git:") &&
-          (repoId ??= repoIdentity(at)) === `git:${lowerHost(entry.repoId.slice(4))}`);
+          (repoId ??= repoIdentity(at)) === `git:${lowerHost(entry.repoId.slice(4))}`) ||
+        // A repository without an origin is known by its git directory, which its worktrees share
+        (entry.repoId !== undefined &&
+          entry.repoId.startsWith("path:") &&
+          (common ??= gitCommonDir(at) ?? "") !== "" &&
+          gitCommonDir(projectDir) === common);
       if (!hit) continue;
       for (const [key, mode] of Object.entries(entry.modes))
         if (mode === "enforce") modes[key] = "enforce";

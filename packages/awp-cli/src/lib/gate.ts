@@ -19,8 +19,10 @@ import {
 import { atomicWriteFile, withFileLock, withStoreLock } from "@agent-workspace/utils";
 import { gatePolicyAction, type GateClassification } from "@agent-workspace/utils/gate";
 import {
+  GATE_HOOK_MARK,
   gatePaths,
   localDay,
+  USER_REPOS_FILE,
   TALLY_DROPPED,
   TALLY_ERROR,
   TALLY_LOST,
@@ -592,9 +594,53 @@ export function buildGateReport(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Marks the gate's handler in a settings file, so install and uninstall find exactly it */
-export const GATE_HOOK_MARK = "# awp-shadow-gate";
+export { GATE_HOOK_MARK };
 
 const shellQuote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * The test a user-level handler runs before it starts node: the git directory
+ * of the repository the hook runs in must be listed in `gate/user-repos` of the
+ * fleet workspace. Shell built-ins only (a `git` call only for a worktree whose
+ * `.git` file holds a relative path), so a call outside the installed projects
+ * costs about what starting the shell costs. Its last command's status is the
+ * answer.
+ */
+const USER_SCOPE_TEST = [
+  "{ cd -P . 2>/dev/null && d=$PWD",
+  'while [ ! -e "$d/.git" ]; do [ -n "$d" ] || exit 0; d=${d%/*}; done',
+  'if [ -d "$d/.git" ]; then c=$d/.git; else read -r g < "$d/.git" || exit 0; g=${g#gitdir: }; case $g in /*) c=${g%/worktrees/*} ;; *) c=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0 ;; esac; fi',
+  `f=\${AWP_FLEET_DIR:-$HOME/.awp/fleet}/${USER_REPOS_FILE}`,
+  '[ -f "$f" ] || exit 0',
+  'm=; while IFS= read -r l; do [ "$l" = "$c" ] && m=1 && break; done < "$f"',
+  '[ -n "$m" ]; }',
+].join("; ");
+
+/**
+ * The hook handler for the user's `~/.claude/settings.json`: the project
+ * handler, behind a test that ends it at once, silently and with exit code 0,
+ * outside the repositories of the fleet's installed projects. Node is only
+ * started in one of them; the entry checks again, with the directory of the
+ * call (`--user`).
+ */
+export function gateUserHookHandler(
+  node: string,
+  entry: string,
+  options: { sync?: boolean; enforce?: boolean } = {}
+): Record<string, unknown> {
+  if (options.enforce)
+    return {
+      type: "command",
+      command: `${USER_SCOPE_TEST} || exit 0; ${shellQuote(node)} ${shellQuote(entry)} --enforce --user 2>/dev/null ${GATE_HOOK_MARK}`,
+      timeout: GATE_ENFORCE_HANDLER_TIMEOUT_S,
+    };
+  return {
+    type: "command",
+    command: `${USER_SCOPE_TEST} || exit 0; [ -x ${shellQuote(node)} ] && [ -f ${shellQuote(entry)} ] && ${shellQuote(node)} ${shellQuote(entry)} --user >/dev/null 2>&1 || : ${GATE_HOOK_MARK}`,
+    timeout: 5,
+    ...(options.sync ? {} : { async: true }),
+  };
+}
 
 /**
  * The hook handler for a project's `.claude/settings.local.json`. The command
@@ -792,6 +838,25 @@ export function gateHookKind(settings: unknown): "enforce" | "sync" | "async" | 
     return handler.async === true ? "async" : "sync";
   }
   return undefined;
+}
+
+/**
+ * Which of the gate's handlers the settings hold: `shadow` (it never stops a
+ * call), `enforce`, or `strict` (enforce, and Claude Code blocks the call when
+ * the hook fails). Undefined when it is not installed.
+ */
+export function gateHookVariant(settings: unknown): "shadow" | "enforce" | "strict" | undefined {
+  const kind = gateHookKind(settings);
+  if (kind === undefined) return undefined;
+  if (kind !== "enforce") return "shadow";
+  for (const group of preToolUseGroups(settings)) {
+    const handler =
+      isObject(group) && Array.isArray(group.hooks)
+        ? (group.hooks.find(isGateHandler) as Json | undefined)
+        : undefined;
+    if (handler) return handler.onFailure === "block" ? "strict" : "enforce";
+  }
+  return "enforce";
 }
 
 /**
