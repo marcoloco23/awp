@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "build": "turbo build",
+    "postbuild": "npm rebuild @agent-workspace/cli @agent-workspace/mcp-server",
     "dev": "turbo dev",
     "lint": "turbo lint",
     "lint:root": "eslint .",
