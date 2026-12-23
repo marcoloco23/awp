@@ -2,6 +2,15 @@
 
 All notable changes to the `@agent-workspace/*` packages. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions here are package versions; the format version in workspace files is separate ([Versioning](spec/awp-spec.md#13-versioning)).
 
+## 0.12.0 — unreleased
+
+### Added
+
+- A shadow gate for Claude Code sessions: `awp gate init`, `install`, `uninstall`, `status`, `report`, `check` and `hook`. In the projects where it is installed, a `PreToolUse` hook sorts every tool call into a risky class (`push-merge-main`, `cloud-prod`, `spend-outward`) or none, asks the policy engine what it would decide, and records one `GATE_SHADOW_OBSERVED` event per risky call in a fleet workspace at `~/.awp/fleet` (`AWP_FLEET_DIR`). It never blocks, prints nothing and creates no approval request. Commands and tool inputs are not stored, only a redacted summary. See [docs/GATE.md](docs/GATE.md).
+- `classifyToolCall`, `gatePolicyAction`, `redactText` and `DEFAULT_FLEET_POLICY` in `@agent-workspace/utils`, also importable as `@agent-workspace/utils/gate` without loading the rest of the package.
+- `appendWorkspaceEvents` in `@agent-workspace/store`: appends to the event log of a Markdown workspace under the workspace lock without loading the workspace, at a cost that does not grow with the log.
+- `@agent-workspace/agent/policy-engine` as an import path for the policy engine alone.
+
 ## 0.11.0 — unreleased
 
 ### Upgrade notes
