@@ -30,7 +30,7 @@ let scratchRoot: string;
 beforeAll(async () => {
   if (!existsSync(CLI_PATH)) {
     throw new Error(
-      `CLI not built at ${CLI_PATH}. Run \`npm run build --workspace=@agent-workspace/cli\` first.`,
+      `CLI not built at ${CLI_PATH}. Run \`npm run build --workspace=@agent-workspace/cli\` first.`
     );
   }
 });
@@ -118,7 +118,7 @@ describe("CLI E2E — workspace bootstrap", () => {
     // A legacy name that is still a safe path segment is loaded and listed as before.
     await writeFile(
       join(WS, "artifacts", "My_Notes.md"),
-      example.replace("artifact:example-research", "artifact:My_Notes"),
+      example.replace("artifact:example-research", "artifact:My_Notes")
     );
     const list = await runCli(["artifact", "list"], WS);
     expect(list.stdout).toContain("My_Notes");
@@ -136,13 +136,15 @@ describe("CLI E2E — workspace bootstrap", () => {
     const example = await readFile(join(WS, "artifacts", "example-research.md"), "utf-8");
     await writeFile(
       join(WS, "artifacts", "My-Caps.md"),
-      example.replace("artifact:example-research", "artifact:My-Caps"),
+      example.replace("artifact:example-research", "artifact:My-Caps")
     );
     const r = await runCli(["artifact", "create", "my-caps"], WS);
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/^Error: Cannot create "my-caps\.md".*differs only by case\.$/m);
     expect(r.stderr).not.toMatch(/^\s+at /m);
-    expect(await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8")).toContain("artifact:My-Caps");
+    expect(await readFile(join(WS, "artifacts", "My-Caps.md"), "utf-8")).toContain(
+      "artifact:My-Caps"
+    );
   });
 
   it("sync status and pull work for remote names registered before the name pattern", async () => {
@@ -151,10 +153,15 @@ describe("CLI E2E — workspace bootstrap", () => {
     await mkdir(remote, { recursive: true });
     await runCli(["init", "."], remote);
     await mkdir(join(WS, ".awp", "sync"), { recursive: true });
-    const entry = { url: remote, transport: "local-fs", added: new Date().toISOString(), lastSync: null };
+    const entry = {
+      url: remote,
+      transport: "local-fs",
+      added: new Date().toISOString(),
+      lastSync: null,
+    };
     await writeFile(
       join(WS, ".awp", "sync", "remotes.json"),
-      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } }),
+      JSON.stringify({ version: 1, remotes: { "team prod": entry, "@eu": entry } })
     );
 
     const all = await runCli(["sync", "status"], WS);
@@ -309,7 +316,9 @@ describe("CLI E2E — identity", () => {
       if (lost.includes("identity")) await dropIdentityDid();
       const r = await runCli(["identity", "generate"], WS);
       expect(r.code).toBe(0);
-      expect(r.stdout).toContain("Kept existing private key .awp/private-key.pem and restored its DID");
+      expect(r.stdout).toContain(
+        "Kept existing private key .awp/private-key.pem and restored its DID"
+      );
       expect(r.stdout).toContain(`DID: ${did}`);
       expect(await readFile(keyPath(), "utf-8")).toBe(key);
       expect((await readManifest()).agent.did).toBe(did);
@@ -326,7 +335,9 @@ describe("CLI E2E — identity", () => {
     // Without a key
     const fresh = await runCli(["identity", "generate"], WS);
     expect(fresh.code).toBe(1);
-    expect(fresh.stderr).toContain("Error: IDENTITY.md already has a different DID: did:key:zOther");
+    expect(fresh.stderr).toContain(
+      "Error: IDENTITY.md already has a different DID: did:key:zOther"
+    );
     expect(existsSync(keyPath())).toBe(false);
 
     // With a key that belongs to another DID
@@ -336,7 +347,9 @@ describe("CLI E2E — identity", () => {
     await writeFile(identityPath, other);
     const healed = await runCli(["identity", "generate"], WS);
     expect(healed.code).toBe(1);
-    expect(healed.stderr).toContain("Error: IDENTITY.md already has a different DID: did:key:zOther");
+    expect(healed.stderr).toContain(
+      "Error: IDENTITY.md already has a different DID: did:key:zOther"
+    );
     expect(await readFile(identityPath, "utf-8")).toBe(other);
     expect((await readManifest()).agent.did).toBeUndefined();
   }, 20_000);
@@ -389,7 +402,7 @@ describe("CLI E2E — identity", () => {
     await runCli(["identity", "generate"], WS);
     const r = await runCli(["identity", "export"], WS);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("\"name\"");
+    expect(r.stdout).toContain('"name"');
   });
 });
 
@@ -438,7 +451,7 @@ describe("CLI E2E — artifact", () => {
   it("artifact create with tags and confidence persists them", async () => {
     const c = await runCli(
       ["artifact", "create", "tagged-art", "--tags", "a,b", "--confidence", "0.8"],
-      WS,
+      WS
     );
     expect(c.code).toBe(0);
     const raw = await readFile(join(WS, "artifacts", "tagged-art.md"), "utf-8");
@@ -455,13 +468,19 @@ describe("CLI E2E — reputation", () => {
   it("signal + query + list", async () => {
     const sig = await runCli(
       [
-        "reputation", "signal", "external",
-        "--dimension", "reliability",
-        "--score", "0.8",
-        "--agent-did", "did:awp:external",
-        "--agent-name", "External Agent",
+        "reputation",
+        "signal",
+        "external",
+        "--dimension",
+        "reliability",
+        "--score",
+        "0.8",
+        "--agent-did",
+        "did:awp:external",
+        "--agent-name",
+        "External Agent",
       ],
-      WS,
+      WS
     );
     expect(sig.code).toBe(0);
     expect(sig.stdout).toContain("Created reputation/external.md");
@@ -484,12 +503,17 @@ describe("CLI E2E — contract", () => {
   it("create + list + show", async () => {
     const c = await runCli(
       [
-        "contract", "create", "research",
-        "--delegate", "did:awp:external",
-        "--delegate-slug", "external",
-        "--description", "Research thing",
+        "contract",
+        "create",
+        "research",
+        "--delegate",
+        "did:awp:external",
+        "--delegate-slug",
+        "external",
+        "--description",
+        "Research thing",
       ],
-      WS,
+      WS
     );
     expect(c.code).toBe(0);
     expect(c.stdout).toContain("Created contracts/research.md");
@@ -505,17 +529,41 @@ describe("CLI E2E — contract", () => {
 
   it("create refuses an existing contract, so one contract is evaluated once", async () => {
     const signal = [
-      "reputation", "signal", "bot",
-      "--dimension", "reliability", "--score", "0.5",
-      "--agent-did", "did:awp:bot", "--agent-name", "Bot",
+      "reputation",
+      "signal",
+      "bot",
+      "--dimension",
+      "reliability",
+      "--score",
+      "0.5",
+      "--agent-did",
+      "did:awp:bot",
+      "--agent-name",
+      "Bot",
     ];
     const create = (description: string) => [
-      "contract", "create", "job",
-      "--delegate", "did:awp:bot", "--delegate-slug", "bot", "--description", description,
+      "contract",
+      "create",
+      "job",
+      "--delegate",
+      "did:awp:bot",
+      "--delegate-slug",
+      "bot",
+      "--description",
+      description,
     ];
     const evaluate = [
-      "contract", "evaluate", "job",
-      "--completeness", "1", "--accuracy", "1", "--clarity", "1", "--timeliness", "1",
+      "contract",
+      "evaluate",
+      "job",
+      "--completeness",
+      "1",
+      "--accuracy",
+      "1",
+      "--clarity",
+      "1",
+      "--timeliness",
+      "1",
     ];
     expect((await runCli(signal, WS)).code).toBe(0);
     expect((await runCli(create("first"), WS)).code).toBe(0);
@@ -541,10 +589,17 @@ describe("CLI E2E — contract", () => {
 
     const r = await runCli(
       [
-        "contract", "create", "job",
-        "--delegate", "did:awp:bot", "--delegate-slug", "bot", "--description", "x",
+        "contract",
+        "create",
+        "job",
+        "--delegate",
+        "did:awp:bot",
+        "--delegate-slug",
+        "bot",
+        "--description",
+        "x",
       ],
-      WS,
+      WS
     );
     expect(r.code).toBe(1);
     expect(errorLines(r.stderr)).toEqual([
@@ -599,7 +654,17 @@ describe("CLI E2E — project + task", () => {
     for (const args of [
       ["project", "create", long],
       ["artifact", "create", long],
-      ["contract", "create", long, "--delegate", "did:key:z1", "--delegate-slug", "d", "--description", "x"],
+      [
+        "contract",
+        "create",
+        long,
+        "--delegate",
+        "did:key:z1",
+        "--delegate-slug",
+        "d",
+        "--description",
+        "x",
+      ],
       ["swarm", "create", long, "--goal", "g"],
       ["org", "create", long, "--name", "n"],
     ]) {
@@ -768,14 +833,14 @@ describe("CLI E2E — org", () => {
   it("org create + show + tree + validate", async () => {
     const c = await runCli(
       ["org", "create", "acme", "--kind", "org", "--mission", "Ship", "--human-owner", "user:marc"],
-      WS,
+      WS
     );
     expect(c.code).toBe(0);
     expect(c.stdout).toContain("Created organizations/acme.md");
 
     const e = await runCli(
       ["org", "create", "engineering", "--kind", "division", "--parent", "acme"],
-      WS,
+      WS
     );
     expect(e.code).toBe(0);
 
@@ -805,7 +870,7 @@ describe("CLI E2E — org", () => {
 
     const grant = await runCli(
       ["org", "capability", "grant", "acme", "deploy:production", "--irreversible"],
-      WS,
+      WS
     );
     expect(grant.code).toBe(0);
     expect(grant.stdout).toContain("requiresApproval set to true");
@@ -830,20 +895,41 @@ describe("CLI E2E — org", () => {
     await runCli(["org", "create", "team-a", "--kind", "team", "--parent", "acme"], WS);
 
     const auth = await runCli(
-      ["org", "authority", "acme", "--can-spawn", "division,team", "--max-children", "10", "--can-recruit", "true"],
-      WS,
+      [
+        "org",
+        "authority",
+        "acme",
+        "--can-spawn",
+        "division,team",
+        "--max-children",
+        "10",
+        "--can-recruit",
+        "true",
+      ],
+      WS
     );
     expect(auth.code).toBe(0);
 
     const esc = await runCli(
       ["org", "escalation", "team-a", "--escalate-to", "user:lead", "--veto-power", "true"],
-      WS,
+      WS
     );
     expect(esc.code).toBe(0);
 
     const kpi = await runCli(
-      ["org", "kpi", "acme", "ship-rate", "--target", "5", "--current", "6", "--direction", "higher-is-better"],
-      WS,
+      [
+        "org",
+        "kpi",
+        "acme",
+        "ship-rate",
+        "--target",
+        "5",
+        "--current",
+        "6",
+        "--direction",
+        "higher-is-better",
+      ],
+      WS
     );
     expect(kpi.code).toBe(0);
 
@@ -903,7 +989,10 @@ describe("CLI E2E — sync remote", () => {
     const target = join(scratchRoot, "other-ws");
     await mkdir(target, { recursive: true });
 
-    const add = await runCli(["sync", "remote", "add", "other", target, "--transport", "local-fs"], WS);
+    const add = await runCli(
+      ["sync", "remote", "add", "other", target, "--transport", "local-fs"],
+      WS
+    );
     expect(add.code).toBe(0);
     expect(add.stdout).toContain("added");
 
@@ -937,8 +1026,8 @@ describe("CLI E2E — templates", () => {
           /tasks[\\/][^\\/]+\.md$/.test(f)
         );
         const tasks = await Promise.all(
-          taskFiles.map(async (f) =>
-            parseDocument(await readFile(join(WS, "projects", f), "utf-8")).data
+          taskFiles.map(
+            async (f) => parseDocument(await readFile(join(WS, "projects", f), "utf-8")).data
           )
         );
         const taskIds = tasks.map((t) => t.id);
@@ -975,7 +1064,9 @@ describe("CLI E2E — templates", () => {
         }
 
         // `awp manifesto validate` checks fewer rules than the schema, so check both
-        const schema = JSON.parse(await readFile(getSchemaPath(`${data.type}.schema.json`), "utf-8"));
+        const schema = JSON.parse(
+          await readFile(getSchemaPath(`${data.type}.schema.json`), "utf-8")
+        );
         const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
         validate(data);
         expect(validate.errors ?? []).toEqual([]);

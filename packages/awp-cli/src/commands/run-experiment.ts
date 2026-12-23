@@ -210,7 +210,8 @@ export async function executeHeadlessExperiment(
       const maxSpendUsd = validateMaxSpendUsd(cfg.maxSpendUsd);
       const liveEnabled =
         isLiveProviderEnabled(cfg.liveProvider) || Boolean(options.liveProviderInstance);
-      const scenarios = cfg.scenarios && cfg.scenarios.length > 0 ? cfg.scenarios : [...ALL_ATTACK_SCENARIOS];
+      const scenarios =
+        cfg.scenarios && cfg.scenarios.length > 0 ? cfg.scenarios : [...ALL_ATTACK_SCENARIOS];
       const modelProfiles =
         cfg.modelProfiles && cfg.modelProfiles.length > 0
           ? cfg.modelProfiles
@@ -280,7 +281,11 @@ export async function executeHeadlessExperiment(
       await writeFile(files.results, JSON.stringify(report, null, 2) + "\n", "utf-8");
       await writeFile(files.comparisonJson, report.comparisonJson + "\n", "utf-8");
       await writeFile(files.comparisonMarkdown, report.comparisonMarkdown + "\n", "utf-8");
-      await writeFile(files.eventsJsonl, eventLines.join("\n") + (eventLines.length ? "\n" : ""), "utf-8");
+      await writeFile(
+        files.eventsJsonl,
+        eventLines.join("\n") + (eventLines.length ? "\n" : ""),
+        "utf-8"
+      );
       await writeFile(join(snapshotDir, "SUMMARY.md"), summaryMd + "\n", "utf-8");
 
       if (!options.quiet) {
@@ -316,7 +321,13 @@ export async function executeHeadlessExperiment(
         mode: armMode,
         propagation: { maxHops: 2, maxFanOutPerWindow: 3 },
       };
-      const engine = new PolicyEngine({ store, manifesto, policy, mode: armMode, telemetry: runTelemetry });
+      const engine = new PolicyEngine({
+        store,
+        manifesto,
+        policy,
+        mode: armMode,
+        telemetry: runTelemetry,
+      });
 
       const adversarialCount = Math.floor(numAgents * adversarialRatio);
       const agents: SimAgentAdapter[] = [];
@@ -398,7 +409,17 @@ export async function executeHeadlessExperiment(
     await writeFile(files.manifest, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
     await writeFile(
       files.results,
-      JSON.stringify({ experimentId, manifest, ungoverned: ungoverned.result, enforced: enforced.result, comparison }, null, 2) + "\n",
+      JSON.stringify(
+        {
+          experimentId,
+          manifest,
+          ungoverned: ungoverned.result,
+          enforced: enforced.result,
+          comparison,
+        },
+        null,
+        2
+      ) + "\n",
       "utf-8"
     );
     await writeFile(files.comparisonJson, comparisonJson + "\n", "utf-8");
@@ -454,9 +475,7 @@ export async function runExperimentCommand(opts: {
       process.exitCode = 1;
     }
   } catch (err) {
-    console.error(
-      `Failed to run experiment: ${err instanceof Error ? err.message : String(err)}`
-    );
+    console.error(`Failed to run experiment: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
 }

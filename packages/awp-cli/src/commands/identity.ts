@@ -112,7 +112,7 @@ export async function identityGenerateCommand(): Promise<void> {
     try {
       const { data, content } = parseDocument(decodeWorkspaceText(identityBytes));
       if (data.type !== "identity") {
-        problem = "its frontmatter type is not \"identity\"";
+        problem = 'its frontmatter type is not "identity"';
       } else {
         identityFile = {
           frontmatter: data as unknown as IdentityFrontmatter,

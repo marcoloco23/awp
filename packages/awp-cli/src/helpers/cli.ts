@@ -23,7 +23,7 @@ export interface CliResult {
 export function runCli(
   args: string[],
   cwd: string,
-  env: Record<string, string> = {},
+  env: Record<string, string> = {}
 ): Promise<CliResult> {
   return new Promise((resolvePromise) => {
     const child = spawn("node", [CLI_PATH, ...args], {

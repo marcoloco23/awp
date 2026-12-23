@@ -404,6 +404,45 @@ describe("the enforcing hook when it cannot check", () => {
     );
   }, 30_000);
 
+  it("says in the status that a store session left an unfinished commit behind, and what the hook did meanwhile", async () => {
+    await enforcePush();
+    const id = idIn(decisionOf(await hook(bash(PUSH))));
+    const last = (await events()).at(-1) as EventRecord;
+    const record = join(FLEET, ".awp", "store", "commit.json");
+    await writeFile(
+      record,
+      JSON.stringify({
+        lastEvent: { seq: last.seq, eventHash: last.eventHash },
+        societiesRoot: join(FLEET, "societies"),
+        write: [
+          {
+            in: "workspace",
+            path: ".awp/store/approvals.json",
+            before: "0".repeat(64),
+            content: "[]\n",
+          },
+        ],
+        delete: [],
+      })
+    );
+    // push-merge-main lets through on an error by default
+    expect(decisionOf(await hook(bash(PUSH)))).toBeNull();
+    const status = await expectOk(gate(["status"]));
+    expect(status.stdout).toMatch(
+      /INTERRUPTED COMMIT PENDING: .*commit\.json.* no approval can be requested, decided or used/
+    );
+    expect(status.stdout).toMatch(
+      /FAIL-OPEN \(enforced calls let through[^:]*\): 1 \(push-merge-main 1/
+    );
+    const json = JSON.parse((await expectOk(gate(["status", "--json"]))).stdout) as {
+      interruptedCommit: boolean;
+    };
+    expect(json.interruptedCommit).toBe(true);
+    const refused = await withPass(["approve", id]);
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toMatch(/Cannot finish the interrupted commit/);
+  });
+
   it("never starts a notify command from a policy that was edited after it was signed", async () => {
     const marker = join(BASE, "unsigned-ran");
     await enforcePush();
@@ -497,6 +536,15 @@ describe("what the person who decides gets to see and do", () => {
     expect(listed.stdout).toMatch(new RegExp(`${next}  denied`));
     const status = await expectOk(gate(["status"]));
     expect(status.stdout).not.toContain("Decisions without a valid signature");
+    // The person changes their mind: one call, then the denial holds again
+    const lifted = await expectOk(withPass(["approve", next]));
+    expect(lifted.stderr).toMatch(
+      /This request was denied\. Approving it now lets the call run once/
+    );
+    expect(decisionOf(await hook(bash(PUSH)))).toBeNull();
+    expect(decisionOf(await hook(bash(PUSH)))?.hookSpecificOutput.permissionDecisionReason).toMatch(
+      /a person denied this call/
+    );
   });
 
   it("refuses a passphrase that is short or trivial", async () => {

@@ -232,7 +232,6 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
     if (totalScanned > 0) {
       console.log(`\n  Scanned ${totalScanned} content file(s).`);
     }
-
   }
 
   // Files the store cannot load would otherwise be invisible. Also with --quick: they

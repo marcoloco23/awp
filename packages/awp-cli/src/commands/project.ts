@@ -29,7 +29,9 @@ export async function projectCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
+    console.error(
+      `Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`
+    );
     process.exit(1);
   }
 
@@ -181,32 +183,36 @@ export async function projectCloseCommand(slug: string): Promise<void> {
   const root = await requireWorkspaceRoot();
 
   type Counts = { taskCount: number; completedCount: number };
-  const counts = await mutateWorkspace(root, ["projects"], async (store): Promise<Counts | null> => {
-    const project = await store.projects.get(slug);
-    if (!project) {
-      fail(`Project not found: ${slug}`);
+  const counts = await mutateWorkspace(
+    root,
+    ["projects"],
+    async (store): Promise<Counts | null> => {
+      const project = await store.projects.get(slug);
+      if (!project) {
+        fail(`Project not found: ${slug}`);
+      }
+
+      if (project.frontmatter.status === "completed") {
+        console.log("Project is already completed.");
+        skipWrite(null);
+      }
+
+      if (project.frontmatter.status === "archived") {
+        console.log("Project is archived.");
+        skipWrite(null);
+      }
+
+      // Recalculate counts before closing. Tasks are read here, under the workspace lock that
+      // every task write takes, so the counts match the tasks on disk; they are not rewritten.
+      const counts = await computeProjectCounts(root, slug);
+      project.frontmatter.taskCount = counts.taskCount;
+      project.frontmatter.completedCount = counts.completedCount;
+      project.frontmatter.status = "completed";
+
+      await putProject(store, slug, project);
+      return counts;
     }
-
-    if (project.frontmatter.status === "completed") {
-      console.log("Project is already completed.");
-      skipWrite(null);
-    }
-
-    if (project.frontmatter.status === "archived") {
-      console.log("Project is archived.");
-      skipWrite(null);
-    }
-
-    // Recalculate counts before closing. Tasks are read here, under the workspace lock that
-    // every task write takes, so the counts match the tasks on disk; they are not rewritten.
-    const counts = await computeProjectCounts(root, slug);
-    project.frontmatter.taskCount = counts.taskCount;
-    project.frontmatter.completedCount = counts.completedCount;
-    project.frontmatter.status = "completed";
-
-    await putProject(store, slug, project);
-    return counts;
-  });
+  );
   if (!counts) return;
 
   const incomplete = counts.taskCount - counts.completedCount;

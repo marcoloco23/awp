@@ -1,12 +1,7 @@
 import type { ReputationSignal } from "@agent-workspace/core";
 import { withWorkspaceStore } from "@agent-workspace/store";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
-import {
-  validateSlug,
-  loadProfile,
-  listProfiles,
-  computeDecayedScore,
-} from "../lib/reputation.js";
+import { validateSlug, loadProfile, listProfiles, computeDecayedScore } from "../lib/reputation.js";
 import { getAgentDid } from "../lib/artifact.js";
 
 /**

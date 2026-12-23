@@ -22,7 +22,7 @@ let WS: string;
 beforeAll(() => {
   if (!existsSync(CLI_PATH)) {
     throw new Error(
-      `CLI not built at ${CLI_PATH}. Run \`npm run build --workspace=@agent-workspace/cli\` first.`,
+      `CLI not built at ${CLI_PATH}. Run \`npm run build --workspace=@agent-workspace/cli\` first.`
     );
   }
 });
@@ -72,7 +72,7 @@ describe("CLI across processes — updates to one file", () => {
     async () => {
       await ok(["artifact", "create", "notes"]);
       const results = await race(
-        indexes.map((i) => ["artifact", "commit", "notes", "-m", `msg-${i}`]),
+        indexes.map((i) => ["artifact", "commit", "notes", "-m", `msg-${i}`])
       );
 
       const done = succeeded(results);
@@ -83,7 +83,7 @@ describe("CLI across processes — updates to one file", () => {
       expect(fm.provenance).toHaveLength(1 + done.length);
       expect(fm.version).toBe(1 + done.length);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -91,7 +91,7 @@ describe("CLI across processes — updates to one file", () => {
     async () => {
       await ok(["org", "create", "crew"]);
       const results = await race(
-        indexes.map((i) => ["org", "member", "add", "crew", `did:awp:m-${i}`]),
+        indexes.map((i) => ["org", "member", "add", "crew", `did:awp:m-${i}`])
       );
 
       const done = succeeded(results);
@@ -100,7 +100,7 @@ describe("CLI across processes — updates to one file", () => {
       expect(done.length).toBeGreaterThan(0);
       expect([...dids].sort()).toEqual(done.map((i) => `did:awp:m-${i}`).sort());
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -115,22 +115,24 @@ describe("CLI across processes — updates to one file", () => {
       expect(done.length).toBeGreaterThan(0);
       expect([...roles].sort()).toEqual(done.map((i) => `role-${i}`).sort());
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
     "org create lists every child it created under the parent",
     async () => {
       await ok(["org", "create", "top", "--kind", "org"]);
-      const results = await race(indexes.map((i) => ["org", "create", `team-${i}`, "--parent", "top"]));
+      const results = await race(
+        indexes.map((i) => ["org", "create", `team-${i}`, "--parent", "top"])
+      );
 
       const done = succeeded(results);
       expect(done.length).toBeGreaterThan(0);
       expect([...(await frontmatter("organizations/top.md")).children].sort()).toEqual(
-        done.map((i) => `org:team-${i}`).sort(),
+        done.map((i) => `org:team-${i}`).sort()
       );
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -158,7 +160,7 @@ describe("CLI across processes — updates to one file", () => {
       expect(project.taskCount).toBe(tasks.length);
       expect(project.completedCount).toBe(completed);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -173,7 +175,7 @@ describe("CLI across processes — updates to one file", () => {
       expect(files).toEqual(done.map((i) => `t-${i}.md`).sort());
       expect((await frontmatter("projects/p.md")).taskCount).toBe(done.length);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 });
 
@@ -182,19 +184,43 @@ describe("CLI across processes — one winner", () => {
     "contract evaluate evaluates a contract once and signals once",
     async () => {
       await ok([
-        "reputation", "signal", "bot",
-        "--dimension", "reliability", "--score", "0.5",
-        "--agent-did", DID, "--agent-name", "Bot",
+        "reputation",
+        "signal",
+        "bot",
+        "--dimension",
+        "reliability",
+        "--score",
+        "0.5",
+        "--agent-did",
+        DID,
+        "--agent-name",
+        "Bot",
       ]);
       await ok([
-        "contract", "create", "job",
-        "--delegate", DID, "--delegate-slug", "bot", "--description", "x",
+        "contract",
+        "create",
+        "job",
+        "--delegate",
+        DID,
+        "--delegate-slug",
+        "bot",
+        "--description",
+        "x",
       ]);
       const results = await race(
         indexes.map(() => [
-          "contract", "evaluate", "job",
-          "--completeness", "1", "--accuracy", "1", "--clarity", "1", "--timeliness", "1",
-        ]),
+          "contract",
+          "evaluate",
+          "job",
+          "--completeness",
+          "1",
+          "--accuracy",
+          "1",
+          "--clarity",
+          "1",
+          "--timeliness",
+          "1",
+        ])
       );
 
       expect(succeeded(results)).toHaveLength(1);
@@ -203,16 +229,24 @@ describe("CLI across processes — one winner", () => {
       expect(profile.signals).toHaveLength(2);
       expect(profile.dimensions.reliability.sampleSize).toBe(2);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
     "swarm recruit --auto fills a seat once",
     async () => {
       await ok([
-        "reputation", "signal", "bot",
-        "--dimension", "reliability", "--score", "0.9",
-        "--agent-did", DID, "--agent-name", "Bot",
+        "reputation",
+        "signal",
+        "bot",
+        "--dimension",
+        "reliability",
+        "--score",
+        "0.9",
+        "--agent-did",
+        DID,
+        "--agent-name",
+        "Bot",
       ]);
       await ok(["swarm", "create", "hive", "-g", "goal"]);
       await ok(["swarm", "role", "add", "hive", "dev"]);
@@ -223,16 +257,24 @@ describe("CLI across processes — one winner", () => {
       expect(fm.roles[0].assigned).toEqual([DID]);
       expect(fm.status).toBe("active");
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
     "swarm recruit --auto judges candidates by the profiles it finds once it holds the lock",
     async () => {
       await ok([
-        "reputation", "signal", "bot",
-        "--dimension", "reliability", "--score", "0.9",
-        "--agent-did", DID, "--agent-name", "Bot",
+        "reputation",
+        "signal",
+        "bot",
+        "--dimension",
+        "reliability",
+        "--score",
+        "0.9",
+        "--agent-did",
+        DID,
+        "--agent-name",
+        "Bot",
       ]);
       await ok(["swarm", "create", "hive", "-g", "goal"]);
       await ok(["swarm", "role", "add", "hive", "dev", "--min-reputation", "reliability:0.8"]);
@@ -254,7 +296,7 @@ describe("CLI across processes — one winner", () => {
       expect(r.stdout).not.toContain("Assigned to dev");
       expect((await frontmatter("swarms/hive.md")).roles[0].assigned).toEqual([]);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -262,16 +304,23 @@ describe("CLI across processes — one winner", () => {
     async () => {
       const results = await race(
         indexes.map((i) => [
-          "contract", "create", "same",
-          "--delegate", DID, "--delegate-slug", "bot", "--description", `text-${i}`,
-        ]),
+          "contract",
+          "create",
+          "same",
+          "--delegate",
+          DID,
+          "--delegate-slug",
+          "bot",
+          "--description",
+          `text-${i}`,
+        ])
       );
 
       const done = succeeded(results);
       expect(done).toHaveLength(1);
       expect((await frontmatter("contracts/same.md")).task.description).toBe(`text-${done[0]}`);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
@@ -279,7 +328,7 @@ describe("CLI across processes — one winner", () => {
     async () => {
       await ok(["project", "create", "p"]);
       const results = await race(
-        indexes.map((i) => ["task", "create", "p", "same", "--title", `title-${i}`]),
+        indexes.map((i) => ["task", "create", "p", "same", "--title", `title-${i}`])
       );
 
       const done = succeeded(results);
@@ -287,34 +336,34 @@ describe("CLI across processes — one winner", () => {
       expect((await frontmatter("projects/p/tasks/same.md")).title).toBe(`title-${done[0]}`);
       expect((await frontmatter("projects/p.md")).taskCount).toBe(1);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
     "project create creates one slug once",
     async () => {
       const results = await race(
-        indexes.map((i) => ["project", "create", "same", "--title", `title-${i}`]),
+        indexes.map((i) => ["project", "create", "same", "--title", `title-${i}`])
       );
 
       const done = succeeded(results);
       expect(done).toHaveLength(1);
       expect((await frontmatter("projects/same.md")).title).toBe(`title-${done[0]}`);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 
   it(
     "artifact create creates one slug once",
     async () => {
       const results = await race(
-        indexes.map((i) => ["artifact", "create", "same", "--title", `title-${i}`]),
+        indexes.map((i) => ["artifact", "create", "same", "--title", `title-${i}`])
       );
 
       const done = succeeded(results);
       expect(done).toHaveLength(1);
       expect((await frontmatter("artifacts/same.md")).title).toBe(`title-${done[0]}`);
     },
-    TIMEOUT,
+    TIMEOUT
   );
 });

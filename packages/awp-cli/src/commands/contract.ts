@@ -32,7 +32,9 @@ export async function contractCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
+    console.error(
+      `Invalid slug: ${slug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`
+    );
     process.exit(1);
   }
 

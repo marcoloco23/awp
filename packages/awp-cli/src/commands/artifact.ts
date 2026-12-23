@@ -22,7 +22,9 @@ export async function artifactCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(slug)) {
-    console.error(`Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*, at most ${MAX_SLUG_LENGTH} characters`);
+    console.error(
+      `Error: Invalid slug "${slug}". Must match [a-z0-9][a-z0-9-]*, at most ${MAX_SLUG_LENGTH} characters`
+    );
     process.exit(1);
   }
 

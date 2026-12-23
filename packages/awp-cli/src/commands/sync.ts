@@ -118,7 +118,9 @@ export async function syncPullCommand(
     } else if (!options.dryRun) {
       console.log(`\nPulled ${total} artifact(s) from "${remote}", ${refused} refused.`);
       if (refused > 0) {
-        console.log(`${refused} artifact(s) not pulled — fix or move the local file, then pull again.`);
+        console.log(
+          `${refused} artifact(s) not pulled — fix or move the local file, then pull again.`
+        );
       }
       if (result.conflicts.length > 0) {
         console.log(`${result.conflicts.length} conflict(s) — use 'awp sync conflicts' to review.`);
@@ -169,9 +171,13 @@ export async function syncPushCommand(
     if (result.updated.length === 0 && result.conflicts.length === 0 && refused === 0) {
       console.log("Nothing to push.");
     } else if (!options.dryRun) {
-      console.log(`\nPushed ${result.updated.length} artifact(s) to "${remote}", ${refused} refused.`);
+      console.log(
+        `\nPushed ${result.updated.length} artifact(s) to "${remote}", ${refused} refused.`
+      );
       if (refused > 0) {
-        console.log(`${refused} artifact(s) not pushed — fix, move or rename the file named above, then push again.`);
+        console.log(
+          `${refused} artifact(s) not pushed — fix, move or rename the file named above, then push again.`
+        );
       }
     }
     if (refused > 0) process.exitCode = SYNC_REFUSED_EXIT_CODE;
@@ -323,7 +329,9 @@ export async function syncConflictsCommand(): Promise<void> {
     console.log();
   }
 
-  console.log(`${conflicts.length} conflict(s). Use 'awp sync resolve <slug> --accept <mode>' to resolve.`);
+  console.log(
+    `${conflicts.length} conflict(s). Use 'awp sync resolve <slug> --accept <mode>' to resolve.`
+  );
 }
 
 // --- awp sync resolve ---

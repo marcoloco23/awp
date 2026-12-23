@@ -11,7 +11,11 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openSocietyStore, withWorkspaceStore } from "@agent-workspace/store";
+import {
+  interruptedCommitPending,
+  openSocietyStore,
+  withWorkspaceStore,
+} from "@agent-workspace/store";
 import { atomicWriteFile, loadJsonFile, withFileLock } from "@agent-workspace/utils";
 import {
   classifyToolCall,
@@ -421,6 +425,7 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     }
     Object.assign(status, {
       policy,
+      interruptedCommit: await interruptedCommitPending(fleet).catch(() => false),
       projects: await Promise.all(
         projects.map(async (dir) => ({ dir, ...(await projectState(dir)) }))
       ),
@@ -518,6 +523,10 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     console.log(`Cut-off log lines set aside: ${status.logRepairs as number}`);
   console.log(`Hook errors: ${status.errors as number}`);
   console.log(`Last error: ${(status.lastError as string | null) ?? "none"}`);
+  if (status.interruptedCommit)
+    console.log(
+      `INTERRUPTED COMMIT PENDING: a store session stopped in the middle of writing (${join(status.workspace as string, ".awp", "store", "commit.json")}). The next writing session finishes it. If it cannot (see "Last error"), nothing is recorded, no approval can be requested, decided or used, and an enforced call follows its class's rule for when the gate cannot decide, until the cause is fixed or the record is moved away.`
+    );
   if (classes) printEnforcementStatus(status);
 }
 
@@ -559,7 +568,7 @@ function printEnforcementStatus(status: Record<string, unknown>): void {
   );
   if (key?.problem)
     console.log(
-      `    WARNING: the system trust file protects nothing as it is: ${key.problem}. It should be owned by root and writable by nobody else (sudo chown root ${key.file}; sudo chmod 644 ${key.file}).`
+      `    WARNING: the system trust file protects nothing as it is: ${key.problem}. The file and the directory it is in should be owned by root and writable by nobody else (sudo chown root ${key.file}; sudo chmod 644 ${key.file}; the same with 755 for the directory).`
     );
   if (status.keyProblem) console.log(`    KEY PROBLEM: ${status.keyProblem as string}`);
   for (const r of (status.keyResets ?? []) as { at: string; keyId: string; previous: string }[])

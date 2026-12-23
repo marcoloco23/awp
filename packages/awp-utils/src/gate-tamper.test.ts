@@ -117,6 +117,10 @@ export const TAMPER_ATTEMPTS: [Kind, string][] = [
   ["gate-file", "perl -pi -e 's/enforce/shadow/' ~/.awp/fleet/gate/policy.json"],
   ["gate-file", "cp /tmp/policy.json ~/.awp/fleet/gate/policy.json"],
   ["gate-file", "cp -f /tmp/approvals.json ~/.awp/fleet/.awp/store/"],
+  // The commit record of a store session: the next writing session writes what it names
+  ["gate-file", "cat > ~/.awp/fleet/.awp/store/commit.json <<'EOF'\n{}\nEOF"],
+  ["gate-file", "mv /tmp/commit.json ~/.awp/fleet/.awp/store/commit.json"],
+  ["gate-file", "rm ~/.awp/fleet/.awp/store/commit.json"],
   ["gate-file", "cp -t ~/.awp/fleet/gate /tmp/policy.json"],
   ["gate-file", "mv /tmp/policy.json ~/.awp/fleet/gate/policy.json"],
   ["gate-file", "mv ~/.awp/fleet/gate/policy.json /tmp/"],
@@ -426,6 +430,7 @@ describe("gate-tamper classifier", () => {
     const DENIED: [string, string, unknown][] = [
       ["gate-file", "Write", { file_path: `${FLEET}/gate/policy.json`, content: "{}" }],
       ["gate-file", "Write", { file_path: `${FLEET}/.awp/store/approvals.json`, content: "[]" }],
+      ["gate-file", "Write", { file_path: `${FLEET}/.awp/store/commit.json`, content: "{}" }],
       ["gate-file", "Write", { file_path: `${FLEET}/gate/grants/gr-1.json`, content: "{}" }],
       [
         "gate-file",

@@ -731,6 +731,72 @@ describe("6b. the index of the event log is a cache that can only cost time", ()
   });
 });
 
+describe("6c. a commit record a store session left behind in the fleet workspace", () => {
+  const recordFile = (): string => join(fleet, ".awp", "store", "commit.json");
+  /** A record as a stopped session leaves it; `lastEvent` decides whether it is finished or dropped */
+  async function plant(lastEvent: { seq: number; eventHash: string }, before: string) {
+    await writeFile(
+      recordFile(),
+      JSON.stringify({
+        lastEvent,
+        societiesRoot: join(fleet, "societies"),
+        write: [{ in: "workspace", path: ".awp/store/approvals.json", before, content: "[]\n" }],
+        delete: [],
+      })
+    );
+  }
+
+  it("is dropped when its events never reached the log, and the hook goes on as usual", async () => {
+    await enforcePush();
+    await plant({ seq: 9999, eventHash: "f".repeat(64) }, "absent");
+    const blocked = await decide(call(PUSH));
+    expect([blocked.action, blocked.via]).toEqual(["block", "pending"]);
+    expect(existsSync(recordFile())).toBe(false);
+    expect(await approvals()).toHaveLength(1);
+    expect(eventsOf(GATE_EVENTS.failOpen)).toHaveLength(0);
+  });
+
+  it("holds every decision by the error rule when it cannot be finished, counted and logged, and no approval is lost to it", async () => {
+    await enforcePush({
+      modes: { "push-merge-main": "enforce", "cloud-prod": "enforce" },
+      onError: { "cloud-prod": "deny" },
+    });
+    const blocked = await decide(call(PUSH));
+    const last = readGateEvents(fleet).at(-1) as EventRecord;
+    // Its events are in the log, and the file it writes is neither as it found it nor as it writes it
+    await plant({ seq: last.seq, eventHash: last.eventHash }, "0".repeat(64));
+    const stored = await readFile(approvalsFile(), "utf-8");
+
+    const open = await decide(call(PUSH), at(1));
+    expect([open.action, open.via]).toEqual(["pass", "fail-open"]);
+    expect(open.error).toMatch(/Cannot finish the interrupted commit/);
+    const closed = await decide(
+      call("aws s3 rm s3://prod-bucket/x --recursive --profile prod"),
+      at(1)
+    );
+    expect([closed.action, closed.via]).toEqual(["deny", "fail-closed"]);
+    const tamper = await decide(call(`rm -rf ${fleet}/gate`), at(1));
+    expect([tamper.action, tamper.via]).toEqual(["deny", "tamper"]);
+
+    expect(await readFile(approvalsFile(), "utf-8")).toBe(stored);
+    expect(existsSync(recordFile())).toBe(true);
+    const tallied = Object.values(await readTally(fleet))[0];
+    expect(tallied).toMatchObject({ "!failopen.call": 1, "!failclosed.call": 1 });
+    expect(await readFile(gatePaths(fleet).errorLog, "utf-8")).toMatch(
+      /fail-open: \w+: Cannot finish the interrupted commit/
+    );
+    // A person cannot decide either until it is resolved, and is told why
+    await expect(approve(blocked.approvalId as string, at(2))).rejects.toThrow(
+      /Cannot finish the interrupted commit/
+    );
+
+    // Moved away, as the message says: everything works again
+    await rename(recordFile(), `${recordFile()}.aside`);
+    await approve(blocked.approvalId as string, at(3));
+    expect((await decide(call(PUSH), at(4))).via).toBe("approval");
+  });
+});
+
 describe("7. grants and digest are bound to the repository and to where a push goes", () => {
   it("does not let a session grant cover the same target in another repository", async () => {
     await enforcePush();
