@@ -150,6 +150,18 @@ describe("parseDocument (cache safety)", () => {
     });
   });
 
+  it("still reads a block that ends at an indented or attached fence, as before 0.12", () => {
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["---\ntitle: t\n  ---\nbody\n", { title: "t" }, "body\n"],
+      ["---\ntitle: t\n\t---\nbody\n", { title: "t" }, "body\n"],
+      ["---\ntitle: t\n  ---\nbody\n\n---\n\nmore\n", { title: "t" }, "body\n\n---\n\nmore\n"],
+      ["---\ntitle: t---\nbody\n", { title: "t" }, "body\n"],
+    ];
+    for (const [raw, data, content] of cases) {
+      expect(parseDocument(raw), JSON.stringify(raw)).toEqual({ data, content });
+    }
+  });
+
   it("a fenced block that is not a YAML mapping is body text and is kept", () => {
     for (const raw of [
       "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n",

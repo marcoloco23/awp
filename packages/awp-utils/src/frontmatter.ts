@@ -20,6 +20,11 @@ export interface ParsedDocument {
 // inside the YAML (a block scalar) does not end the block.
 const FRONTMATTER_REGEX =
   /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+// The rule before 0.12, which also closed at an indented "---" or one at the end of a
+// line ("title: t---"). Used only when the strict rule finds no mapping, so files that
+// were records before stay records.
+const LENIENT_FRONTMATTER_REGEX =
+  /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 const EMPTY_FRONTMATTER_REGEX =
   /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 
@@ -60,7 +65,25 @@ function splitFrontmatter(raw: string): ParsedDocument | null {
     return { data: {}, content: emptyMatch[1] ?? "" };
   }
 
-  const match = FRONTMATTER_REGEX.exec(raw);
+  let strictError: unknown;
+  try {
+    const strict = mappingBlock(FRONTMATTER_REGEX.exec(raw));
+    if (strict) return strict;
+  } catch (err) {
+    strictError = err;
+  }
+  try {
+    const lenient = mappingBlock(LENIENT_FRONTMATTER_REGEX.exec(raw));
+    if (lenient) return lenient;
+  } catch {
+    // The strict rule's result (error or no frontmatter) stands
+  }
+  if (strictError !== undefined) throw strictError;
+  return null;
+}
+
+/** The frontmatter of a fence match, or null when there is no match or its YAML is not a mapping. */
+function mappingBlock(match: RegExpExecArray | null): ParsedDocument | null {
   if (!match) return null;
 
   const [, yamlBlock, content] = match;
