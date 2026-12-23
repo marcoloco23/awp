@@ -1,7 +1,7 @@
 {
   "name": "@agent-workspace/utils",
   "version": "0.11.0",
-  "description": "Shared utilities for AWP packages — validation, reputation calculations, and frontmatter parsing",
+  "description": "Shared utilities for AWP packages \u2014 validation, reputation calculations, and frontmatter parsing",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./gate": {
+      "types": "./dist/gate.d.ts",
+      "default": "./dist/gate.js"
     }
   },
   "files": [
