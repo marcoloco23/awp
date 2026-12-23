@@ -543,6 +543,17 @@ describe("review fixes: what install writes", () => {
       code: 0,
     });
     expect(await gateHandler(settingsOf(linked))).toBeDefined();
+    // A submodule's checkout whose git directory lies under a folder named worktrees
+    const sub = join(BASE, "worktrees", "x", "sub");
+    await mkdir(sub, { recursive: true });
+    await writeFile(
+      join(sub, ".git"),
+      `gitdir: ${join(BASE, "worktrees", "x", ".git", "modules", "sub")}\n`
+    );
+    expect(await run("sh", [script, zeros, head, "1"], { cwd: sub, stdin: "" })).toMatchObject({
+      code: 0,
+    });
+    expect(existsSync(settingsOf(sub))).toBe(false);
     // Through git: a forced checkout from an unborn branch in the main checkout
     git(MAIN, "checkout", "-q", "--orphan", "unborn");
     git(MAIN, "checkout", "-q", "-f", "main");
