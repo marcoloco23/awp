@@ -235,6 +235,7 @@ try {
   console.log(
     `After the run: ${s.pendingApprovals.length} requests pending, fail-open ${s.enforcement.failOpen.total}, dropped ${s.dropped}, lost ${s.lost.total}, hook errors ${s.errors}.`
   );
+  if (s.enforcement.failOpen.total > 0) console.log(`Last error: ${s.lastError}`);
 } finally {
   rmSync(base, { recursive: true, force: true });
 }
