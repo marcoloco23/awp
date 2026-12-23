@@ -273,6 +273,23 @@ describe("3. caps do not let an enforced call through", () => {
     await setProjectMode(fleet, project, "cloud-prod", "enforce", { passphrase: PASS, now: T0 });
     expect(triageGateCall(fleet, call(""), { env, unchecked }).kind).toBe("rejected");
   });
+
+  it("stops a call that is too large to check when only the project's own file enforces", async () => {
+    const unchecked = { cause: "too-large" as const, summary: "Bash command of 300000 characters" };
+    await enforcePush();
+    await setFleetMode(fleet, "push-merge-main", "shadow", { passphrase: PASS, now: T0, env });
+    expect(triageGateCall(fleet, call(""), { env, unchecked }).kind).toBe("shadow");
+    await mkdir(join(project, ".awp"), { recursive: true });
+    await writeFile(
+      join(project, ".awp", "gate.json"),
+      JSON.stringify({ modes: { "spend-outward": "enforce" } })
+    );
+    expect(triageGateCall(fleet, call(""), { env, unchecked })).toMatchObject({
+      kind: "rejected",
+      cause: "too-large",
+      hold: true,
+    });
+  });
 });
 
 describe("4. the notify command is read from a signed policy only", () => {

@@ -679,7 +679,7 @@ export function triageGateCall(
   const { policy, settings } = state;
   let project: ProjectGate | undefined;
   try {
-    project = options.unchecked ? undefined : projectGateFor(settings, call.cwd);
+    project = projectGateFor(settings, call.cwd);
   } catch (err) {
     const parts = allEnforced();
     if (parts.length === 0) return { kind: "shadow" };
@@ -693,7 +693,10 @@ export function triageGateCall(
     };
   }
   if (options.unchecked) {
-    if (!anyEnforcedAnywhere(settings)) return { kind: "shadow" };
+    // The fleet's projects all count, since the call may not say where it
+    // runs; the project's own file counts for the directory the hook runs in
+    if (!anyEnforcedAnywhere(settings) && !anyEnforced(settings, project))
+      return { kind: "shadow" };
     return {
       kind: "rejected",
       parts: uncheckedPart(),
