@@ -5,9 +5,11 @@ import {
   MarkdownConflictError,
   type ApprovalStatus,
 } from "@agent-workspace/store";
+import { isSignedGateRequest } from "@/lib/gate/approvals";
 import {
   decideLiveApproval,
   decisionConflictMessage,
+  getDashboardStoreMode,
   LedgerIncompleteError,
   readLiveApprovals,
 } from "@/lib/governance";
@@ -63,6 +65,18 @@ export async function POST(request: Request) {
       return NextResponse.json(
         { error: 'status must be "approved" or "denied"' },
         { status: 400 }
+      );
+    }
+
+    // A request of a gate that signs its approvals: a decision here would carry no signature,
+    // and the gate would ignore it. It is decided in the Gate section, with the passphrase.
+    if (await isSignedGateRequest(getDashboardStoreMode().workspaceRoot, body.approvalId)) {
+      return NextResponse.json(
+        {
+          error:
+            "This is a request of the gate, which takes only decisions signed with the approver's passphrase. Decide it on the Gate approvals page (/gate/approvals). Nothing was changed.",
+        },
+        { status: 409 }
       );
     }
 

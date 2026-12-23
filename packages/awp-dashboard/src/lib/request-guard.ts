@@ -32,6 +32,7 @@ export type GuardResult = { ok: true } | { ok: false; status: 403 | 415; reason:
 interface GuardEnv {
   AWP_DASHBOARD_ALLOWED_HOSTS?: string;
   AWP_DASHBOARD_EXPOSED?: string;
+  AWP_DASHBOARD_REMOTE_PASSPHRASE?: string;
 }
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -149,4 +150,37 @@ export function guardResponse(request: { method: string; headers: Headers }): Re
   const result = checkRequest(request);
   if (result.ok) return null;
   return Response.json({ error: result.reason }, { status: result.status });
+}
+
+/**
+ * Why the approver's passphrase must not be sent to this server, or null when
+ * it may. The dashboard serves plain http: on a server bound to a network
+ * address (`AWP_DASHBOARD_EXPOSED=1`), or reached under a name that is not
+ * loopback, the passphrase would cross the network in clear text. A person
+ * who has put TLS or a tunnel they trust in front of it sets
+ * `AWP_DASHBOARD_REMOTE_PASSPHRASE=1`.
+ */
+export function passphraseTransportProblem(
+  host: string,
+  env: GuardEnv = process.env as GuardEnv
+): string | null {
+  if (env.AWP_DASHBOARD_REMOTE_PASSPHRASE === "1") return null;
+  const where =
+    env.AWP_DASHBOARD_EXPOSED === "1"
+      ? "The dashboard is bound to a network address"
+      : !isLoopbackHost(host)
+        ? `The dashboard was reached as "${host}", which is not this machine's loopback address`
+        : null;
+  if (where === null) return null;
+  return (
+    `${where}, and it serves plain http: the approver's passphrase would cross the network in clear text. ` +
+    `Signed decisions are taken only on 127.0.0.1 or localhost; approve with "awp gate approve" or open the dashboard on this machine. ` +
+    `Behind TLS or a tunnel you trust, set AWP_DASHBOARD_REMOTE_PASSPHRASE=1. Nothing was changed.`
+  );
+}
+
+/** A 403 for a route that takes the passphrase, or null when it may go on */
+export function passphraseTransportResponse(request: { headers: Headers }): Response | null {
+  const problem = passphraseTransportProblem(request.headers.get("host") ?? "");
+  return problem === null ? null : Response.json({ error: problem }, { status: 403 });
 }

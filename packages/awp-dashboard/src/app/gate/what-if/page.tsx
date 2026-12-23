@@ -10,7 +10,7 @@ export default async function GateWhatIfPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  if (!gateContext().exists) return null;
+  if (!(await gateContext()).exists) return null;
   const raw = await searchParams;
   const params = new URLSearchParams(
     Object.entries(raw).flatMap(([k, v]) => (v === undefined ? [] : [[k, Array.isArray(v) ? v[0] : v]]))

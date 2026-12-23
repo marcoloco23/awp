@@ -12,7 +12,7 @@ export default async function GateSessionPage({
   params: Promise<{ sessionId: string }>;
   searchParams: Promise<{ page?: string }>;
 }) {
-  if (!gateContext().exists) return null;
+  if (!(await gateContext()).exists) return null;
   const { sessionId } = await params;
   const { page } = await searchParams;
   const data = await sessionData(decodeURIComponent(sessionId), Number(page) || 1, PAGE_SIZE);

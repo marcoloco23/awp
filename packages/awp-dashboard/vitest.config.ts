@@ -12,7 +12,11 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["./vitest.setup.ts"],
     // Locks name their machine by an id file; tests must not create the developer's own
-    env: { AWP_MACHINE_ID_FILE: path.join(tmpdir(), "awp-test-machine-id") },
+    env: {
+      AWP_MACHINE_ID_FILE: path.join(tmpdir(), "awp-test-machine-id"),
+      // Never the machine's own trust file (/etc/awp/gate-approver.json)
+      AWP_GATE_TRUST_FILE: path.join(tmpdir(), "awp-test-no-system-trust.json"),
+    },
   },
   resolve: {
     alias: {

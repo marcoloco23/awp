@@ -23,7 +23,7 @@ export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     const params = url.searchParams;
-    const ctx = gateContext();
+    const ctx = await gateContext();
     if (!ctx.exists) return NextResponse.json(ctx, { headers: { "Cache-Control": "no-store" } });
     const reader = await loadLedger(ctx.fleet);
     const etag =

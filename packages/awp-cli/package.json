@@ -7,6 +7,13 @@
   "bin": {
     "awp": "dist/index.js"
   },
+  "exports": {
+    "./gate-enforce": {
+      "types": "./dist/lib/gate-enforce.d.ts",
+      "default": "./dist/lib/gate-enforce.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "!dist/**/*.test.*",

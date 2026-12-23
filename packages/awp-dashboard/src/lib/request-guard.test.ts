@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { checkRequest, guardResponse } from "./request-guard";
+import { checkRequest, guardResponse, passphraseTransportProblem } from "./request-guard";
 
 const env = (allowed?: string) =>
   allowed === undefined ? {} : { AWP_DASHBOARD_ALLOWED_HOSTS: allowed };
@@ -273,4 +273,27 @@ it("answers a refused request with its status and a reason", async () => {
       new Request("http://localhost:3000/api/gate", { headers: { host: "localhost:3000" } })
     )
   ).toBeNull();
+});
+
+describe("a passphrase crosses only the loopback interface", () => {
+  it.each([
+    // [Host, env, refused]
+    ["localhost:3000", {}, false],
+    ["127.0.0.1:3417", {}, false],
+    ["[::1]:3000", {}, false],
+    // Bound to a network address: whoever is on the path reads plain http
+    ["localhost:3000", { AWP_DASHBOARD_EXPOSED: "1" }, true],
+    ["box.tailnet:3000", { AWP_DASHBOARD_ALLOWED_HOSTS: "box.tailnet" }, true],
+    ["192.168.1.20:3000", { AWP_DASHBOARD_EXPOSED: "1" }, true],
+    // The explicit opt-in, for a server behind TLS or a tunnel the person trusts
+    ["box.tailnet:3000", { AWP_DASHBOARD_EXPOSED: "1", AWP_DASHBOARD_REMOTE_PASSPHRASE: "1" }, false],
+    ["localhost:3000", { AWP_DASHBOARD_EXPOSED: "1", AWP_DASHBOARD_REMOTE_PASSPHRASE: "yes" }, true],
+  ])("Host %j with %j refused: %s", (host, env, refused) => {
+    const problem = passphraseTransportProblem(host, env);
+    expect(problem !== null).toBe(refused);
+    if (problem) {
+      expect(problem).toMatch(/clear text/);
+      expect(problem).toMatch(/AWP_DASHBOARD_REMOTE_PASSPHRASE=1/);
+    }
+  });
 });

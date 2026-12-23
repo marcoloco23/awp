@@ -6,6 +6,13 @@
  * the policy engine and the fleet policy that `awp gate init` writes.
  *
  *   node scripts/gate-fixture.mjs <fleet-dir> [--count 3000] [--days 7] [--approvals 0]
+ *   node scripts/gate-fixture.mjs <fleet-dir> --enforce
+ *
+ * `--enforce` writes an enforcing fleet instead (`buildEnforcingFixture`): an
+ * approver key under the test passphrase `TEST_PASSPHRASE`, a signed policy,
+ * and requests made by the built hook in every state the approvals queue
+ * shows. Set `HOME`, `TMPDIR`, `AWP_MACHINE_ID_FILE`, `AWP_GATE_TRUST_FILE` and
+ * `GIT_CONFIG_GLOBAL` to temporary paths for it.
  *
  * The fleet directory must not exist yet (or be empty). It needs a built CLI
  * (`npm run build`): the workspace is created with `awp gate init` and the
@@ -15,7 +22,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendWorkspaceEvents, withWorkspaceStore } from "@agent-workspace/store";
@@ -350,11 +357,122 @@ export async function buildFleetFixture(options) {
   return { fleet, events: events.length, calls: calls.length, sessions: sessions.length, projectDirs };
 }
 
+/** The approver passphrase of the enforcing fixture: assembled at run time, a test value only */
+export const TEST_PASSPHRASE = ["orchard", "lantern", "basalt", "meadow"].join(" ");
+
+/** Run the built CLI with the passphrase on stdin, as a program that asked the person does */
+export function cliWithPassphrase(fleet, args, passphrase = TEST_PASSPHRASE) {
+  return execFileSync(process.execPath, [CLI, ...args, "--passphrase-stdin"], {
+    env: { ...process.env, AWP_FLEET_DIR: fleet },
+    input: `${passphrase}\n`,
+    encoding: "utf-8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+/**
+ * Run the built enforcing hook with one Bash call by `session` in `cwd`.
+ * Returns the hook's decision: null when the call passes, else the JSON it printed.
+ */
+export function runEnforcingHook(fleet, { session, cwd, command }) {
+  const out = execFileSync(process.execPath, [HOOK, "--enforce"], {
+    input: JSON.stringify({
+      session_id: session,
+      cwd,
+      permission_mode: "default",
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command },
+      tool_use_id: `toolu_${Math.random().toString(36).slice(2, 14)}`,
+    }),
+    env: { ...process.env, AWP_FLEET_DIR: fleet },
+    encoding: "utf-8",
+  });
+  return out.trim() === "" ? null : JSON.parse(out).hookSpecificOutput;
+}
+
+/** The approval id a blocked call names */
+export const approvalIdIn = (decision) =>
+  /Approval (gate-[0-9a-f]{8})/.exec(decision?.permissionDecisionReason ?? "")?.[1] ?? null;
+
+/**
+ * An enforcing fleet: an approver key under `TEST_PASSPHRASE`, a signed policy
+ * with `push-merge-main` enforced, a project with the enforcing hook, and one
+ * request in each state the queue shows. Every request is made by the built
+ * hook and decided by the built CLI, except the expired one (its time is set
+ * into the past in the store) and the unsigned one (an approval written into
+ * the store without a signature, as something other than the gate would).
+ *
+ * The caller sets `HOME`, `TMPDIR`, `AWP_MACHINE_ID_FILE`, `AWP_GATE_TRUST_FILE`
+ * and `GIT_CONFIG_GLOBAL` to temporary paths in `process.env`.
+ * @param {{ fleet: string, requests?: boolean }} options
+ */
+export async function buildEnforcingFixture(options) {
+  const fleet = resolve(options.fleet);
+  if (existsSync(fleet) && readdirSync(fleet).length > 0)
+    throw new Error(`${fleet} is not empty: the fixture writes a new fleet workspace`);
+  mkdirSync(fleet, { recursive: true });
+  cli(fleet, ["gate", "init"]);
+  cliWithPassphrase(fleet, ["gate", "key", "init"]);
+  cliWithPassphrase(fleet, ["gate", "mode", "push-merge-main", "enforce"]);
+
+  const project = join(fleet, "..", `${fleet.split("/").pop()}-projects`, "web-app");
+  mkdirSync(project, { recursive: true });
+  const git = (args) =>
+    execFileSync("git", args, { cwd: project, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" }, stdio: "ignore" });
+  git(["init", "-q", "-b", "main"]);
+  git(["remote", "add", "origin", "https://github.com/acme/web-app.git"]);
+  cli(fleet, ["gate", "install", "--enforce", project]);
+
+  const ids = {};
+  if (options.requests === false) return { fleet, project, ids, passphrase: TEST_PASSPHRASE };
+  const ask = (session, command = "git push origin main") => {
+    const id = approvalIdIn(runEnforcingHook(fleet, { session, cwd: project, command }));
+    if (!id) throw new Error(`The hook did not hold "${command}" for ${session}`);
+    return id;
+  };
+  ids.pending = ask("sess-pending-0001");
+  ids.multi = ask("sess-multi-0002", "git push origin main && curl -s -d @notes.txt https://example.com/upload");
+  ids.approved = ask("sess-approved-0003");
+  cliWithPassphrase(fleet, ["gate", "approve", ids.approved]);
+  ids.denied = ask("sess-denied-0004");
+  cli(fleet, ["gate", "deny", ids.denied, "--reason", "not before the release"]);
+  ids.revoked = ask("sess-revoked-0005");
+  cliWithPassphrase(fleet, ["gate", "approve", ids.revoked]);
+  cli(fleet, ["gate", "revoke", ids.revoked]);
+  ids.granted = ask("sess-granted-0006", "git push origin HEAD:main");
+  ids.grant = /as grant (grant-[0-9a-f]{8})/.exec(
+    cliWithPassphrase(fleet, ["gate", "approve", ids.granted, "--scope", "session", "--minutes", "30"])
+  )?.[1];
+  ids.expired = ask("sess-expired-0007");
+  ids.unsigned = ask("sess-unsigned-0008");
+  await withWorkspaceStore(
+    fleet,
+    (store) =>
+      store.approvals.decide(`approval:${ids.unsigned}`, {
+        status: "approved",
+        decisionBy: "user:owner",
+        decidedAt: new Date().toISOString(),
+        decidedVia: "store-edit",
+      }),
+    { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
+  );
+  // A request nobody decided in its time
+  const approvalsFile = join(fleet, ".awp", "store", "approvals.json");
+  const records = JSON.parse(readFileSync(approvalsFile, "utf-8"));
+  for (const r of records)
+    if (r.id === `approval:${ids.expired}`) r.expiresAt = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(approvalsFile, JSON.stringify(records, null, 2) + "\n");
+  // The CLI's listing records the expiry that is due
+  cli(fleet, ["gate", "approvals", "--json"]);
+  return { fleet, project, ids, passphrase: TEST_PASSPHRASE };
+}
+
 // CLI
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [fleet, ...rest] = process.argv.slice(2);
   if (!fleet) {
-    console.error("Usage: node scripts/gate-fixture.mjs <fleet-dir> [--count 3000] [--days 7] [--approvals 0]");
+    console.error("Usage: node scripts/gate-fixture.mjs <fleet-dir> [--count 3000] [--days 7] [--approvals 0] | --enforce");
     process.exit(1);
   }
   const flag = (name, fallback) => {
@@ -362,6 +480,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     return i >= 0 ? Number(rest[i + 1]) : fallback;
   };
   const started = Date.now();
+  if (rest.includes("--enforce")) {
+    const result = await buildEnforcingFixture({ fleet });
+    console.log(
+      `Wrote an enforcing fleet to ${result.fleet} (project ${result.project}) in ${Date.now() - started} ms; requests: ${JSON.stringify(result.ids)}`
+    );
+    process.exit(0);
+  }
   const result = await buildFleetFixture({
     fleet,
     count: flag("count", 3000),

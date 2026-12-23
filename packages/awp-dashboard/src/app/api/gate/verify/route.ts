@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   const refused = guardResponse(request);
   if (refused) return refused;
-  const ctx = gateContext();
+  const ctx = await gateContext();
   if (!ctx.exists) return NextResponse.json({ error: `No fleet workspace at ${ctx.fleet}` }, { status: 404 });
   const reader = await loadLedger(ctx.fleet, 0);
   reader.requestFullVerify();

@@ -6,7 +6,9 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "@agent-workspace/store";
 import { GATE_KINDS } from "@agent-workspace/utils/gate";
-import { gateMode, type GateMode } from "./approvals";
+import { approverKeyProblem, deniedTtlMinutes, gateMode, type GateMode } from "./approvals";
+import { wrongPassphrases } from "./passphrase";
+import { passphraseTransportProblem } from "@/lib/request-guard";
 import { fleetDir, isFleetWorkspace, readLastError, readPolicyFile, readProjects, readTally, type GateProjectState } from "./fleet";
 import { matchesFilters, resolveRange } from "./filters";
 import { loadLedger } from "./ledger";
@@ -37,9 +39,30 @@ export interface GateContext {
   mode: GateMode;
 }
 
-export function gateContext(): GateContext {
+export async function gateContext(): Promise<GateContext> {
   const fleet = fleetDir();
-  return { fleet, exists: isFleetWorkspace(fleet), mode: gateMode(fleet) };
+  return { fleet, exists: isFleetWorkspace(fleet), mode: await gateMode(fleet) };
+}
+
+/** What the signed approvals queue needs besides the requests */
+export interface GateSigning {
+  /** Why this connection must not carry the passphrase; null when it may */
+  refusal: string | null;
+  /** How long a denial holds */
+  deniedTtlMinutes: number;
+  /** Why no decision can be signed here (the approver key file is missing or damaged); null when it can */
+  keyProblem: string | null;
+  /** Wrong passphrases sent to this server since the last right one */
+  wrongPassphrases: { count: number; since: string } | null;
+}
+
+export async function gateSigning(fleet: string, host: string): Promise<GateSigning> {
+  return {
+    refusal: passphraseTransportProblem(host),
+    deniedTtlMinutes: deniedTtlMinutes(fleet),
+    keyProblem: await approverKeyProblem(fleet),
+    wrongPassphrases: wrongPassphrases(),
+  };
 }
 
 /** The values each filter can take in the period, for the filter menus */
@@ -131,7 +154,7 @@ export interface GateOverviewData extends GateContext {
 }
 
 export async function overviewData(filters: GateFilters, now = new Date()): Promise<GateOverviewData> {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   const p = await period(ctx.fleet, filters, now);
   const [tally, projects, lastError, policy] = await Promise.all([
     readTally(ctx.fleet),
@@ -193,7 +216,7 @@ export async function breakdownData(
   query: ObservationQuery,
   now = new Date()
 ): Promise<GateBreakdownData> {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   const p = await period(ctx.fleet, filters, now);
   const matching = filtered(p.window, filters);
   return {
@@ -222,7 +245,7 @@ export interface GateSessionData extends GateContext {
 
 /** Every observation of one session, in log order, whatever the period */
 export async function sessionData(sessionId: string, page: number, size: number): Promise<GateSessionData> {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   const reader = await loadLedger(ctx.fleet);
   const ledger = reader.info;
   const rows = ledger.damaged ? [] : reader.observations.filter((o) => o.sessionId === sessionId);
@@ -256,7 +279,7 @@ export async function whatIfData(
   choice: { rules?: WhatIfRules; grant: WhatIfGrant },
   now = new Date()
 ): Promise<GateWhatIfData> {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   const p = await period(ctx.fleet, filters, now);
   const file = await readPolicyFile(ctx.fleet);
   const fromPolicy = rulesFromPolicy(file.policy);
@@ -314,7 +337,7 @@ export async function exportStream(
   format: "csv" | "json",
   now = new Date()
 ): Promise<ReadableStream<Uint8Array>> {
-  const ctx = gateContext();
+  const ctx = await gateContext();
   const p = await period(ctx.fleet, filters, now);
   const matching = filtered(p.window, filters);
   const source: readonly (GateObs | GateBreakdownRow)[] =
