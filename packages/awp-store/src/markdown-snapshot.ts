@@ -206,7 +206,7 @@ function slugFilePath(dir: string, slug: string, label: string): string {
  * lies inside `societiesDir`; anything else falls back to `<societiesDir>/<id>`,
  * so a stored or planted `path` cannot redirect writes elsewhere.
  */
-function societyExportDir(societiesDir: string, id: string, path?: string): string {
+export function societyExportDir(societiesDir: string, id: string, path?: string): string {
   assertPathSegment(id, "society id");
   if (path) {
     const rel = relative(resolve(societiesDir), resolve(path));

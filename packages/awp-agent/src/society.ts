@@ -13,8 +13,9 @@ import type {
   ReputationProfileFrontmatter,
   WorkspaceManifest,
 } from "@agent-workspace/core";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { societyExportDir, withWorkspaceStore } from "@agent-workspace/store";
 import {
+  assertPathSegment,
   safeWriteJson,
   withFileLock,
   parseDocument,
@@ -345,12 +346,29 @@ Initial reputation profile for experiment participant.
   }
 
   /**
-   * Update society config.
+   * Update society config. Its `path` is honoured only inside the societies
+   * directory; otherwise the config is written to `<societies>/<id>`.
    */
   async updateSociety(config: SocietyConfig): Promise<void> {
-    const configPath = join(config.path, "society.json");
+    const configPath = join(societyExportDir(this.rootDir, config.id, config.path), "society.json");
     await withFileLock(configPath, async () => {
       await safeWriteJson(configPath, config);
+    });
+  }
+
+  /**
+   * Change a society's config as one load-check-write under the lock of its
+   * society.json, so parallel changes cannot overwrite each other or skip a check.
+   */
+  private async changeSociety(id: string, change: (config: SocietyConfig) => void): Promise<void> {
+    assertPathSegment(id, "society id");
+    await withFileLock(join(this.rootDir, id, "society.json"), async () => {
+      const config = await this.loadSociety(id);
+      if (config.id !== id) {
+        throw new Error(`The society file of "${id}" names another society: "${config.id}"`);
+      }
+      change(config);
+      await this.updateSociety(config);
     });
   }
 
@@ -384,33 +402,33 @@ Initial reputation profile for experiment participant.
    * Archive a society (mark as archived).
    */
   async archiveSociety(id: string): Promise<void> {
-    const config = await this.loadSociety(id);
-    config.status = "archived";
-    await this.updateSociety(config);
+    await this.changeSociety(id, (config) => {
+      config.status = "archived";
+    });
   }
 
   /**
    * Pause a society (prevents further cycles from running).
    */
   async pauseSociety(id: string): Promise<void> {
-    const config = await this.loadSociety(id);
-    if (config.status === "archived") {
-      throw new Error("Cannot pause archived society");
-    }
-    config.status = "paused";
-    await this.updateSociety(config);
+    await this.changeSociety(id, (config) => {
+      if (config.status === "archived") {
+        throw new Error("Cannot pause archived society");
+      }
+      config.status = "paused";
+    });
   }
 
   /**
    * Resume a paused society (sets status back to active).
    */
   async resumeSociety(id: string): Promise<void> {
-    const config = await this.loadSociety(id);
-    if (config.status !== "paused") {
-      throw new Error("Can only resume paused societies");
-    }
-    config.status = "active";
-    await this.updateSociety(config);
+    await this.changeSociety(id, (config) => {
+      if (config.status !== "paused") {
+        throw new Error("Can only resume paused societies");
+      }
+      config.status = "active";
+    });
   }
 }
 

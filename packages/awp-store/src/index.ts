@@ -92,6 +92,7 @@ export {
   UnreadableFileError,
   listUnloadableFiles,
   describeUnloadableFiles,
+  societyExportDir,
   type AppendEventsOptions,
 } from "./markdown-snapshot.js";
 
