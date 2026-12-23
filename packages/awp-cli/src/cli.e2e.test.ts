@@ -213,7 +213,7 @@ describe("CLI E2E — workspace bootstrap", () => {
 
   it("init reports an unreadable manifest without overwriting it", async () => {
     await mkdir(join(WS, ".awp"));
-    for (const content of ["", "{ broken", "null"]) {
+    for (const content of ["", "{ broken", "null", '{"hello":1}', "[]", '{"awp":"0.4.0","id":1}']) {
       await writeFile(join(WS, ".awp", "workspace.json"), content);
       const r = await runCli(["init", "."], WS);
       expect(r.code).toBe(1);
@@ -222,6 +222,17 @@ describe("CLI E2E — workspace bootstrap", () => {
       ]);
       expect(await readFile(join(WS, ".awp", "workspace.json"), "utf-8")).toBe(content);
     }
+  });
+
+  it("init refuses a dangling symbolic link where it would create a file", async () => {
+    await symlink(join(WS, "nowhere", "soul.md"), join(WS, "SOUL.md"));
+    const r = await runCli(["init", "."], WS);
+    expect(r.code).toBe(1);
+    expect(errorLines(r.stderr)).toEqual([
+      "Error: Refusing to create SOUL.md: it is a symbolic link whose target does not exist. Fix or remove it, then run init again.",
+    ]);
+    expect(r.stdout).not.toContain("Kept SOUL.md");
+    expect(existsSync(join(WS, "nowhere"))).toBe(false);
   });
 
   it("init reports a file that blocks a workspace directory", async () => {

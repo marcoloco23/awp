@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AWP_VERSION,
@@ -445,6 +445,17 @@ async function createFile(root: string, relPath: string, content: string): Promi
     await writeFile(join(root, relPath), content, { encoding: "utf-8", flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    // A dangling symbolic link exists, but there is nothing to keep
+    const dangling = await stat(join(root, relPath)).then(
+      () => false,
+      (e: NodeJS.ErrnoException) => e.code === "ENOENT"
+    );
+    if (dangling) {
+      console.error(
+        `Error: Refusing to create ${relPath}: it is a symbolic link whose target does not exist. Fix or remove it, then run init again.`
+      );
+      process.exit(1);
+    }
     console.log(`  Kept ${relPath} (already exists)`);
     return false;
   }
@@ -493,7 +504,12 @@ export async function initCommand(
     JSON.stringify(createDefaultManifest(name, agentName), null, 2) + "\n"
   );
   const manifest = await loadManifest(root).catch(() => null);
-  if (!manifest) {
+  // JSON that is not a manifest object (`{}`, `[]`, a number) is refused like broken JSON
+  if (
+    typeof manifest?.awp !== "string" ||
+    typeof manifest.id !== "string" ||
+    typeof manifest.name !== "string"
+  ) {
     console.error(
       `Error: ${MANIFEST_PATH} exists but is not a readable manifest. Fix or remove it, then run init again.`
     );
