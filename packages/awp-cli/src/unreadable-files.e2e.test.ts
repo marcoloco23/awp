@@ -311,8 +311,10 @@ describe("CLI — content is never dropped or replaced unseen", () => {
       expect(diff.stdout).not.toMatch(/import\s+extra/);
 
       const r = await runCli(["sync", "pull", "peer"], WS);
-      expect(r.code).toBe(0);
+      // Exit code 2: the pull ran, and a file was refused
+      expect(r.code).toBe(2);
       expect(r.stdout).toMatch(/Refused:\s+extra — Local artifacts\/extra\.md could not be read/);
+      expect(r.stdout).toMatch(/Pulled \d+ artifact\(s\) from "peer", 1 refused\./);
       expect(r.stdout).toContain("1 artifact(s) not pulled");
       expect(r.stdout).not.toContain("Already up to date");
       expect(await readFile(join(WS, "artifacts/extra.md"), "utf-8")).toBe(BROKEN);
@@ -331,11 +333,44 @@ describe("CLI — content is never dropped or replaced unseen", () => {
       expect((await runCli(["sync", "remote", "add", "peer", remote, "--transport", "local-fs"], WS)).code).toBe(0);
 
       const r = await runCli(["sync", "push", "peer"], WS);
-      expect(r.code).toBe(0);
+      expect(r.code).toBe(2);
       expect(r.stdout).toMatch(/Refused: extra — Remote artifacts\/extra\.md could not be read/);
+      expect(r.stdout).toMatch(/Pushed \d+ artifact\(s\) to "peer", 1 refused\./);
       expect(r.stdout).toContain("1 artifact(s) not pushed");
       expect(r.stdout).not.toContain("Nothing to push");
       expect(await readFile(join(remote, "artifacts/extra.md"), "utf-8")).toBe(BROKEN);
+
+      // Nothing refused: exit code 0
+      await rm(join(remote, "artifacts", "extra.md"));
+      const ok = await runCli(["sync", "push", "peer"], WS);
+      expect(ok.code).toBe(0);
+      expect(ok.stdout).toContain('Pushed 1 artifact(s) to "peer", 0 refused.');
+      expect(ok.stdout).toContain("  Pushed: extra");
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+    }
+  });
+
+  it("sync pull-signals and push-signals report an unreadable profile and exit with 2", async () => {
+    const remote = join(WS, "..", `${WS.split("/").pop()}-remote`);
+    await mkdir(remote, { recursive: true });
+    try {
+      await runCli(["init", "."], remote);
+      await runCli(["reputation", "signal", "ext", "--agent-did", "did:awp:ext", "--agent-name", "Ext", "--dimension", "reliability", "--score", "0.8"], remote);
+      await writeFile(join(remote, "reputation", "broken.md"), BROKEN);
+      await writeFile(join(remote, "reputation", "README.md"), "About these profiles.\n");
+      expect((await runCli(["sync", "remote", "add", "peer", remote, "--transport", "local-fs"], WS)).code).toBe(0);
+
+      const pull = await runCli(["sync", "pull-signals", "peer"], WS);
+      expect(pull.code).toBe(2);
+      expect(pull.stdout).toContain('Imported 1 reputation signal(s) from "peer".');
+      expect(pull.stdout).toMatch(/Unreadable: remote:reputation\/broken\.md/);
+      expect(pull.stdout).toMatch(/Not a record, skipped: remote:reputation\/README\.md/);
+
+      await rm(join(remote, "reputation", "broken.md"));
+      const again = await runCli(["sync", "pull-signals", "peer"], WS);
+      expect(again.code).toBe(0);
+      expect(again.stdout).toContain('Imported 0 reputation signal(s) from "peer".');
     } finally {
       await rm(remote, { recursive: true, force: true });
     }

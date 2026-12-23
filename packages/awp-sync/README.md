@@ -45,6 +45,10 @@ rmSync(base, { recursive: true, force: true });
 
 `engine.push(remote)` sends local artifacts the other way, `engine.diff(remote, "pull")` shows what a pull would do, and `listConflicts` / `resolveConflict` handle artifacts both sides changed. A file on either side that is not a readable record, or whose name differs only by case from one on the other side, is reported under `refused` and left as it is.
 
+`engine.pullSignals(remote)` and `engine.pushSignals(remote)` sync reputation signals. A reputation file that cannot be read is reported under `unreadable` and the other profiles sync; the watermark then stays where it was, so its signals follow once it is fixed (signals already present are skipped). A plain-text file without frontmatter is listed under `notRecords` and skipped.
+
+In the CLI, `awp sync pull|push|pull-signals|push-signals` exit with code 2 when they ran but refused a file or could not read one, 0 when everything synced, and 1 when the sync failed.
+
 ## License
 
 Apache-2.0

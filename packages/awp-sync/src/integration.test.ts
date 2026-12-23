@@ -295,7 +295,7 @@ describe("SyncEngine.pushSignals target check", () => {
       }),
     );
     await addRemote(wsA, "peer", { url: wsB, transport: "local-fs" });
-    expect(await new SyncEngine(wsA).pushSignals("peer")).toBeGreaterThan(0);
+    expect((await new SyncEngine(wsA).pushSignals("peer")).imported).toBeGreaterThan(0);
     expect((await readdir(join(wsB, "reputation"))).some((f) => f.endsWith(".md"))).toBe(true);
   });
 });
@@ -364,7 +364,7 @@ describe("signal sync", () => {
     expect(batch.signals.length).toBeGreaterThan(0);
 
     // Now import into wsA
-    const imported = await importSignals(wsA, batch);
+    const { imported } = await importSignals(wsA, batch);
     expect(imported).toBeGreaterThan(0);
 
     // Check that the profile now exists in wsA

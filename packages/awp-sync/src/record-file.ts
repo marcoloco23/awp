@@ -13,28 +13,16 @@ import { hasFrontmatter, parseDocument, readWorkspaceText, type ParsedDocument }
 export async function readRecordFile(path: string): Promise<ParsedDocument & { raw: string }> {
   const raw = await readWorkspaceText(path);
   const doc = parseDocument(raw);
-  if (!hasFrontmatter(raw)) throw new Error("no frontmatter: not an AWP record");
+  if (!hasFrontmatter(raw)) throw new NotARecordError("no frontmatter: not an AWP record");
   return { ...doc, raw };
 }
+
+/** A readable text file without frontmatter: plain notes, not an AWP record. */
+export class NotARecordError extends Error {}
 
 /** The reason a record could not be read, in one line. */
 export function unreadableReason(err: unknown): string {
   // First line only: a YAML error continues with a code excerpt after "...:"
   const text = err instanceof Error ? err.message : String(err);
   return text.split("\n")[0].replace(/:$/, "");
-}
-
-/**
- * The error for reputation profiles a signal sync could not read. Signal sync stops
- * as a whole: reading on past them would advance the sync watermark beyond their
- * signals, and they would never be synced once the files are fixed.
- */
-export function unreadableProfilesError(
-  workspace: string,
-  unreadable: { path: string; reason: string }[]
-): Error {
-  const list = unreadable.map((file) => `${file.path} (${file.reason})`).join(", ");
-  return new Error(
-    `Refusing to sync signals: ${list} in ${workspace} could not be read. Fix or move the file, then try again.`
-  );
 }

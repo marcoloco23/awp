@@ -14,7 +14,7 @@ import {
   listConflicts,
   resolveConflict,
 } from "@agent-workspace/sync";
-import type { SyncRemote, SyncOptions } from "@agent-workspace/sync";
+import type { SignalSyncResult, SyncRemote, SyncOptions } from "@agent-workspace/sync";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 
 // --- awp sync remote add ---
@@ -116,7 +116,7 @@ export async function syncPullCommand(
     if (total === 0 && result.conflicts.length === 0 && refused === 0) {
       console.log("Already up to date.");
     } else if (!options.dryRun) {
-      console.log(`\nPulled ${total} artifact(s) from "${remote}".`);
+      console.log(`\nPulled ${total} artifact(s) from "${remote}", ${refused} refused.`);
       if (refused > 0) {
         console.log(`${refused} artifact(s) not pulled — fix or move the local file, then pull again.`);
       }
@@ -124,6 +124,7 @@ export async function syncPullCommand(
         console.log(`${result.conflicts.length} conflict(s) — use 'awp sync conflicts' to review.`);
       }
     }
+    if (refused > 0) process.exitCode = SYNC_REFUSED_EXIT_CODE;
   } catch (err) {
     console.error(`Error: ${(err as Error).message}`);
     process.exit(1);
@@ -168,11 +169,12 @@ export async function syncPushCommand(
     if (result.updated.length === 0 && result.conflicts.length === 0 && refused === 0) {
       console.log("Nothing to push.");
     } else if (!options.dryRun) {
-      console.log(`\nPushed ${result.updated.length} artifact(s) to "${remote}".`);
+      console.log(`\nPushed ${result.updated.length} artifact(s) to "${remote}", ${refused} refused.`);
       if (refused > 0) {
         console.log(`${refused} artifact(s) not pushed — fix, move or rename the file named above, then push again.`);
       }
     }
+    if (refused > 0) process.exitCode = SYNC_REFUSED_EXIT_CODE;
   } catch (err) {
     console.error(`Error: ${(err as Error).message}`);
     process.exit(1);
@@ -243,6 +245,29 @@ export async function syncStatusCommand(remoteName?: string): Promise<void> {
   }
 }
 
+/**
+ * Exit code of a sync that ran but left something out: a file it refused to write
+ * over, or reputation files it could not read. 1 stays for a sync that failed.
+ */
+const SYNC_REFUSED_EXIT_CODE = 2;
+
+/** List what a signal sync could not read or place; exit with 2 when there is any */
+function reportSignalFiles(result: SignalSyncResult): void {
+  for (const { path, reason } of result.unreadable) {
+    console.log(`  Unreadable: ${path} — ${reason}`);
+  }
+  for (const { subjectDid, reason } of result.heldBack) {
+    console.log(`  Held back:  ${subjectDid} — ${reason}`);
+  }
+  for (const path of result.notRecords) {
+    console.log(`  Not a record, skipped: ${path}`);
+  }
+  if (result.unreadable.length > 0 || result.heldBack.length > 0) {
+    console.log("Fix or move the files named above, then sync again: their signals follow then.");
+    process.exitCode = SYNC_REFUSED_EXIT_CODE;
+  }
+}
+
 // --- awp sync pull-signals ---
 
 export async function syncPullSignalsCommand(
@@ -253,8 +278,9 @@ export async function syncPullSignalsCommand(
   const engine = new SyncEngine(root);
 
   try {
-    const imported = await engine.pullSignals(remote, options.since);
-    console.log(`Imported ${imported} reputation signal(s) from "${remote}".`);
+    const result = await engine.pullSignals(remote, options.since);
+    console.log(`Imported ${result.imported} reputation signal(s) from "${remote}".`);
+    reportSignalFiles(result);
   } catch (err) {
     console.error(`Error: ${(err as Error).message}`);
     process.exit(1);
@@ -268,8 +294,9 @@ export async function syncPushSignalsCommand(remote: string): Promise<void> {
   const engine = new SyncEngine(root);
 
   try {
-    const pushed = await engine.pushSignals(remote);
-    console.log(`Pushed ${pushed} reputation signal(s) to "${remote}".`);
+    const result = await engine.pushSignals(remote);
+    console.log(`Pushed ${result.imported} reputation signal(s) to "${remote}".`);
+    reportSignalFiles(result);
   } catch (err) {
     console.error(`Error: ${(err as Error).message}`);
     process.exit(1);

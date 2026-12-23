@@ -259,7 +259,7 @@ export function registerSyncTools(server: McpServer): void {
     {
       title: "Pull Reputation Signals",
       description:
-        "Pull reputation signals from a remote workspace. Signals are de-duplicated and merged into local reputation profiles using EWMA scoring.",
+        "Pull reputation signals from a remote workspace. Signals are de-duplicated and merged into local reputation profiles using EWMA scoring. Reputation files that cannot be read are listed in `unreadable` (their signals follow once fixed); subjects that could not be placed in `heldBack`.",
       inputSchema: {
         remote: z.string().describe("Remote name"),
         since: z
@@ -271,12 +271,16 @@ export function registerSyncTools(server: McpServer): void {
     async ({ remote, since }) => {
       const root = getWorkspaceRoot();
       const engine = new SyncEngine(root);
-      const imported = await engine.pullSignals(remote, since);
+      const { imported, unreadable, heldBack, notRecords } = await engine.pullSignals(remote, since);
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ success: true, remote, imported }, null, 2),
+            text: JSON.stringify(
+              { success: true, remote, imported, unreadable, heldBack, notRecords },
+              null,
+              2
+            ),
           },
         ],
       };
@@ -297,12 +301,16 @@ export function registerSyncTools(server: McpServer): void {
     async ({ remote }) => {
       const root = getWorkspaceRoot();
       const engine = new SyncEngine(root);
-      const pushed = await engine.pushSignals(remote);
+      const { imported: pushed, unreadable, heldBack, notRecords } = await engine.pushSignals(remote);
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ success: true, remote, pushed }, null, 2),
+            text: JSON.stringify(
+              { success: true, remote, pushed, unreadable, heldBack, notRecords },
+              null,
+              2
+            ),
           },
         ],
       };

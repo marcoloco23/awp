@@ -18,8 +18,44 @@ import {
   stringifyDocument,
 } from "@agent-workspace/utils";
 import type { ReputationDimension } from "@agent-workspace/core";
-import type { ExportedSignalBatch, ExportedSignal } from "../types.js";
-import { readRecordFile, unreadableProfilesError, unreadableReason } from "../record-file.js";
+import type {
+  ExportedSignalBatch,
+  ExportedSignal,
+  SignalSyncResult,
+  UnreadableSignalFile,
+} from "../types.js";
+import { NotARecordError, readRecordFile, unreadableReason } from "../record-file.js";
+
+/** The readable profiles in a reputation folder, the files that could not be read, and the non-records */
+async function readProfiles(repDir: string): Promise<{
+  profiles: { file: string; data: Record<string, unknown> }[];
+  unreadable: UnreadableSignalFile[];
+  notRecords: string[];
+}> {
+  const out = {
+    profiles: [] as { file: string; data: Record<string, unknown> }[],
+    unreadable: [] as UnreadableSignalFile[],
+    notRecords: [] as string[],
+  };
+  let files: string[];
+  try {
+    files = await readdir(repDir);
+  } catch {
+    return out;
+  }
+  for (const file of files) {
+    if (!file.endsWith(".md")) continue;
+    try {
+      const { data } = await readRecordFile(join(repDir, file));
+      out.profiles.push({ file, data });
+    } catch (err) {
+      // Plain notes without frontmatter are not a profile anybody's signals could be in
+      if (err instanceof NotARecordError) out.notRecords.push(`${REPUTATION_DIR}/${file}`);
+      else out.unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
+    }
+  }
+  return out;
+}
 
 /**
  * Export reputation signals from a workspace since a given timestamp.
@@ -37,58 +73,41 @@ export async function exportSignals(
   const manifest = await loadJsonFile<Record<string, unknown>>(manifestPath);
   const agentInfo = manifest?.agent as Record<string, string> | undefined;
 
-  let files: string[];
-  try {
-    files = await readdir(repDir);
-  } catch {
-    return {
-      sourceWorkspace: (manifest?.name as string) || "unknown",
-      sourceAgentDid: agentInfo?.did || "unknown",
-      exportedAt: new Date().toISOString(),
-      signals: [],
-    };
-  }
+  // Files that cannot be read are reported in the batch; the signals of every
+  // readable profile are exported all the same
+  const { profiles, unreadable, notRecords } = await readProfiles(repDir);
+  for (const { data } of profiles) {
+    const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
+    const subjectDid = data.agentDid as string;
+    const subjectName = data.agentName as string;
 
-  const unreadable: { path: string; reason: string }[] = [];
-  for (const file of files) {
-    if (!file.endsWith(".md")) continue;
-
-    try {
-      const { data } = await readRecordFile(join(repDir, file));
-
-      const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
-      const subjectDid = data.agentDid as string;
-      const subjectName = data.agentName as string;
-
-      for (const sig of profileSignals) {
-        const sigTimestamp = new Date(sig.timestamp as string);
-        if (sigTimestamp > sinceDate) {
-          signals.push({
-            subjectDid,
-            subjectName,
-            signal: {
-              source: sig.source as string,
-              dimension: sig.dimension as string,
-              domain: sig.domain as string | undefined,
-              score: sig.score as number,
-              timestamp: sig.timestamp as string,
-              evidence: sig.evidence as string | undefined,
-              message: sig.message as string | undefined,
-            },
-          });
-        }
+    for (const sig of profileSignals) {
+      const sigTimestamp = new Date(sig.timestamp as string);
+      if (sigTimestamp > sinceDate) {
+        signals.push({
+          subjectDid,
+          subjectName,
+          signal: {
+            source: sig.source as string,
+            dimension: sig.dimension as string,
+            domain: sig.domain as string | undefined,
+            score: sig.score as number,
+            timestamp: sig.timestamp as string,
+            evidence: sig.evidence as string | undefined,
+            message: sig.message as string | undefined,
+          },
+        });
       }
-    } catch (err) {
-      unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
     }
   }
-  if (unreadable.length > 0) throw unreadableProfilesError(workspace, unreadable);
 
   return {
     sourceWorkspace: (manifest?.name as string) || "unknown",
     sourceAgentDid: agentInfo?.did || "unknown",
     exportedAt: new Date().toISOString(),
     signals,
+    unreadable,
+    notRecords,
   };
 }
 
@@ -100,13 +119,24 @@ export async function exportSignals(
  * 2. Deduplicate by (source, dimension, timestamp)
  * 3. Append new signals
  * 4. Recalculate dimension scores via EWMA
+ *
+ * A subject without a readable profile gets none created while another profile
+ * cannot be read (it may be theirs), or where the new file would replace one: its
+ * signals are held back and reported. Everything else is imported. The result's
+ * `unreadable` lists this workspace's reputation files that could not be read.
  */
-export function importSignals(workspace: string, batch: ExportedSignalBatch): Promise<number> {
+export function importSignals(
+  workspace: string,
+  batch: ExportedSignalBatch
+): Promise<SignalSyncResult> {
   // One store-lock hold for the whole batch: find-or-create must not race a store session
   return withStoreLock(workspace, () => importSignalsLocked(workspace, batch));
 }
 
-async function importSignalsLocked(workspace: string, batch: ExportedSignalBatch): Promise<number> {
+async function importSignalsLocked(
+  workspace: string,
+  batch: ExportedSignalBatch
+): Promise<SignalSyncResult> {
   const repDir = join(workspace, REPUTATION_DIR);
   await mkdir(repDir, { recursive: true });
 
@@ -123,36 +153,46 @@ async function importSignalsLocked(workspace: string, batch: ExportedSignalBatch
   }
 
   let totalImported = 0;
+  const { profiles, unreadable, notRecords } = await readProfiles(repDir);
+  const heldBack: SignalSyncResult["heldBack"] = [];
 
   for (const [subjectDid, signals] of bySubject) {
     // Find existing profile by scanning reputation dir for matching agentDid
-    const { path: profilePath, unreadable } = await findProfileByDid(repDir, subjectDid);
+    const found = profiles.find((p) => p.data.agentDid === subjectDid);
 
-    if (profilePath) {
+    if (found) {
       // Update existing profile
-      const imported = await updateExistingProfile(profilePath, signals);
+      const imported = await updateExistingProfile(join(repDir, found.file), signals);
       totalImported += imported;
     } else {
       // A profile that could not be read may be this subject's: a second one would
       // split its signals, so nothing is created until the file is fixed
-      if (unreadable.length > 0) throw unreadableProfilesError(workspace, unreadable);
+      if (unreadable.length > 0) {
+        heldBack.push({
+          subjectDid,
+          reason: `no readable profile, and ${unreadable.map((f) => f.path).join(", ")} could not be read`,
+        });
+        continue;
+      }
       // Create new profile from first signal's subject info
       const firstSignal = signals[0];
       const slug = subjectDid.replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
       const newPath = join(repDir, `${slug}.md`);
       // No readable profile declares this DID, yet the file a new one would be written
-      // to is there: it could not be read, or belongs to someone else. Never replace it.
+      // to is there: it is not a record, or belongs to someone else. Never replace it.
       if (await entryExists(newPath)) {
-        throw new Error(
-          `Refusing to overwrite ${REPUTATION_DIR}/${slug}.md: the file exists but is not a readable reputation profile for ${subjectDid}. Fix or move the file, then pull again.`
-        );
+        heldBack.push({
+          subjectDid,
+          reason: `refusing to overwrite ${REPUTATION_DIR}/${slug}.md: the file exists but is not a readable reputation profile for ${subjectDid}`,
+        });
+        continue;
       }
       const imported = await createProfileWithSignals(newPath, firstSignal, signals);
       totalImported += imported;
     }
   }
 
-  return totalImported;
+  return { imported: totalImported, unreadable, heldBack, notRecords };
 }
 
 /** Whether `path` has a directory entry, including a symlink whose target is gone. */
@@ -163,34 +203,6 @@ async function entryExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/** Find a reputation profile file by agent DID, and the profiles that could not be read */
-async function findProfileByDid(
-  repDir: string,
-  agentDid: string
-): Promise<{ path: string | null; unreadable: { path: string; reason: string }[] }> {
-  const unreadable: { path: string; reason: string }[] = [];
-  let files: string[];
-  try {
-    files = await readdir(repDir);
-  } catch {
-    return { path: null, unreadable };
-  }
-
-  for (const file of files) {
-    if (!file.endsWith(".md")) continue;
-    try {
-      const { data } = await readRecordFile(join(repDir, file));
-      if (data.agentDid === agentDid) {
-        return { path: join(repDir, file), unreadable };
-      }
-    } catch (err) {
-      unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
-    }
-  }
-
-  return { path: null, unreadable };
 }
 
 /** Update an existing reputation profile with new signals (deduplicated) */

@@ -189,6 +189,39 @@ export interface ExportedSignalBatch {
   exportedAt: string;
   /** The signals */
   signals: ExportedSignal[];
+  /**
+   * Reputation files that could not be read, with the reason. Their signals are not in
+   * the batch; a sync that sees any keeps its watermark, so they follow once fixed.
+   */
+  unreadable?: UnreadableSignalFile[];
+  /** Files in the reputation folder skipped as not AWP records (no frontmatter) */
+  notRecords?: string[];
+}
+
+/** A reputation file signal sync could not read */
+export interface UnreadableSignalFile {
+  /** Path relative to its workspace */
+  path: string;
+  /** Why it could not be read, in one line */
+  reason: string;
+}
+
+/** What a signal pull or push did */
+export interface SignalSyncResult {
+  /** Signals added to the receiving workspace */
+  imported: number;
+  /**
+   * Reputation files that could not be read, on either side. The watermark stays
+   * where it was, so their signals are synced once the files are fixed.
+   */
+  unreadable: UnreadableSignalFile[];
+  /**
+   * Subjects whose signals were held back: no readable profile of theirs was found
+   * and one could not be created without risking a second profile or replacing a file
+   */
+  heldBack: { subjectDid: string; reason: string }[];
+  /** Files in the reputation folders skipped as not AWP records (no frontmatter) */
+  notRecords: string[];
 }
 
 // ============================================================================

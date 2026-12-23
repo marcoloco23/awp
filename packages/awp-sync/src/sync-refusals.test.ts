@@ -1,8 +1,8 @@
 /**
  * Sync never writes over a file it could not read, on either side, and never over a
  * file whose name differs only by case: it reports the artifact as refused instead.
- * Signal sync refuses as a whole when a reputation profile cannot be read, so no
- * signal is lost and no second profile is created.
+ * Signal sync syncs the readable reputation profiles and reports the others, keeping
+ * its watermark so no signal is lost; no second profile is created for a subject.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -214,45 +214,86 @@ describe("artifact names that differ only by case", () => {
 });
 
 describe("signal sync with a reputation profile that is not readable", () => {
-  for (const [label, content] of UNREADABLE) {
-    it(`pull: a remote profile with ${label} stops the pull and no signal is lost`, async () => {
+  /** Signals in a profile, by source and timestamp */
+  async function signalsIn(path: string): Promise<string[]> {
+    const raw = await readFile(path, "utf-8");
+    return [...raw.matchAll(/source: (\S+)\n\s+dimension: \S+\n\s+score: \S+\n\s+timestamp: (\S+)/g)].map(
+      (m) => `${m[1]}@${m[2]}`
+    );
+  }
+  const EPOCH = new Date(0).toISOString();
+
+  for (const [label, content] of UNREADABLE.filter(([label]) => label !== "no frontmatter")) {
+    it(`pull: a remote profile with ${label} is reported, the readable ones sync, none is lost`, async () => {
       await writeFile(join(remote, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:remote"));
       await put(join(remote, "reputation", "other.md"), content);
 
       const engine = new SyncEngine(local);
-      await expect(engine.pullSignals("peer")).rejects.toThrow(/reputation\/other\.md/);
-      expect((await loadSyncState(local, "peer")).signals.lastSyncedTimestamp).toBe(new Date(0).toISOString());
+      const first = await engine.pullSignals("peer");
+      expect(first.imported).toBe(1);
+      expect(first.unreadable.map((f) => f.path)).toEqual(["remote:reputation/other.md"]);
+      // The watermark stays, so other.md's signals are pulled once it is fixed
+      expect((await loadSyncState(local, "peer")).signals.lastSyncedTimestamp).toBe(EPOCH);
 
-      // Once the file is fixed, its signals arrive
       await rm(join(remote, "reputation", "other.md"));
       await writeFile(join(remote, "reputation", "other.md"), profile("did:awp:other", "did:awp:remote", LATER));
-      expect(await engine.pullSignals("peer")).toBe(2);
+      const second = await engine.pullSignals("peer");
+      expect(second).toMatchObject({ imported: 1, unreadable: [], heldBack: [] });
+      expect((await loadSyncState(local, "peer")).signals.lastSyncedTimestamp).not.toBe(EPOCH);
+      // No signal twice
+      const files = (await readdir(join(local, "reputation"))).sort();
+      expect(files).toEqual(["did-awp-other.md", "did-awp-subj.md"]);
+      expect(await signalsIn(join(local, "reputation", "did-awp-subj.md"))).toEqual([`did:awp:remote@${NOW}`]);
+      expect(await signalsIn(join(local, "reputation", "did-awp-other.md"))).toEqual([`did:awp:remote@${LATER}`]);
     });
 
-    it(`push: a local profile with ${label} stops the push and no signal is lost`, async () => {
+    it(`push: a local profile with ${label} is reported, the readable ones sync, none is lost`, async () => {
       await writeFile(join(local, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:local"));
       await put(join(local, "reputation", "other.md"), content);
 
       const engine = new SyncEngine(local);
-      await expect(engine.pushSignals("peer")).rejects.toThrow(/reputation\/other\.md/);
-      expect(await readdir(join(remote, "reputation"))).toEqual([]);
+      const first = await engine.pushSignals("peer");
+      expect(first.imported).toBe(1);
+      expect(first.unreadable.map((f) => f.path)).toEqual(["reputation/other.md"]);
+      expect((await loadSyncState(local, "peer")).signals.lastSyncedTimestamp).toBe(EPOCH);
 
       await rm(join(local, "reputation", "other.md"));
       await writeFile(join(local, "reputation", "other.md"), profile("did:awp:other", "did:awp:local", LATER));
-      expect(await engine.pushSignals("peer")).toBe(2);
+      expect(await engine.pushSignals("peer")).toMatchObject({ imported: 1, unreadable: [], heldBack: [] });
+      expect(await signalsIn(join(remote, "reputation", "did-awp-subj.md"))).toEqual([`did:awp:local@${NOW}`]);
+      expect(await signalsIn(join(remote, "reputation", "did-awp-other.md"))).toEqual([`did:awp:local@${LATER}`]);
     });
 
-    it(`import: a profile with ${label} under another name is not bypassed by a second profile`, async () => {
+    it(`import: a profile with ${label} under another name holds the subject back, no second profile`, async () => {
       await writeFile(join(remote, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:remote"));
       const batch = await exportSignals(remote, "1900-01-01T00:00:00Z");
       await put(join(local, "reputation", "subj.md"), content);
       const before = await snapshot(join(local, "reputation", "subj.md"));
 
-      await expect(importSignals(local, batch)).rejects.toThrow(/reputation\/subj\.md/);
+      const result = await importSignals(local, batch);
+      expect(result.imported).toBe(0);
+      expect(result.unreadable.map((f) => f.path)).toEqual(["reputation/subj.md"]);
+      expect(result.heldBack.map((h) => h.subjectDid)).toEqual(["did:awp:subj"]);
       expect(await readdir(join(local, "reputation"))).toEqual(["subj.md"]);
       expect(await snapshot(join(local, "reputation", "subj.md"))).toBe(before);
     });
   }
+
+  it("a plain-text file without frontmatter is skipped with a note, and the watermark moves", async () => {
+    await writeFile(join(remote, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:remote"));
+    await writeFile(join(remote, "reputation", "README.md"), "Notes about these profiles.\n");
+    await writeFile(join(local, "reputation", "README.md"), "Local notes.\n");
+
+    const result = await new SyncEngine(local).pullSignals("peer");
+    expect(result).toMatchObject({
+      imported: 1,
+      unreadable: [],
+      heldBack: [],
+      notRecords: ["remote:reputation/README.md", "reputation/README.md"],
+    });
+    expect((await loadSyncState(local, "peer")).signals.lastSyncedTimestamp).not.toBe(EPOCH);
+    expect(await readFile(join(local, "reputation", "README.md"), "utf-8")).toBe("Local notes.\n");
+  });
 
   it("import: a profile of the subject with invalid UTF-8 is not rewritten", async () => {
     await writeFile(join(remote, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:remote"));
@@ -263,7 +304,9 @@ describe("signal sync with a reputation profile that is not readable", () => {
     ]);
     await writeFile(join(local, "reputation", "subj.md"), bytes);
 
-    await expect(importSignals(local, batch)).rejects.toThrow(/reputation\/subj\.md/);
+    const result = await importSignals(local, batch);
+    expect(result.unreadable.map((f) => f.path)).toEqual(["reputation/subj.md"]);
+    expect(result.heldBack.map((h) => h.subjectDid)).toEqual(["did:awp:subj"]);
     expect((await readFile(join(local, "reputation", "subj.md"))).equals(bytes)).toBe(true);
   });
 });
