@@ -153,7 +153,7 @@ export interface DecideOptions {
    * failure from here on stops the call: for an adapter that has to answer
    * when it runs out of time.
    */
-  onEnforced?: (parts: GatePart[], closedOnError: boolean) => void;
+  onEnforced?: (parts: GatePart[], closedOnError: boolean, counted?: boolean) => void;
 }
 
 const ID_MAX = 64;
@@ -324,6 +324,8 @@ export async function decideGateCall(
     }
     tallyFailure(fleet, !closed, parts, now);
     logGateLine(fleet, closed ? "fail-closed" : "fail-open", `${cause}: ${error}`, now);
+    // The answer is known and counted: if recording it takes too long, it is still given
+    options.onEnforced?.(parts, closed, true);
     // Without a workspace there is no event log to write to
     if (cause !== "fleet")
       await record(fleet, actorDid, now, options, [

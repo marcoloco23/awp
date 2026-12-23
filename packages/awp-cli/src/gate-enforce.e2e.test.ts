@@ -351,6 +351,59 @@ describe("the enforcing hook when it cannot check", () => {
     expect(status.stdout).toMatch(/Stopped because the gate could not decide: 2 \(unchecked 2\)/);
   });
 
+  it("records the risky part in the first 256 KB of a longer command while nothing is enforced, as the shadow hook does", async () => {
+    await expectOk(gate(["init"]));
+    const huge = bash(`${PUSH}; echo ${"x".repeat(300_000)}`);
+    expect(decisionOf(await hook(huge))).toBeNull();
+    const seen = (await events()).filter((e) => e.type === "GATE_SHADOW_OBSERVED");
+    expect(seen.map((e) => e.payload.kind)).toEqual(["git-push-main"]);
+    // The shadow hook, for comparison
+    await hook(huge, "--shadow-entry-takes-no-flag");
+    expect((await events()).filter((e) => e.type === "GATE_SHADOW_OBSERVED")).toHaveLength(2);
+  });
+
+  it("answers by the rule and counts it when time runs out on a call it had already refused to trust", async () => {
+    await enforcePush();
+    // The policy no longer matches its signature: every risky call is held
+    const policy = join(FLEET, "gate", "policy.json");
+    const edited = JSON.parse(await readFile(policy, "utf-8")) as {
+      gate: { waitSeconds?: number };
+    };
+    edited.gate.waitSeconds = 1;
+    await writeFile(policy, JSON.stringify(edited));
+    // Writing the event log stalls for longer than the hook may take
+    const stall = join(BASE, "stall.mjs");
+    await writeFile(
+      stall,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const slow = (name) => {",
+        "  const real = fs.promises[name];",
+        "  fs.promises[name] = async (...args) => {",
+        '    if (String(args[0]).includes("events.jsonl")) await new Promise((r) => setTimeout(r, 9000));',
+        "    return real.apply(fs.promises, args);",
+        "  };",
+        "};",
+        'for (const name of ["open", "readFile", "appendFile", "writeFile", "stat", "lstat", "access"]) slow(name);',
+        "syncBuiltinESMExports();",
+      ].join("\n")
+    );
+    const r = await run(["--import", stall, HOOK_PATH, "--enforce"], bash(PUSH));
+    expect(r.ms).toBeGreaterThan(4500);
+    expect(r.ms).toBeLessThan(8500);
+    const d = decisionOf(r);
+    expect(d?.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(d?.hookSpecificOutput.permissionDecisionReason).toMatch(
+      /could not decide this call in time/
+    );
+    const status = await expectOk(gate(["status"]));
+    expect(status.stdout).toMatch(/Stopped because the gate could not decide: 1/);
+    expect(await readFile(join(FLEET, "gate", "hook.log"), "utf-8")).toMatch(
+      /fail-closed: the hook ran out of time/
+    );
+  }, 30_000);
+
   it("never starts a notify command from a policy that was edited after it was signed", async () => {
     const marker = join(BASE, "unsigned-ran");
     await enforcePush();

@@ -238,15 +238,17 @@ export async function gateEnforceMain(): Promise<never> {
     return undefined as never;
   };
   /** Set once the call is known to be enforced: what to answer when the time runs out */
-  let onTimeout: { closed: boolean; classes: string[] } | undefined;
+  let onTimeout: { closed: boolean; classes: string[]; counted?: boolean } | undefined;
   let budgetMs = GATE_ENFORCE_TIMEOUT_MS;
   const begun = Date.now();
   const giveUp = (): void => {
     releaseOwnLocksSync(fleet);
     drop();
     if (!onTimeout) process.exit(0);
-    for (const cls of onTimeout.classes)
-      tally(fleet, `${onTimeout.closed ? "!failclosed" : "!failopen"}:${cls}`);
+    // A call the gate had already refused to decide is counted where that was found
+    if (!onTimeout.counted)
+      for (const cls of onTimeout.classes)
+        tally(fleet, `${onTimeout.closed ? "!failclosed" : "!failopen"}:${cls}`);
     logGateLine(fleet, onTimeout.closed ? "fail-closed" : "fail-open", "the hook ran out of time");
     answer(
       onTimeout.closed
@@ -283,7 +285,9 @@ export async function gateEnforceMain(): Promise<never> {
     const unchecked = async (
       cause: "too-large" | "unreadable",
       summary: string,
-      from: { session_id?: unknown; cwd?: unknown; tool_name?: unknown; tool_use_id?: unknown }
+      from: { session_id?: unknown; cwd?: unknown; tool_name?: unknown; tool_use_id?: unknown },
+      /** The input when it can still be observed in part, as the shadow hook does */
+      observable?: string
     ): Promise<never> => {
       const call = fast.cleanCall({
         harness: "claude-code",
@@ -298,7 +302,10 @@ export async function gateEnforceMain(): Promise<never> {
         fleetRequired: true,
         unchecked: { cause, summary },
       });
-      if (triage.kind === "shadow") process.exit(0);
+      if (triage.kind === "shadow") {
+        if (observable !== undefined) await handleGateHookInput(observable);
+        process.exit(0);
+      }
       onTimeout = { closed: true, classes: [fast.UNCHECKED_CLASS] };
       const enforce = await import("./gate-enforce.js");
       return answer(
@@ -337,7 +344,8 @@ export async function gateEnforceMain(): Promise<never> {
       return await unchecked(
         "too-large",
         `${cleanName(tool, TOOL_NAME_MAX)} command of ${command.length} characters, ${GATE_COMMAND_MAX} are read`,
-        input
+        input,
+        raw
       );
     // The first look loads neither the store nor the policy engine: a call in
     // no enforced class costs what it costs the shadow hook
@@ -367,10 +375,15 @@ export async function gateEnforceMain(): Promise<never> {
       cliDir,
       triage,
       remaining: () => budgetMs - (Date.now() - begun),
-      onEnforced: (parts: { class: string; mode: string }[], closed: boolean) => {
+      onEnforced: (
+        parts: { class: string; mode: string }[],
+        closed: boolean,
+        counted?: boolean
+      ) => {
         onTimeout = {
           closed,
           classes: [...new Set(parts.filter((p) => p.mode === "enforce").map((p) => p.class))],
+          counted,
         };
       },
     };
