@@ -43,9 +43,12 @@ import {
   type GateReport,
 } from "../lib/gate.js";
 import { gateHookMain } from "../lib/gate-hook.js";
+import { approvalPaths, loadTrustAnchor } from "@agent-workspace/utils/gate-approval";
+import { readChainIndex } from "../lib/gate-chain.js";
 import {
-  anyEnforced,
+  anyEnforcedAnywhere,
   listGateApprovals,
+  readObservationsLenient,
   listScopedGrants,
   parseGateSettings,
   loadProjectGate,
@@ -318,14 +321,27 @@ async function projectState(project: string): Promise<{
     : { hook: "installed", ...extra };
 }
 
-/** Read the ledger, or exit 1 with the reason it cannot be read */
-async function readLedger(fleet: string): Promise<GateLedger> {
+/**
+ * Read the ledger, or exit 1 with the reason it cannot be read. Once the gate
+ * is set up to enforce (there is or was an approver key), a damaged line in
+ * the middle of the log is skipped and reported instead: what waits for
+ * approval and what failed must stay visible then.
+ */
+async function readLedger(fleet: string): Promise<GateLedger & { damagedLines?: number[] }> {
   try {
     return await readObservations(fleet);
   } catch (err) {
-    return fail((err as Error).message);
+    const setUp =
+      existsSync(approvalPaths(fleet).key) ||
+      loadTrustAnchor(fleet) !== undefined ||
+      readChainIndex(fleet).keyIds.length > 0;
+    if (!setUp) return fail((err as Error).message);
+    return readObservationsLenient(fleet);
   }
 }
+
+const damagedNote = (lines: number[]): string =>
+  `DAMAGED EVENT LOG: line${lines.length === 1 ? "" : "s"} ${lines.slice(0, 10).join(", ")}${lines.length > 10 ? ", ..." : ""} of .awp/store/events.jsonl ${lines.length === 1 ? "is" : "are"} not ${lines.length === 1 ? "an event" : "events"}. Skipped here; everything else is shown. The hash chain does not verify past the first of them: keep the file and find out what wrote it.`;
 
 const lostText = (lost: GateReport["lost"]): string =>
   lost.total === 0
@@ -355,6 +371,17 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     mode: "shadow",
     hookEntry: HOOK_ENTRY,
   };
+  if (!initialised) {
+    // The enforcing hook counts and logs what it did without a workspace
+    const days = await readTally(fleet).catch(() => ({}));
+    const without = summarizeEnforcement([], days, new Date(0), now);
+    if (without.failOpen.total > 0 || without.failClosed.total > 0)
+      status.withoutWorkspace = {
+        failOpen: without.failOpen,
+        failClosed: without.failClosed,
+        lastLog: (await lastLine(paths.errorLog)) ?? null,
+      };
+  }
   if (initialised) {
     await foldTally(fleet).catch(() => undefined);
     const ledger = await readLedger(fleet);
@@ -370,13 +397,16 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       () => undefined
     );
     const trust = await trustStatus(fleet);
-    const enforcing = settings !== undefined && anyEnforced(settings);
-    if (enforcing || trust.keyFile) {
+    const enforcing = settings !== undefined && anyEnforcedAnywhere(settings);
+    if (enforcing || trust.keyFile || trust.pinnedKeys.length > 0) {
       const gateEvents = readGateEvents(fleet);
       const approvals = await listGateApprovals(fleet, { now }).catch(() => []);
       Object.assign(status, {
         mode: enforcing ? "enforce" : "shadow",
         classes: settings ? modeTable(settings) : [],
+        projectModes: settings?.projects ?? {},
+        keyProblem: trust.keyProblem ?? null,
+        policyVersion: trust.policyVersion,
         strategy: settings?.strategy,
         approverKey: trust.key,
         policySignature: trust.policySignature,
@@ -403,7 +433,10 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
       lost: report.lost,
       overflowCalls: report.overflowCalls,
       logRepairs: report.logRepairs,
-      log: { tornLastLine: ledger.tornLastLine },
+      log: {
+        tornLastLine: ledger.tornLastLine,
+        ...(ledger.damagedLines?.length ? { damagedLines: ledger.damagedLines } : {}),
+      },
       errors: report.errors,
       lastError: (await lastLine(paths.errorLog)) ?? null,
     });
@@ -423,10 +456,25 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
           .filter(([, m]) => m === "enforce")
           .map(([kind]) => `${c.class}/${kind}`)
   );
+  const projectModes = (status.projectModes ?? {}) as Record<
+    string,
+    { modes: Record<string, string> }
+  >;
   if (status.mode === "enforce")
-    console.log(`Mode: ENFORCE for ${enforcedNames.join(", ")}; shadow for everything else`);
+    console.log(
+      enforcedNames.length > 0
+        ? `Mode: ENFORCE for ${enforcedNames.join(", ")}; shadow for everything else`
+        : `Mode: ENFORCE in ${Object.keys(projectModes).length} project${Object.keys(projectModes).length === 1 ? "" : "s"} only; shadow for everything else`
+    );
   else console.log("Mode: shadow (records, never blocks)");
   console.log(`Hook entry: ${HOOK_ENTRY}`);
+  const without = status.withoutWorkspace as
+    | { failOpen: { total: number }; failClosed: { total: number }; lastLog: string | null }
+    | undefined;
+  if (without)
+    console.log(
+      `NO FLEET WORKSPACE, AND THE ENFORCING HOOK IS RUNNING: ${without.failOpen.total} calls were let through unchecked (fail-open), ${without.failClosed.total} stopped.${without.lastLog ? ` Last: ${without.lastLog}` : ""}\n  Restore the workspace ("awp gate init") or remove the hook ("awp gate uninstall <project>").`
+    );
   if (!initialised) return;
   const policy = status.policy as { id?: string; hash?: string; error?: string };
   console.log(`Policy: ${policy.error ?? `${policy.id} (${policy.hash})`}`);
@@ -458,6 +506,8 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     `Observations: ${obs.total} risky parts recorded, ${obs.today} today (${obs.asksToday} tool calls would have asked)`
   );
   if ((status.log as { tornLastLine: boolean }).tornLastLine) console.log(TORN_NOTE);
+  const damaged = (status.log as { damagedLines?: number[] }).damagedLines;
+  if (damaged) console.log(damagedNote(damaged));
   console.log(`Other tool calls counted: ${status.otherCalls as number}`);
   console.log(`Dropped (lock busy or out of time): ${status.dropped as number}`);
   console.log(`Lost observations: ${lostText(status.lost as GateReport["lost"])}`);
@@ -473,7 +523,12 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
 /** The enforcement part of `awp gate status`: shown once a class is enforced or an approver key exists */
 function printEnforcementStatus(status: Record<string, unknown>): void {
   const classes = status.classes as ReturnType<typeof modeTable>;
-  const key = status.approverKey as { keyId: string; source: string; file: string } | null;
+  const key = status.approverKey as {
+    keyId: string;
+    source: string;
+    file: string;
+    problem?: string;
+  } | null;
   const enforcement = status.enforcement as EnforcementSummary;
   const pending = status.pendingApprovals as GateApprovalView[];
   const grants = status.grants as GrantView[];
@@ -490,12 +545,26 @@ function printEnforcementStatus(status: Record<string, unknown>): void {
   console.log(
     `  A call that needs approval is: ${status.strategy === "ask" ? "handed to the session's own permission prompt (ask)" : "blocked until a person approves (queue)"}`
   );
+  for (const [dir, entry] of Object.entries(
+    (status.projectModes ?? {}) as Record<string, { modes: Record<string, string> }>
+  ))
+    console.log(
+      `  ${dir} enforces on its own (signed fleet policy): ${Object.keys(entry.modes).join(", ")}`
+    );
   console.log(
     key
       ? `  Approver key: ${key.keyId}, trusted from ${key.file}${key.source === "fleet" ? " (a file sessions could replace; see the threat model in docs/GATE.md)" : " (system file)"}`
       : "  Approver key: NONE THE GATE TRUSTS: no approval can be accepted"
   );
-  console.log(`  Policy signature: ${status.policySignature as string}`);
+  if (key?.problem)
+    console.log(
+      `    WARNING: the system trust file protects nothing as it is: ${key.problem}. It should be owned by root and writable by nobody else (sudo chown root ${key.file}; sudo chmod 644 ${key.file}).`
+    );
+  if (status.keyProblem) console.log(`    KEY PROBLEM: ${status.keyProblem as string}`);
+  const version = status.policyVersion as { signed: number; log: number } | undefined;
+  console.log(
+    `  Policy signature: ${status.policySignature as string}${version ? ` (version ${version.signed}; the event log has ${version.log})` : ""}`
+  );
   if (status.policySignature !== "valid" && key)
     console.log('    Every risky call is stopped until a person runs "awp gate sign".');
   console.log(`  Waiting for approval: ${pending.length}`);
@@ -633,12 +702,19 @@ export async function gateReportCommand(options: {
   const ledger = await readLedger(fleet);
   const tallyDays = await readTally(fleet);
   const report = buildGateReport(ledger.events, tallyDays, since, now);
+  if (ledger.damagedLines?.length && !options.json) console.log(damagedNote(ledger.damagedLines));
   const replay = replayEnforce(ledger.events, since, now);
   const enforcement = summarizeEnforcement(readGateEvents(fleet), tallyDays, since, now);
   if (options.json)
     console.log(
       JSON.stringify(
-        { ...report, tornLastLine: ledger.tornLastLine, enforceReplay: replay, enforcement },
+        {
+          ...report,
+          tornLastLine: ledger.tornLastLine,
+          ...(ledger.damagedLines?.length ? { damagedLines: ledger.damagedLines } : {}),
+          enforceReplay: replay,
+          enforcement,
+        },
         null,
         2
       )

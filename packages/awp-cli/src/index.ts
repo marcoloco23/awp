@@ -886,7 +886,7 @@ gate
   .description("Show the mode of each class, or set one: shadow (record) or enforce (stop until approved)")
   .argument("[class]", "Class, or <class>/<kind>")
   .argument("[mode]", "shadow or enforce")
-  .option("--project <dir>", "Set it for one project only; a project can only add enforce")
+  .option("--project <dir>", "Set it for one project only, in the signed fleet policy; a project can only add enforce")
   .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
   .option("--json", "Output as JSON")
   .action(gateModeCommand);
@@ -921,6 +921,7 @@ gate
   .option("--note <text>", "Note stored with the decision")
   .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
   .option("--via <channel>", "Channel recorded with the decision, for a program that calls this", "cli")
+  .option("--yes", "Do not ask again when the line does more than the classified part")
   .action(gateApproveCommand);
 
 gate
@@ -933,8 +934,8 @@ gate
 
 gate
   .command("revoke")
-  .description("Take back a grant for a session or a repository")
-  .argument("<grant-id>", "Grant id, e.g. grant-1a2b3c4d")
+  .description("Take back a grant, or an approval that has not been used yet")
+  .argument("<id>", "Grant id (grant-1a2b3c4d) or approval id (gate-1a2b3c4d)")
   .action(gateRevokeCommand);
 
 gate

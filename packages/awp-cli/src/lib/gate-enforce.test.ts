@@ -137,6 +137,8 @@ describe("gate settings", () => {
       waitSeconds: 0,
       pendingTtlMinutes: 1440,
       approvedTtlMinutes: 60,
+      deniedTtlMinutes: 60,
+      projects: {},
       notify: { afterMinutes: 10 },
     });
     for (const cls of ["push-merge-main", "cloud-prod", "spend-outward", "gate-tamper"])
@@ -225,7 +227,10 @@ describe("gate settings", () => {
 
   it("enforces a class in one project only when that project says so", async () => {
     await initApproverKey(fleet, PASS, { now: T0 });
-    await setProjectMode(fleet, project, "push-merge-main", "enforce", T0);
+    await setProjectMode(fleet, project, "push-merge-main", "enforce", {
+      passphrase: PASS,
+      now: T0,
+    });
     expect((await decide(call(PUSH))).action).toBe("block");
     const elsewhere = join(base, "other");
     await mkdir(join(elsewhere, ".git"), { recursive: true });
@@ -233,15 +238,23 @@ describe("gate settings", () => {
     expect((await decide(call(PUSH, { cwd: elsewhere }))).via).toBe("not-enforced");
     // A project file that says shadow does not loosen an enforcing fleet
     await setFleetMode(fleet, "cloud-prod", "enforce", { passphrase: PASS, now: T0 });
+    await mkdir(join(project, ".awp"), { recursive: true });
     await writeFile(
       projectGateFile(project),
       JSON.stringify({ modes: { "cloud-prod": "shadow" } })
     );
     expect((await decide(call("aws ecs update-service --cluster a"))).action).toBe("block");
-    await setProjectMode(fleet, project, "push-merge-main", "shadow", T0);
-    expect(JSON.parse(await readFile(projectGateFile(project), "utf-8")).modes).toEqual({
-      "cloud-prod": "shadow",
+    // Taking it back needs the passphrase, like every change that loosens the gate
+    await expect(setProjectMode(fleet, project, "push-merge-main", "shadow")).rejects.toThrow(
+      "Wrong passphrase"
+    );
+    await setProjectMode(fleet, project, "push-merge-main", "shadow", {
+      passphrase: PASS,
+      now: T0,
     });
+    expect((await decide(call("git push origin main --force-with-lease"))).via).toBe(
+      "not-enforced"
+    );
   });
 });
 
@@ -377,7 +390,7 @@ describe("decision flow", () => {
     ]);
   });
 
-  it("stops a denied request and asks anew on the next try", async () => {
+  it("stops a denied request, and asks anew only when the denial has run out", async () => {
     await enforcePush();
     const blocked = await decide(call(PUSH));
     const { approval } = await decideGateApproval(fleet, blocked.approvalId as string, {
@@ -388,7 +401,8 @@ describe("decision flow", () => {
       env,
     });
     expect(approval).toMatchObject({ status: "denied", decisionNote: "not today" });
-    const next = await decide(call(PUSH), at(2));
+    expect(await decide(call(PUSH), at(2))).toMatchObject({ action: "deny", via: "denied" });
+    const next = await decide(call(PUSH), at(62));
     expect(next.action).toBe("block");
     expect(next.approvalId).not.toBe(blocked.approvalId);
   });
@@ -399,7 +413,7 @@ describe("decision flow", () => {
       call("awp gate approve gate-12345678"),
       call(`echo '{}' > ${fleet}/gate/policy.json`),
       call("rm .claude/settings.local.json"),
-      call(`AWP_FLEET_DIR=/tmp/x ${PUSH}`),
+      call("AWP_FLEET_DIR=/tmp/x claude -p 'push it to main'"),
       {
         ...call(""),
         tool: "Write",
@@ -712,7 +726,7 @@ describe("expiry", () => {
     // The list sweeps too: nothing waits for a hook to notice
     await approve(late.approvalId as string, at(71));
     const listed = await listGateApprovals(fleet, { now: at(200), env });
-    expect(listed.find((a) => a.id === late.approvalId)?.status).toBe("consumed");
+    expect(listed.find((a) => a.id === late.approvalId)?.status).toBe("expired");
   });
 });
 
@@ -756,7 +770,6 @@ describe("when the gate cannot decide", () => {
       "the policy is not signed",
     ],
     ["is gone", () => rm(gatePaths(fleet).policy), "Cannot read the fleet policy"],
-    ["lost the public key", () => rm(approvalPaths(fleet).trust), "no trusted approver key"],
   ];
   for (const [what, damage, error] of UNTRUSTED) {
     it(`stops risky calls of every class when the policy ${what}`, async () => {
@@ -914,8 +927,16 @@ describe("notification", () => {
       afterMinutes: 10,
     },
   });
-  const lines = async (): Promise<string[]> => {
-    await new Promise((r) => setTimeout(r, 400));
+  /** What the started commands wrote, once `expected` of them have (they are not waited for) */
+  const lines = async (expected: number): Promise<string[]> => {
+    let out: string[] = [];
+    for (let waited = 0; waited < 10_000; waited += 100) {
+      await new Promise((r) => setTimeout(r, 100));
+      out = (await readFile(marker(), "utf-8").catch(() => "")).split("\n").filter(Boolean);
+      if (out.length >= expected) break;
+    }
+    // A little longer, so that a start too many would show
+    await new Promise((r) => setTimeout(r, 300));
     return (await readFile(marker(), "utf-8").catch(() => "")).split("\n").filter(Boolean);
   };
 
@@ -927,7 +948,7 @@ describe("notification", () => {
     expect(notifyIfDue(fleet, settings(), at(10))).toEqual([blocked.approvalId]);
     for (let minute = 11; minute < 40; minute += 3)
       expect(notifyIfDue(fleet, settings(), at(minute))).toEqual([]);
-    expect(await lines()).toEqual([
+    expect(await lines(1)).toEqual([
       `${id} push-merge-main/git-push-main origin/main acme-webapp 10 1`,
     ]);
   });
@@ -945,9 +966,9 @@ describe("notification", () => {
       c.approvalId,
     ]);
     expect(notifyIfDue(fleet, settings(), new Date(at(21).getTime() + 5000))).toEqual([]);
-    const out = await lines();
-    expect(out).toHaveLength(2);
-    expect(out[0]).toMatch(/ 10 2$/);
+    // The two commands run on their own: either may write first
+    const out = (await lines(2)).map((l) => l.split(" ").slice(-2).join(" ")).sort();
+    expect(out).toEqual(["10 1", "10 2"]);
   });
 
   it("does nothing without a command, for a decided request, and when the command cannot start", async () => {

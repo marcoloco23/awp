@@ -12,23 +12,27 @@ import {
   loadTrustAnchor,
   PASSPHRASE_MIN,
   policySignatureProblem,
+  signedPolicyVersion,
   type GrantScope,
 } from "@agent-workspace/utils/gate-approval";
 import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
+import { readChainIndex } from "../lib/gate-chain.js";
 import { fleetDir, isFleetWorkspace } from "../lib/gate-fast.js";
 import { loadFleetPolicy } from "../lib/gate.js";
 import {
   decideGateApproval,
+  GATE_DEFAULTS,
   GATE_MODE_KINDS,
   GateDecisionError,
   initApproverKey,
   listGateApprovals,
   listScopedGrants,
-  loadProjectGate,
   modeOf,
   onErrorOf,
   parseGateSettings,
+  projectGateFor,
   readGateEvents,
+  readPolicySync,
   revokeGateGrant,
   setFleetMode,
   setProjectMode,
@@ -191,7 +195,7 @@ export async function gateSignCommand(options: PassphraseOption): Promise<void> 
 /** Mode per class and the kinds that differ from their class */
 export function modeTable(
   settings: GateSettings,
-  project?: ReturnType<typeof loadProjectGate>
+  project?: ReturnType<typeof projectGateFor>
 ): { class: string; mode: GateMode; onError: string; kinds: Record<string, GateMode> }[] {
   return Object.entries(GATE_MODE_KINDS).map(([cls, kinds]) => {
     const modes = kinds.map((kind) => [kind, modeOf(settings, cls, kind, project)] as const);
@@ -218,16 +222,28 @@ export async function gateModeCommand(
       if (key === undefined) fail("Name a class: awp gate mode <class>[/<kind>] shadow|enforce");
       if (mode !== "shadow" && mode !== "enforce")
         fail(`Unknown mode "${mode}". Modes: shadow, enforce.`);
+      const hasKey = existsSync(approvalPaths(fleet).key);
       if (options.project !== undefined) {
-        await setProjectMode(fleet, options.project, key, mode);
+        // Checked before the passphrase is asked for
+        if (!hasKey && mode === "enforce")
+          fail(
+            'Enforcing needs an approver key: without one nobody could approve. Run "awp gate key init" first.'
+          );
+        const passphrase = hasKey
+          ? await readPassphrase("Passphrase: ", options.passphraseStdin === true)
+          : undefined;
+        const done = await setProjectMode(fleet, options.project, key, mode, { passphrase });
         console.log(
           mode === "enforce"
-            ? `${key} is enforced in ${resolve(options.project)}.`
-            : `${resolve(options.project)} no longer enforces ${key} on its own; the fleet's mode applies.`
+            ? `${key} is enforced in ${done.projectDir}, and in other checkouts of its repository. The entry is in the signed fleet policy: nothing in the project can take it back.`
+            : `${done.projectDir} no longer enforces ${key} on its own; the fleet's mode applies.`
         );
+        if (done.stillEnforcedBy)
+          console.log(
+            `Its own file ${done.stillEnforcedBy} still enforces ${key}: remove the entry there too.`
+          );
         return;
       }
-      const hasKey = existsSync(approvalPaths(fleet).key);
       const passphrase = hasKey
         ? await readPassphrase("Passphrase: ", options.passphraseStdin === true)
         : undefined;
@@ -244,7 +260,10 @@ export async function gateModeCommand(
       return;
     }
     const settings = parseGateSettings((await loadFleetPolicy(fleet)).policy);
-    const project = options.project !== undefined ? loadProjectGate(options.project) : undefined;
+    const project =
+      options.project !== undefined
+        ? projectGateFor(settings, resolve(options.project))
+        : undefined;
     const table = modeTable(settings, project).filter(
       (row) => key === undefined || row.class === key.split("/")[0]
     );
@@ -283,6 +302,42 @@ export function approvalLine(a: GateApprovalView): string {
   return `${a.shortId}  ${a.status.padEnd(8)} ${age(a.ageMinutes).padStart(10)}  ${a.args.class}/${a.args.kind}  ${a.args.target ?? "-"}  ${where}  ${a.args.summary}${parts}`;
 }
 
+/**
+ * The whole call of a request, for the person who decides: the part the gate
+ * recognised, then everything the approval lets run.
+ */
+export function wholeCallLines(a: GateApprovalView, indent = "    "): string[] {
+  const args = a.args;
+  // Requests from before the whole call was stored
+  if (typeof args.fullSummary !== "string") return [];
+  const classified =
+    args.parts && args.parts.length > 1
+      ? args.parts.map((p) => p.summary).join("; ")
+      : args.summary;
+  const lines = [
+    `${indent}classified: ${classified}`,
+    `${indent}whole call: ${args.fullSummary}${args.fullCut > 0 ? ` ... +${args.fullCut} more characters (digest ${args.digest.slice(0, 12)})` : ""}`,
+  ];
+  if (args.otherParts > 0)
+    lines.push(
+      `${indent}NOTE: the line holds ${args.otherParts} more command${args.otherParts === 1 ? "" : "s"} besides the classified part; approving lets the whole line run.`
+    );
+  if (args.dest !== undefined) lines.push(`${indent}goes to:    ${args.dest}`);
+  return lines;
+}
+
+/** Ask a yes/no question at the terminal; false for anything but y or yes */
+async function confirm(question: string): Promise<boolean> {
+  process.stderr.write(question);
+  return new Promise<boolean>((done) => {
+    process.stdin.resume();
+    process.stdin.once("data", (chunk: Buffer) => {
+      process.stdin.pause();
+      done(/^y(es)?$/i.test(chunk.toString("utf-8").trim()));
+    });
+  });
+}
+
 /** awp gate approvals — what sessions are waiting for, and what was decided */
 export async function gateApprovalsCommand(options: {
   pending?: boolean;
@@ -301,12 +356,14 @@ export async function gateApprovalsCommand(options: {
       console.log(options.pending ? "Nothing is waiting for approval." : "No approvals yet.");
     for (const a of shown) {
       console.log(approvalLine(a));
+      for (const line of wholeCallLines(a)) console.log(line);
       console.log(
         `    session ${a.args.session}  rule: ${a.args.policyReason || a.args.policyRule}  digest ${a.args.digest.slice(0, 12)}` +
           (a.status === "approved" && a.signature !== "valid"
             ? `  NOT SIGNED (${a.signature}): the gate ignores this decision`
             : "") +
-          (a.decisionBy ? `  decided by ${a.decisionBy} via ${a.decidedVia ?? "?"}` : "")
+          (a.decisionBy ? `  decided by ${a.decisionBy} via ${a.decidedVia ?? "?"}` : "") +
+          (a.grantId && a.signature === "valid" ? `  grant ${a.grantId}` : "")
       );
     }
     if (grants.length > 0) {
@@ -327,7 +384,13 @@ export async function gateApprovalsCommand(options: {
 /** awp gate approve <id> — sign an approval for one call, a session or a repository */
 export async function gateApproveCommand(
   id: string,
-  options: PassphraseOption & { scope?: string; minutes?: string; note?: string; via?: string }
+  options: PassphraseOption & {
+    scope?: string;
+    minutes?: string;
+    note?: string;
+    via?: string;
+    yes?: boolean;
+  }
 ): Promise<void> {
   const fleet = requireFleet();
   await run(async () => {
@@ -337,13 +400,25 @@ export async function gateApproveCommand(
       fail("--minutes belongs to --scope session or --scope repo.");
     const pending = (await listGateApprovals(fleet)).filter((a) => a.status === "pending");
     const wanted = pending.find((a) => a.id === id || a.shortId === id || a.id.endsWith(id));
-    if (wanted && !options.passphraseStdin) {
+    if (wanted) {
+      // Always shown, also to a program that passes the passphrase on: it is what gets approved
       console.error(approvalLine(wanted));
+      for (const line of wholeCallLines(wanted)) console.error(line);
       console.error(
         scope === "once"
-          ? "Approving lets this one call run once."
-          : `Approving lets every ${wanted.args.class}/${wanted.args.kind} call on ${wanted.args.target ?? "(no target)"} run for ${minutes} minutes in ${scope === "repo" ? `the repository ${wanted.args.repoId}` : `session ${wanted.args.session}`}.`
+          ? "Approving lets this one call run once, as a whole."
+          : `Approving lets every ${wanted.args.class}/${wanted.args.kind} call on ${wanted.args.target ?? "(no target)"}${wanted.args.dest ? ` (going to ${wanted.args.dest})` : ""} run for ${minutes} minutes in the repository ${wanted.args.repoId}${scope === "session" ? `, for session ${wanted.args.session}` : ", for every session"}; whatever else is on such a line runs with it.`
       );
+      if (
+        wanted.args.otherParts > 0 &&
+        !options.passphraseStdin &&
+        !options.yes &&
+        process.stdin.isTTY &&
+        !(await confirm(
+          "The line does more than the classified part. Approve the whole line? [y/N] "
+        ))
+      )
+        fail("Not approved. Nothing was changed.");
     }
     const passphrase = await readPassphrase("Passphrase: ", options.passphraseStdin === true);
     const { approval, grant } = await decideGateApproval(fleet, id, {
@@ -356,7 +431,7 @@ export async function gateApproveCommand(
     });
     console.log(
       scope === "once"
-        ? `Approved ${approval.id.replace(/^approval:/, "")}: the session's next identical call runs, once, until ${grant?.notAfter}.`
+        ? `Approved ${approval.id.replace(/^approval:/, "")} as grant ${grant?.grantId}: the session's next identical call runs, once, until ${grant?.notAfter}. Take it back with: awp gate revoke ${grant?.grantId}`
         : `Approved ${approval.id.replace(/^approval:/, "")} as grant ${grant?.grantId} (${scope}) until ${grant?.notAfter}. Take it back with: awp gate revoke ${grant?.grantId}`
     );
   });
@@ -374,39 +449,85 @@ export async function gateDenyCommand(
       note: options.reason,
       decidedVia: options.via ?? "cli",
     });
-    console.log(`Denied ${approval.id.replace(/^approval:/, "")}.`);
+    console.log(
+      `Denied ${approval.id.replace(/^approval:/, "")}. The same call by the same session stays denied for ${settingsMinutes(fleet)} minutes without a new request.`
+    );
   });
 }
 
-/** awp gate revoke <grant-id> */
-export async function gateRevokeCommand(grantId: string): Promise<void> {
+/** `deniedTtlMinutes` of the fleet policy, or its default when the policy cannot be read */
+function settingsMinutes(fleet: string): number {
+  try {
+    return parseGateSettings(readPolicySync(fleet)).deniedTtlMinutes;
+  } catch {
+    return GATE_DEFAULTS.deniedTtlMinutes;
+  }
+}
+
+/** awp gate revoke <grant-id or approval-id> */
+export async function gateRevokeCommand(id: string): Promise<void> {
   const fleet = requireFleet();
   await run(async () => {
-    const grant = await revokeGateGrant(fleet, grantId);
-    console.log(`Revoked ${grant.grantId}: calls it covered need approval again.`);
+    const grant = await revokeGateGrant(fleet, id);
+    console.log(
+      grant.scope === "once"
+        ? `Revoked ${grant.grantId}: approval ${grant.approvalId.replace(/^approval:/, "")} is withdrawn; the call needs a new approval.`
+        : `Revoked ${grant.grantId}: calls it covered need approval again.`
+    );
   });
 }
 
 /** What `status` shows of the trust in the approver key and the policy */
 export async function trustStatus(fleet: string): Promise<{
-  key: { keyId: string; source: string; file: string } | null;
+  key: { keyId: string; source: string; file: string; problem?: string } | null;
   keyFile: boolean;
   policySignature: string;
+  /** Version of the policy signature, and the highest the event log recorded */
+  policyVersion: { signed: number; log: number };
+  /** Approver keys the event log pinned, oldest first */
+  pinnedKeys: string[];
+  /** Set when the key the gate trusts is not what the event log says it should be */
+  keyProblem?: string;
 }> {
   const anchor = loadTrustAnchor(fleet);
   const keyFile = existsSync(approvalPaths(fleet).key);
+  const chain = readChainIndex(fleet);
+  const pinned = chain.keyIds;
   let policySignature = "not signed (no approver key)";
-  if (anchor || keyFile) {
+  if (anchor || keyFile || pinned.length > 0) {
     try {
       policySignature =
-        policySignatureProblem(fleet, (await loadFleetPolicy(fleet)).policy, anchor) ?? "valid";
+        policySignatureProblem(
+          fleet,
+          (await loadFleetPolicy(fleet)).policy,
+          anchor,
+          chain.policyVersion
+        ) ?? "valid";
     } catch (err) {
       policySignature = (err as Error).message;
     }
   }
+  const keyProblem =
+    pinned.length > 0 && !anchor
+      ? `the event log pinned approver key ${pinned[pinned.length - 1]}, and no trusted key can be read now: every risky call is stopped. Restore gate/approver.json from a backup, or set the gate up again with "awp gate key init" in your own terminal.`
+      : pinned.length > 0 &&
+          anchor?.source === "fleet" &&
+          anchor.key.keyId !== pinned[pinned.length - 1]
+        ? `gate/approver.json holds key ${anchor.key.keyId}, the event log pinned ${pinned[pinned.length - 1]} last: every risky call is stopped.`
+        : undefined;
   return {
-    key: anchor ? { keyId: anchor.key.keyId, source: anchor.source, file: anchor.file } : null,
+    key: anchor
+      ? {
+          keyId: anchor.key.keyId,
+          source: anchor.source,
+          file: anchor.file,
+          ...(anchor.problem !== undefined ? { problem: anchor.problem } : {}),
+        }
+      : null,
     keyFile,
     policySignature,
+    policyVersion: { signed: signedPolicyVersion(fleet), log: chain.policyVersion },
+    pinnedKeys: pinned,
+    ...(keyProblem !== undefined ? { keyProblem } : {}),
   };
 }

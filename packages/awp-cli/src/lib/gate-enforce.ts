@@ -9,8 +9,8 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import type { PartialGovernancePolicy } from "@agent-workspace/core";
 import {
   appendWorkspaceEvents,
@@ -33,6 +33,7 @@ import {
   loadTrustAnchor,
   readGrant,
   retireGrant,
+  signedPolicyVersion,
   signPolicy,
   unlockApproverKey,
   type Grant,
@@ -41,8 +42,9 @@ import {
   type TrustedKey,
   type UnlockedKey,
 } from "@agent-workspace/utils/gate-approval";
-import { callDigest } from "@agent-workspace/utils/gate-digest";
+import { callDigest, renderCall } from "@agent-workspace/utils/gate-digest";
 import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
+import { readChainIndex } from "./gate-chain.js";
 import {
   cleanName,
   gatePaths,
@@ -64,11 +66,11 @@ import {
   type GateMode,
   type GateStrategy,
   grantIdOf,
-  isObject,
   onErrorOf,
   parseGateSettings,
-  projectGateFile,
   checkModeKey,
+  loadProjectGate,
+  pushDestination,
   rememberAsk,
   stripPart,
   tallyFailure,
@@ -122,6 +124,7 @@ export interface GateDecision {
     | "approval"
     | "grant"
     | "pending"
+    | "denied"
     | "ask"
     | "fail-open"
     | "fail-closed"
@@ -182,6 +185,19 @@ export interface GateApprovalArgs {
   /** Every part that needs the approval, when the call has more than one */
   parts?: { class: string; kind: string; effect: string; target?: string; summary: string }[];
   strategy: GateStrategy;
+  /**
+   * The whole call as the person who decides has to read it: the command line,
+   * or the tool's input, with everything that looks like a credential replaced.
+   * `summary` names only the part the gate recognised; approving lets all of
+   * this run.
+   */
+  fullSummary: string;
+  /** Characters of the whole call that `fullSummary` leaves out at its end */
+  fullCut: number;
+  /** Commands on the line besides the parts that need the approval */
+  otherParts: number;
+  /** For a push: where it goes (the remote's push URL and push refspecs) */
+  dest?: string;
 }
 
 /** True for an approval record the gate created */
@@ -199,6 +215,46 @@ const newId = (prefix: string): string => `${prefix}-${randomBytes(4).toString("
 
 function partLine(part: GatePart): string {
   return `${part.summary} (${part.class}/${part.kind}${part.target ? `, ${part.target}` : ""})`;
+}
+
+/** A refused part with what was matched, so that a wrong refusal can be recognised */
+function tamperLine(part: GatePart): string {
+  return `${partLine(part)}${part.matched ? ` [matched: ${redactText(part.matched, 200)}]` : ""}`;
+}
+
+/** The message for a call the gate cannot decide and stops */
+function rejectMessage(triage: Extract<GateTriage, { kind: "rejected" }>): string {
+  const what = triage.parts.map(partLine).join("; ");
+  switch (triage.cause) {
+    case "too-large":
+      return (
+        `AWP gate: this call is too large to check (${triage.error}), and the gate is enforcing, so it is stopped. ` +
+        `Run it as smaller commands, or put the content in a file. Continue with other work.`
+      );
+    case "unreadable":
+      return `AWP gate: this call could not be read (${triage.error}), and the gate is enforcing, so it is stopped. Retry; if it keeps failing, a person should run "awp gate status".`;
+    case "too-many-parts":
+      return (
+        `AWP gate: ${triage.error}, so this call is stopped: ${triage.parts.slice(0, 3).map(partLine).join("; ")}, ... ` +
+        `Run it as smaller commands.`
+      );
+    case "key":
+      return (
+        `AWP gate: the gate's approver key cannot be trusted (${triage.error}), so this call is stopped: ${what}. ` +
+        `A person has to look at it in their own terminal ("awp gate status"). Continue with other work.`
+      );
+    case "fleet":
+      return (
+        `AWP gate: could not decide this call (${triage.error}), and its class is set to stop then: ${what}. ` +
+        `A person has to run "awp gate status" (the workspace is restored with "awp gate init", or the hook removed with "awp gate uninstall"). Continue with other work.`
+      );
+    default:
+      return (
+        `AWP gate: the gate's policy cannot be trusted (${triage.error}), so this call is stopped: ` +
+        `${what}. A person has to check gate/policy.json and run "awp gate sign". ` +
+        `Continue with other work.`
+      );
+  }
 }
 
 /** The message a blocked agent reads: what, the id, and what to do now */
@@ -251,29 +307,43 @@ export async function decideGateCall(
   const actorDid = gateActor(call);
 
   if (triage.kind === "rejected") {
-    const { parts, error } = triage;
-    tallyFailure(fleet, false, parts, now);
-    logGateLine(fleet, "policy", error, now);
-    await record(fleet, actorDid, now, options, [
-      {
-        type: GATE_EVENTS.failClosed,
-        payload: {
-          ...callContext(call, gitInfo(call.cwd)),
-          cause: "policy",
-          error,
-          parts: parts.map(stripPart),
+    const { parts, error, cause } = triage;
+    // Held whatever the settings say; else each class's `onError`, and never a pass for the protected class
+    const closed =
+      triage.hold ||
+      parts.some(
+        (p) => p.class === GATE_TAMPER_CLASS || onErrorOf(triage.settings, p.class) === "deny"
+      );
+    if (cause === "fleet") {
+      try {
+        // So that the counters and the log can say what happened
+        mkdirSync(gatePaths(fleet).tallyDir, { recursive: true });
+      } catch {
+        // Nowhere to record it
+      }
+    }
+    tallyFailure(fleet, !closed, parts, now);
+    logGateLine(fleet, closed ? "fail-closed" : "fail-open", `${cause}: ${error}`, now);
+    // Without a workspace there is no event log to write to
+    if (cause !== "fleet")
+      await record(fleet, actorDid, now, options, [
+        {
+          type: closed ? GATE_EVENTS.failClosed : GATE_EVENTS.failOpen,
+          payload: {
+            ...callContext(call, gitInfo(call.cwd)),
+            cause,
+            error,
+            parts: parts.map(stripPart),
+          },
         },
-      },
-    ]);
+      ]);
+    if (!closed) return { action: "pass", via: "fail-open", parts, error };
     return {
       action: "deny",
-      via: "policy-rejected",
+      via: cause === "policy" || cause === "key" ? "policy-rejected" : "fail-closed",
       parts,
       error,
-      reason:
-        `AWP gate: the gate's policy cannot be trusted (${error}), so this call is stopped: ` +
-        `${parts.map(partLine).join("; ")}. A person has to check gate/policy.json and run "awp gate sign". ` +
-        `Continue with other work.`,
+      reason: rejectMessage(triage),
     };
   }
 
@@ -333,7 +403,7 @@ export async function decideGateCall(
       via: "tamper",
       parts,
       reason:
-        `AWP gate: denied: ${tampering.map(partLine).join("; ")}. ` +
+        `AWP gate: denied: ${tampering.map(tamperLine).join("; ")}. ` +
         `A session cannot change the gate, its files or its settings, and cannot decide approvals. ` +
         `No approval lifts this; if the change is wanted, a person makes it in their own terminal. ` +
         `Continue with other work.`,
@@ -436,6 +506,15 @@ export async function decideGateCall(
         if (need.length === 0)
           return finish({ action: "pass", via: "allow", parts }, enforcedEvents("allow"));
 
+        // Where a push goes is part of what is approved
+        for (const p of need) {
+          if (p.class !== "push-merge-main" || !p.kind.startsWith("git-push") || !p.target)
+            continue;
+          p.dest = pushDestination(call.cwd, p.target.split("/")[0]);
+        }
+        // What the event log says is used up or taken back, whatever the files say
+        const chain = readChainIndex(fleet, now);
+
         // A grant for this class and target, for this session or this repository
         const grants = listGrants(fleet);
         const scoped = need.map((p) =>
@@ -447,9 +526,11 @@ export async function decideGateCall(
               grant.class === p.class &&
               grant.kind === p.kind &&
               (grant.target ?? null) === (p.target ?? null) &&
-              (grant.scope === "session"
-                ? grant.session === call.sessionId
-                : grant.repoId === repoId) &&
+              (grant.dest ?? null) === (p.dest ?? null) &&
+              // A grant for a session holds in the repository it was given in
+              grant.repoId === repoId &&
+              (grant.scope === "repo" || grant.session === call.sessionId) &&
+              chain.spent[grant.grantId] === undefined &&
               grantProblem(grant, anchor, now) === undefined
           )
         );
@@ -491,8 +572,10 @@ export async function decideGateCall(
             let ignored = 0;
             for (const record of mine.filter((r) => r.status === "approved")) {
               const grant = grantFor(fleet, record);
+              const spent = grant ? chain.spent[grant.grantId] : undefined;
               const problem =
                 grantProblem(grant, anchor, now) ??
+                (spent ? `already ${spent.how} according to the event log` : undefined) ??
                 (grant?.scope !== "once" ||
                 grant.digest !== digest ||
                 grant.session !== call.sessionId ||
@@ -523,13 +606,28 @@ export async function decideGateCall(
                   decidedBy: record.decisionBy,
                 },
               });
-              return { record, own, consumed: true, ignored };
+              return { record, own, consumed: true, ignored, refused: false };
+            }
+
+            // A person said no: that holds for this call by this session for a while
+            const refused = mine
+              .filter(
+                (r) =>
+                  r.status === "denied" &&
+                  r.decidedAt !== undefined &&
+                  now.getTime() - Date.parse(r.decidedAt) < settings.deniedTtlMinutes * 60_000
+              )
+              .sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)))[0];
+            if (refused) {
+              await writePendingIndex(fleet, store);
+              return { record: refused, own, consumed: false, ignored, refused: true };
             }
 
             // No usable approval: one pending request per call and session, however often it is retried
             let pending = mine.find((r) => r.status === "pending");
             if (!pending) {
               const first = need[0];
+              const rendered = renderCall(call.tool, call.input);
               const args: GateApprovalArgs = {
                 class: first.class,
                 kind: first.kind,
@@ -553,6 +651,10 @@ export async function decideGateCall(
                 policy: fleetPolicy.ref,
                 ...(need.length > 1 ? { parts: need.map(stripPart) } : {}),
                 strategy,
+                fullSummary: rendered.text,
+                fullCut: rendered.cut,
+                otherParts: Math.max(0, rendered.commands - need.length),
+                ...(first.dest !== undefined ? { dest: first.dest } : {}),
               };
               const approver = first.verdict?.approver ?? "user:owner";
               pending = {
@@ -586,7 +688,7 @@ export async function decideGateCall(
               });
             }
             await writePendingIndex(fleet, store);
-            return { record: pending, own, consumed: false, ignored };
+            return { record: pending, own, consumed: false, ignored, refused: false };
           },
           { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
         );
@@ -597,6 +699,26 @@ export async function decideGateCall(
             ...outcome.own,
             ...enforcedEvents("approved", { approvalId }),
           ]);
+        }
+        if (outcome.refused) {
+          const r = outcome.record;
+          const until = new Date(
+            Date.parse(r.decidedAt as string) + settings.deniedTtlMinutes * 60_000
+          ).toISOString();
+          return finish(
+            {
+              action: "deny",
+              via: "denied",
+              parts,
+              approvalId,
+              reason:
+                `AWP gate: a person denied this call (${approvalId.replace(/^approval:/, "")})` +
+                (r.decisionNote ? `: ${redactText(r.decisionNote, 300)}` : "") +
+                `. ${need.map(partLine).join("; ")}. The denial holds for this session until ${until}; no new request was made. ` +
+                `Do not retry it and do not try another way to the same effect. Continue with other work.`,
+            },
+            [...outcome.own, ...enforcedEvents("denied", { approvalId })]
+          );
         }
         const note =
           outcome.ignored > 0
@@ -710,7 +832,7 @@ export async function sweepExpired(
     // Without a grant the decision carries no signature: it is never honoured, and stays visible
     if (!grant || !Number.isFinite(until) || until > now.getTime()) continue;
     const closed = await store.approvals.consume(record.id, {
-      consumedBy: `${system}:expired-unused`,
+      consumedBy: CLOSED_EXPIRED,
       consumedAt: now.toISOString(),
     });
     if (!closed) continue;
@@ -849,7 +971,14 @@ export interface GateApprovalView {
   id: string;
   /** The id without `approval:`, as a person types it */
   shortId: string;
-  status: ApprovalRecord["status"];
+  /**
+   * The record's status, except that an approval which was taken back shows
+   * as `revoked` and one that ran out unused as `expired`. The store keeps
+   * both as `consumed`, with `consumedBy` saying which.
+   */
+  status: ApprovalRecord["status"] | "revoked";
+  /** For an approved request waiting for its one use: the grant that `awp gate revoke` takes */
+  grantId?: string;
   createdAt: string;
   ageMinutes: number;
   expiresAt?: string;
@@ -865,6 +994,18 @@ export interface GateApprovalView {
 }
 
 const shortId = (id: string): string => id.replace(/^approval:/, "");
+
+/** `consumedBy` of an approval that was closed without its call having run */
+export const CLOSED_REVOKED = "system:gate:revoked";
+export const CLOSED_EXPIRED = "system:gate:expired-unused";
+
+/** The status a person is shown for a record */
+export function shownStatus(record: ApprovalRecord): GateApprovalView["status"] {
+  if (record.status !== "consumed") return record.status;
+  if (record.consumedBy === CLOSED_REVOKED) return "revoked";
+  if (record.consumedBy === CLOSED_EXPIRED) return "expired";
+  return "consumed";
+}
 
 const stamp = (events: GateEventInput[], now: Date): EventInput[] =>
   events.map((e) => ({ actorDid: "system:gate", timestamp: now.toISOString(), ...e }));
@@ -903,7 +1044,7 @@ export async function listGateApprovals(
       const view: GateApprovalView = {
         id: r.id,
         shortId: shortId(r.id),
-        status: r.status,
+        status: shownStatus(r),
         createdAt: r.createdAt,
         ageMinutes: Math.max(0, Math.floor((now.getTime() - Date.parse(r.createdAt)) / 60_000)),
         ...(r.expiresAt ? { expiresAt: r.expiresAt } : {}),
@@ -915,8 +1056,11 @@ export async function listGateApprovals(
         ...(r.consumedBy ? { consumedBy: r.consumedBy } : {}),
         args: argsOf(r),
       };
-      if (r.status === "approved")
-        view.signature = grantProblem(grantFor(fleet, r), anchor, now) ?? "valid";
+      if (r.status === "approved") {
+        const grant = grantFor(fleet, r);
+        view.signature = grantProblem(grant, anchor, now) ?? "valid";
+        if (grant) view.grantId = grant.grantId;
+      }
       return view;
     });
     return { result, events };
@@ -1040,7 +1184,10 @@ export async function decideGateApproval(
               class: args.class,
               kind: args.kind,
               target: args.target ?? null,
-              ...(scope === "session" ? { session: args.session } : { repoId: args.repoId }),
+              ...(args.dest !== undefined ? { dest: args.dest } : {}),
+              // A grant for a session holds in the repository it was asked in
+              repoId: args.repoId,
+              ...(scope === "session" ? { session: args.session } : {}),
             }),
         harness: args.harness,
         issuedAt: now.toISOString(),
@@ -1103,7 +1250,9 @@ export async function decideGateApproval(
           class: args.class,
           kind: args.kind,
           target: args.target ?? null,
-          ...(scope === "session" ? { session: args.session } : { repoId: args.repoId }),
+          repoId: args.repoId,
+          ...(scope === "session" ? { session: args.session } : {}),
+          ...(args.dest !== undefined ? { dest: args.dest } : {}),
           notAfter: grant.notAfter,
           keyId: grant.keyId,
           decidedBy,
@@ -1166,36 +1315,60 @@ export function listScopedGrants(
     });
 }
 
-/** Take a grant back. Needs no passphrase: it only makes the gate stricter. */
+/**
+ * Take a grant back, by its id or by the id of the approval it answers. Needs
+ * no passphrase: it only makes the gate stricter. An approval for one call that
+ * has not run yet is closed with it and shows as `revoked`.
+ */
 export async function revokeGateGrant(
   fleet: string,
-  grantId: string,
+  id: string,
   options: { now?: Date; revokedBy?: string; revokedVia?: string } = {}
 ): Promise<Grant> {
   const now = options.now ?? new Date();
-  const grant = readGrant(fleet, grantId.trim());
-  if (!grant) throw new GateDecisionError(`No grant "${grantId}".`);
-  return withStoreLock(fleet, async () => {
-    if (!retireGrant(fleet, grant.grantId)) throw new GateDecisionError(`No grant "${grantId}".`);
-    await appendWorkspaceEvents(
-      fleet,
-      [
+  return withApprovals(fleet, async (store) => {
+    const records = await store.approvals.list();
+    let grant = readGrant(fleet, id.trim());
+    if (!grant) {
+      // An approval id: the grant of that approval
+      let record: ApprovalRecord | undefined;
+      try {
+        record = findApproval(records, id);
+      } catch {
+        throw new GateDecisionError(`No grant and no approval "${id}".`);
+      }
+      grant =
+        grantFor(fleet, record) ??
+        listGrants(fleet).find(({ grant: g }) => g?.approvalId === record.id)?.grant;
+      if (!grant)
+        throw new GateDecisionError(
+          `Approval ${shortId(record.id)} is ${shownStatus(record)}: it has no grant in force.`
+        );
+    }
+    const revoked = grant;
+    if (!retireGrant(fleet, revoked.grantId))
+      throw new GateDecisionError(`No grant "${revoked.grantId}".`);
+    if (revoked.scope === "once")
+      await store.approvals.consume(revoked.approvalId, {
+        consumedBy: CLOSED_REVOKED,
+        consumedAt: now.toISOString(),
+      });
+    return {
+      result: revoked,
+      events: [
         {
           type: GATE_EVENTS.grantRevoked,
           actorDid: options.revokedBy ?? "user:owner",
           timestamp: now.toISOString(),
           payload: {
-            grantId: grant.grantId,
-            approvalId: grant.approvalId,
-            scope: grant.scope,
+            grantId: revoked.grantId,
+            approvalId: revoked.approvalId,
+            scope: revoked.scope,
             revokedVia: options.revokedVia ?? "cli",
           },
         },
       ],
-      undefined,
-      { repairTornTail: true }
-    );
-    return grant;
+    };
   });
 }
 
@@ -1205,6 +1378,31 @@ export async function revokeGateGrant(
 
 async function appendOne(fleet: string, event: EventInput): Promise<void> {
   await appendWorkspaceEvents(fleet, [event], undefined, { repairTornTail: true });
+}
+
+/**
+ * Sign the policy with the next version: one above the highest the event log
+ * and the signature on disk know. Returns the signature and the event that
+ * records it; the caller appends the event.
+ */
+function signNext(
+  fleet: string,
+  key: UnlockedKey,
+  policy: unknown,
+  now: Date
+): { signed: ReturnType<typeof signPolicy>; event: EventInput } {
+  const version =
+    Math.max(readChainIndex(fleet, now).policyVersion, signedPolicyVersion(fleet)) + 1;
+  const signed = signPolicy(fleet, key, policy, now, version);
+  return {
+    signed,
+    event: {
+      type: GATE_EVENTS.policySigned,
+      actorDid: "user:owner",
+      timestamp: now.toISOString(),
+      payload: { keyId: key.keyId, policySha256: signed.policySha256, version },
+    },
+  };
 }
 
 /**
@@ -1233,7 +1431,7 @@ export async function initApproverKey(
   const { policy } = await loadFleetPolicy(fleet);
   const key = createApproverKey(fleet, passphrase, { now, replaces });
   const unlocked = unlockApproverKey(fleet, passphrase);
-  const signed = signPolicy(fleet, unlocked, policy, now);
+  const { event } = signNext(fleet, unlocked, policy, now);
   await withStoreLock(fleet, () =>
     appendWorkspaceEvents(
       fleet,
@@ -1244,12 +1442,7 @@ export async function initApproverKey(
           timestamp: now.toISOString(),
           payload: { keyId: key.keyId, publicKey: key.publicKey, replaces },
         },
-        {
-          type: GATE_EVENTS.policySigned,
-          actorDid: "user:owner",
-          timestamp: now.toISOString(),
-          payload: { keyId: key.keyId, policySha256: signed.policySha256 },
-        },
+        event,
       ],
       undefined,
       { repairTornTail: true }
@@ -1263,20 +1456,13 @@ export async function signFleetPolicy(
   fleet: string,
   passphrase: string,
   now: Date = new Date()
-): Promise<{ keyId: string; policySha256: string }> {
+): Promise<{ keyId: string; policySha256: string; version: number }> {
   const key = unlockApproverKey(fleet, passphrase);
   const { policy } = await loadFleetPolicy(fleet);
   parseGateSettings(policy);
-  const signed = signPolicy(fleet, key, policy, now);
-  await withStoreLock(fleet, () =>
-    appendOne(fleet, {
-      type: GATE_EVENTS.policySigned,
-      actorDid: "user:owner",
-      timestamp: now.toISOString(),
-      payload: { keyId: key.keyId, policySha256: signed.policySha256 },
-    })
-  );
-  return { keyId: key.keyId, policySha256: signed.policySha256 };
+  const { signed, event } = signNext(fleet, key, policy, now);
+  await withStoreLock(fleet, () => appendOne(fleet, event));
+  return { keyId: key.keyId, policySha256: signed.policySha256, version: signed.version };
 }
 
 /**
@@ -1315,7 +1501,8 @@ export async function setFleetMode(
     const next = { ...raw, gate: { ...(raw.gate ?? {}), modes } };
     const settings = parseGateSettings(next);
     await atomicWriteFile(paths.policy, JSON.stringify(next, null, 2) + "\n");
-    if (unlocked) signPolicy(fleet, unlocked, next, now);
+    const signature = unlocked ? signNext(fleet, unlocked, next, now) : undefined;
+    if (signature) await appendOne(fleet, signature.event);
     await appendOne(fleet, {
       type: GATE_EVENTS.modeSet,
       actorDid: "user:owner",
@@ -1334,45 +1521,79 @@ export async function setFleetMode(
 }
 
 /**
- * Set a mode in a project's own gate file. A project can only add `enforce`;
- * setting `shadow` removes its entry and leaves the fleet's mode in force.
+ * Set a mode for one project. The entry is written into the signed fleet
+ * policy, keyed by the project's directory and with its repository, so nothing
+ * inside the project (a checkout, a stash, a clean) can take it back; it needs
+ * the approver's passphrase in both directions. A project can only add
+ * `enforce`: setting `shadow` removes its entry and leaves the fleet's mode in
+ * force. A project's own `.awp/gate.json` is still read and can add more.
  */
 export async function setProjectMode(
   fleet: string,
   projectDir: string,
   key: string,
   mode: GateMode,
-  now: Date = new Date()
-): Promise<void> {
+  options: { passphrase?: string; now?: Date } = {}
+): Promise<{ projectDir: string; stillEnforcedBy?: string }> {
+  const now = options.now ?? new Date();
   checkModeKey(key);
   if (key.split("/")[0] === GATE_TAMPER_CLASS)
     throw new Error(`${GATE_TAMPER_CLASS} has no mode of its own.`);
-  if (mode === "enforce" && !existsSync(approvalPaths(fleet).key))
+  const hasKey = existsSync(approvalPaths(fleet).key);
+  if (!hasKey && mode === "enforce")
     throw new ApproverKeyError(
       'Enforcing needs an approver key: without one nobody could approve. Run "awp gate key init" first.'
     );
-  const file = projectGateFile(resolve(projectDir));
-  let current: { modes?: Record<string, GateMode> } = {};
-  if (existsSync(file)) {
-    try {
-      current = JSON.parse(readFileSync(file, "utf-8")) as typeof current;
-    } catch {
-      throw new Error(`Cannot read ${file}: not valid JSON. Nothing was changed.`);
-    }
+  const unlocked = hasKey ? unlockApproverKey(fleet, options.passphrase ?? "") : undefined;
+  let dir = resolve(projectDir);
+  try {
+    dir = realpathSync(dir);
+  } catch {
+    // A directory that is not there yet: its path as given
   }
-  const modes = { ...(isObject(current.modes) ? current.modes : {}) };
-  if (mode === "enforce") modes[key] = "enforce";
-  else delete modes[key];
-  mkdirSync(dirname(file), { recursive: true });
-  await atomicWriteFile(file, JSON.stringify({ ...current, modes }, null, 2) + "\n");
-  await withStoreLock(fleet, () =>
-    appendOne(fleet, {
+  return withStoreLock(fleet, async () => {
+    const { policy } = await loadFleetPolicy(fleet);
+    parseGateSettings(policy);
+    const raw = policy as PartialGovernancePolicy & { gate?: Record<string, unknown> };
+    const projects = {
+      ...((raw.gate?.projects as GateSettings["projects"] | undefined) ?? {}),
+    };
+    const modes = { ...(projects[dir]?.modes ?? {}) };
+    if (mode === "enforce") modes[key] = "enforce";
+    else delete modes[key];
+    if (Object.keys(modes).length === 0) delete projects[dir];
+    else projects[dir] = { repoId: repoIdentity(dir), modes };
+    const next = { ...raw, gate: { ...(raw.gate ?? {}), projects } };
+    parseGateSettings(next);
+    await atomicWriteFile(gatePaths(fleet).policy, JSON.stringify(next, null, 2) + "\n");
+    const signature = unlocked ? signNext(fleet, unlocked, next, now) : undefined;
+    if (signature) await appendOne(fleet, signature.event);
+    await appendOne(fleet, {
       type: GATE_EVENTS.modeSet,
       actorDid: "user:owner",
       timestamp: now.toISOString(),
-      payload: { scope: "project", projectDir: resolve(projectDir), key, mode },
-    })
-  );
+      payload: {
+        scope: "project",
+        projectDir: dir,
+        key,
+        mode,
+        policy: describePolicy(next).ref,
+        ...(unlocked ? { keyId: unlocked.keyId } : {}),
+      },
+    });
+    // The project's own file may still enforce it
+    let own: ReturnType<typeof loadProjectGate>;
+    try {
+      own = loadProjectGate(dir);
+    } catch {
+      own = undefined;
+    }
+    const still =
+      mode === "shadow" &&
+      own?.file !== undefined &&
+      modeOf(parseGateSettings({}), key.split("/")[0], key.split("/")[1] ?? "", own) === "enforce";
+    return { projectDir: dir, ...(still ? { stillEnforcedBy: own?.file } : {}) };
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1561,6 +1782,48 @@ export function readGateEvents(fleet: string): EventRecord[] {
     } catch {
       // A cut-off line: `readObservations` reports it
     }
+  }
+  return out;
+}
+
+/** The observations of the fleet workspace, read past damaged lines */
+export interface LenientLedger {
+  events: EventRecord[];
+  tornLastLine: boolean;
+  /** Numbers of the lines, counted from 1, that are not events and were skipped */
+  damagedLines: number[];
+}
+
+/**
+ * Read the shadow observations like `readObservations`, but go on past a line
+ * that is not an event: for `status` and `report` of a gate that enforces,
+ * which have to keep showing what waits and what failed when the log has one
+ * bad line in it.
+ */
+export function readObservationsLenient(fleet: string): LenientLedger {
+  let text: string;
+  try {
+    text = readFileSync(join(fleet, ".awp", "store", "events.jsonl"), "utf-8");
+  } catch {
+    return { events: [], tornLastLine: false, damagedLines: [] };
+  }
+  const lines = text.split("\n");
+  const out: LenientLedger = { events: [], tornLastLine: false, damagedLines: [] };
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") continue;
+    let event: EventRecord | null = null;
+    try {
+      event = JSON.parse(lines[i]) as EventRecord | null;
+    } catch {
+      // Handled below
+    }
+    if (event === null || typeof event !== "object" || typeof event.timestamp !== "string") {
+      if (i === lines.length - 1) out.tornLastLine = true;
+      else out.damagedLines.push(i + 1);
+      continue;
+    }
+    if (event.type === GATE_EVENT && event.payload !== null && typeof event.payload === "object")
+      out.events.push(event);
   }
   return out;
 }

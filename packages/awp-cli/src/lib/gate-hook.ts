@@ -12,9 +12,13 @@ import {
   type GateClassification,
   type GateToolCall,
 } from "@agent-workspace/utils/gate";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
   cleanName,
   fleetDir,
+  gatePaths,
   gitInfo,
   isFleetWorkspace,
   logGateError,
@@ -262,13 +266,63 @@ export async function gateEnforceMain(): Promise<never> {
   process.on("unhandledRejection", giveUp);
   try {
     const raw = await readStdin();
-    if (raw === undefined || !isFleetWorkspace(fleet)) process.exit(0);
+    const fast = await import("./gate-enforce-fast.js");
+    const cliDir = fast.cliDirOf(import.meta.url);
+    // This entry was installed to enforce: a fleet workspace that is missing is
+    // an error here, not a reason to do nothing. The counters' directory is
+    // put back when only it is gone.
+    if (existsSync(join(fleet, MANIFEST_PATH)) && !isFleetWorkspace(fleet)) {
+      try {
+        mkdirSync(gatePaths(fleet).tallyDir, { recursive: true });
+        logGateLine(fleet, "enforce", "gate/tally was missing and has been created again");
+      } catch {
+        // The decision below fails and is handled as a failure
+      }
+    }
+    /** A call that cannot be looked at: stopped when anything is enforced, else left alone as before */
+    const unchecked = async (
+      cause: "too-large" | "unreadable",
+      summary: string,
+      from: { session_id?: unknown; cwd?: unknown; tool_name?: unknown; tool_use_id?: unknown }
+    ): Promise<never> => {
+      const call = fast.cleanCall({
+        harness: "claude-code",
+        sessionId: text(from.session_id) ?? "unknown",
+        tool: cleanName(text(from.tool_name) ?? "unknown", TOOL_NAME_MAX),
+        input: {},
+        cwd: text(from.cwd) ?? process.cwd(),
+        ...(text(from.tool_use_id) !== undefined ? { toolUseId: text(from.tool_use_id) } : {}),
+      });
+      const triage = fast.triageGateCall(fleet, call, {
+        cliDir,
+        fleetRequired: true,
+        unchecked: { cause, summary },
+      });
+      if (triage.kind === "shadow") process.exit(0);
+      onTimeout = { closed: true, classes: [fast.UNCHECKED_CLASS] };
+      const enforce = await import("./gate-enforce.js");
+      return answer(
+        claudeCodeOutput(
+          await enforce.decideGateCall(fleet, call, {
+            cliDir,
+            triage,
+            remaining: () => budgetMs - (Date.now() - begun),
+          })
+        )
+      );
+    };
+    if (raw === undefined)
+      return await unchecked(
+        "too-large",
+        `hook input over ${GATE_INPUT_MAX_BYTES / (1024 * 1024)} MiB`,
+        {}
+      );
     let input: PreToolUseInput & { permission_mode?: unknown; agent_id?: unknown };
     try {
       input = JSON.parse(raw) as typeof input;
     } catch {
       logGateError(fleet, "input", "hook input is not JSON");
-      process.exit(0);
+      return await unchecked("unreadable", "hook input is not JSON", {});
     }
     const tool = text(input?.tool_name);
     if (
@@ -278,14 +332,20 @@ export async function gateEnforceMain(): Promise<never> {
       !tool
     )
       process.exit(0);
+    const command = (input.tool_input as { command?: unknown } | null)?.command;
+    if (typeof command === "string" && command.length > GATE_COMMAND_MAX)
+      return await unchecked(
+        "too-large",
+        `${cleanName(tool, TOOL_NAME_MAX)} command of ${command.length} characters, ${GATE_COMMAND_MAX} are read`,
+        input
+      );
     // The first look loads neither the store nor the policy engine: a call in
     // no enforced class costs what it costs the shadow hook
-    const fast = await import("./gate-enforce-fast.js");
     const call = fast.cleanCall({
       harness: "claude-code",
       sessionId: text(input.session_id) ?? "unknown",
       tool: cleanName(tool, TOOL_NAME_MAX),
-      input: capInput(input.tool_input),
+      input: input.tool_input,
       cwd: text(input.cwd) ?? process.cwd(),
       ...(text(input.tool_use_id) !== undefined ? { toolUseId: text(input.tool_use_id) } : {}),
       ...(text(input.permission_mode) !== undefined
@@ -293,10 +353,11 @@ export async function gateEnforceMain(): Promise<never> {
         : {}),
       ...(text(input.agent_id) !== undefined ? { agentId: text(input.agent_id) } : {}),
     });
-    const cliDir = fast.cliDirOf(import.meta.url);
-    const triage = fast.triageGateCall(fleet, call, { cliDir });
-    const settings = triage.kind === "enforced" ? triage.settings : fast.settingsOrUndefined(fleet);
-    if (settings) fast.notifyIfDue(fleet, settings);
+    const triage = fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true });
+    // The notify command is run on the word of a policy whose signature verifies, and of no other
+    const settings = triage.kind === "enforced" ? triage.settings : fast.trustedSettings(fleet);
+    if (settings && (triage.kind !== "enforced" || triage.anchor !== undefined))
+      fast.notifyIfDue(fleet, settings);
     if (triage.kind === "shadow") {
       await handleGateHookInput(raw);
       process.exit(0);
@@ -325,7 +386,7 @@ export async function gateEnforceMain(): Promise<never> {
       if (await fast.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
         decision = await enforce.decideGateCall(fleet, call, {
           ...options,
-          triage: fast.triageGateCall(fleet, call, { cliDir }),
+          triage: fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true }),
         });
     }
     answer(claudeCodeOutput(decision));

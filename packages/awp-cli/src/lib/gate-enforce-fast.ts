@@ -6,7 +6,7 @@
  * a call in no enforced class costs what it costs in shadow mode.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import { MANIFEST_PATH } from "@agent-workspace/core";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -33,6 +34,7 @@ import {
   loadTrustAnchor,
   policySignatureProblem,
   readGrant,
+  SYSTEM_TRUST_FILE,
   type TrustAnchor,
 } from "@agent-workspace/utils/gate-approval";
 import {
@@ -40,7 +42,8 @@ import {
   GATE_TAMPER_CLASS,
   GATE_TAMPER_KINDS,
 } from "@agent-workspace/utils/gate-tamper";
-import { cleanName, gatePaths, gitInfo, tally } from "./gate-fast.js";
+import { readChainIndex, type ChainIndex } from "./gate-chain.js";
+import { cleanName, gatePaths, gitInfo, repoIdentity, tally } from "./gate-fast.js";
 import type { GateVerdict } from "./gate.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -98,7 +101,15 @@ export interface GateSettings {
   waitSeconds: number;
   pendingTtlMinutes: number;
   approvedTtlMinutes: number;
+  /** How long a denial holds for the same call by the same session */
+  deniedTtlMinutes: number;
   notify: { command?: string; afterMinutes: number };
+  /**
+   * Classes single projects enforce on their own, by project directory. They
+   * are part of the signed fleet policy, so nothing in the project can take
+   * them back.
+   */
+  projects: Record<string, { modes: Record<string, GateMode>; repoId?: string }>;
 }
 
 export const GATE_DEFAULTS = {
@@ -106,6 +117,7 @@ export const GATE_DEFAULTS = {
   waitSeconds: 0,
   pendingTtlMinutes: 24 * 60,
   approvedTtlMinutes: 60,
+  deniedTtlMinutes: 60,
   notifyAfterMinutes: 10,
 };
 
@@ -132,19 +144,38 @@ function minutes(value: unknown, fallback: number, name: string, max: number): n
   return value;
 }
 
+function parseModes(value: unknown, name: string): Record<string, GateMode> {
+  const modes: Record<string, GateMode> = {};
+  if (value === undefined) return modes;
+  if (!isObject(value)) throw new Error(`${name} must be an object`);
+  for (const [key, mode] of Object.entries(value)) {
+    checkModeKey(key);
+    if (mode !== "shadow" && mode !== "enforce")
+      throw new Error(`${name}["${key}"] must be "shadow" or "enforce"`);
+    modes[key] = mode;
+  }
+  return modes;
+}
+
 /** Read the `gate` section of a policy. Throws on a value it does not know: a typo must not mean "shadow". */
 export function parseGateSettings(policy: unknown): GateSettings {
   const gate = isObject(policy) ? policy.gate : undefined;
   if (gate !== undefined && !isObject(gate)) throw new Error("gate must be an object");
   const g = gate ?? {};
-  const modes: Record<string, GateMode> = {};
-  if (g.modes !== undefined) {
-    if (!isObject(g.modes)) throw new Error("gate.modes must be an object");
-    for (const [key, mode] of Object.entries(g.modes)) {
-      checkModeKey(key);
-      if (mode !== "shadow" && mode !== "enforce")
-        throw new Error(`gate.modes["${key}"] must be "shadow" or "enforce"`);
-      modes[key] = mode;
+  const modes = parseModes(g.modes, "gate.modes");
+  const projects: GateSettings["projects"] = {};
+  if (g.projects !== undefined) {
+    if (!isObject(g.projects)) throw new Error("gate.projects must be an object");
+    for (const [dir, entry] of Object.entries(g.projects)) {
+      if (!dir.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(dir))
+        throw new Error(`gate.projects names "${dir}", which is not an absolute path`);
+      if (!isObject(entry)) throw new Error(`gate.projects["${dir}"] must be an object`);
+      if (entry.repoId !== undefined && typeof entry.repoId !== "string")
+        throw new Error(`gate.projects["${dir}"].repoId must be a string`);
+      projects[dir] = {
+        modes: parseModes(entry.modes, `gate.projects["${dir}"].modes`),
+        ...(typeof entry.repoId === "string" ? { repoId: entry.repoId } : {}),
+      };
     }
   }
   const onError: Record<string, GateOnError> = {};
@@ -183,6 +214,13 @@ export function parseGateSettings(policy: unknown): GateSettings {
       "approvedTtlMinutes",
       GRANT_MAX_MINUTES
     ),
+    deniedTtlMinutes: minutes(
+      g.deniedTtlMinutes,
+      GATE_DEFAULTS.deniedTtlMinutes,
+      "deniedTtlMinutes",
+      30 * 24 * 60
+    ),
+    projects,
     notify: {
       ...(typeof notify.command === "string" && notify.command.trim() !== ""
         ? { command: notify.command }
@@ -199,7 +237,8 @@ export function parseGateSettings(policy: unknown): GateSettings {
 
 /** What a project adds to the fleet policy: classes it enforces on its own */
 export interface ProjectGate {
-  file: string;
+  /** The project's own gate file, when it has one */
+  file?: string;
   modes: Record<string, GateMode>;
 }
 
@@ -228,6 +267,55 @@ export function loadProjectGate(dir: string): ProjectGate | undefined {
     if (dirname(at) === at) break;
   }
   return undefined;
+}
+
+const inside = (dir: string, parent: string): boolean =>
+  dir === parent || dir.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
+
+/**
+ * What the project that contains `dir` enforces on its own: its entries in the
+ * signed fleet policy (by its directory, and by its repository so that another
+ * clone or worktree is covered too) together with its own `.awp/gate.json`.
+ * The file can add to the entries and never takes one back. Throws when the
+ * file is there and cannot be read.
+ */
+export function projectGateFor(settings: GateSettings, dir: string): ProjectGate | undefined {
+  const own = loadProjectGate(dir);
+  const modes: Record<string, GateMode> = {};
+  const entries = Object.entries(settings.projects);
+  if (entries.length > 0) {
+    const at = resolve(dir);
+    let real = at;
+    try {
+      real = realpathSync(at);
+    } catch {
+      // A directory that is gone: its path as given
+    }
+    let repoId: string | undefined;
+    for (const [projectDir, entry] of entries) {
+      const hit =
+        inside(at, projectDir) ||
+        inside(real, projectDir) ||
+        (entry.repoId !== undefined &&
+          entry.repoId.startsWith("git:") &&
+          (repoId ??= repoIdentity(at)) === entry.repoId);
+      if (!hit) continue;
+      for (const [key, mode] of Object.entries(entry.modes))
+        if (mode === "enforce") modes[key] = "enforce";
+    }
+  }
+  for (const [key, mode] of Object.entries(own?.modes ?? {}))
+    if (mode === "enforce") modes[key] = "enforce";
+  if (own === undefined && Object.keys(modes).length === 0) return undefined;
+  return { ...(own ? { file: own.file } : {}), modes };
+}
+
+/** True when the fleet or any project in its policy enforces a class or kind */
+export function anyEnforcedAnywhere(settings: GateSettings): boolean {
+  return (
+    Object.values(settings.modes).includes("enforce") ||
+    Object.values(settings.projects).some((p) => Object.values(p.modes).includes("enforce"))
+  );
 }
 
 /** True when any class or kind is enforced, by the fleet or the project */
@@ -291,6 +379,10 @@ export interface GatePart {
   summary: string;
   mode: GateMode;
   verdict?: GateVerdict;
+  /** What the tamper rules matched, for the message to the session; not stored */
+  matched?: string;
+  /** For a push: where it goes; part of the digest and of a grant */
+  dest?: string;
 }
 
 const ID_MAX = 64;
@@ -304,6 +396,7 @@ function tamperContext(
   options: { env?: NodeJS.ProcessEnv; home?: string; cliDir?: string }
 ) {
   const home = options.home ?? homedir();
+  const trustFile = (options.env ?? process.env).AWP_GATE_TRUST_FILE || SYSTEM_TRUST_FILE;
   const project = (() => {
     try {
       return loadProjectGate(call.cwd)?.file;
@@ -319,6 +412,7 @@ function tamperContext(
       ...(options.cliDir ? [{ path: options.cliDir, label: "cli" }] : []),
     ],
     files: [projectGateFile(call.cwd), ...(project ? [project] : [])],
+    trustFile,
     realpath: (path: string): string => {
       // The nearest existing parent with links resolved, plus the rest
       let rest = "";
@@ -370,22 +464,52 @@ export function readPolicySync(fleet: string): Record<string, unknown> {
   return parsed;
 }
 
+/** Why a call is stopped, or let through, without a decision on its merits */
+export type RejectCause =
+  /** The policy is missing, damaged, unsigned, or older than one the event log knows */
+  | "policy"
+  /** The approver key the event log pinned is gone or was replaced */
+  | "key"
+  /** There is no usable fleet workspace */
+  | "fleet"
+  /** The command line or the hook input is longer than what is read */
+  | "too-large"
+  /** The call has more risky parts than are handled for one call */
+  | "too-many-parts"
+  /** The hook input cannot be read */
+  | "unreadable";
+
+/** Class of a call that could not be looked at, in counters and events */
+export const UNCHECKED_CLASS = "unchecked";
+
 /** What the first look at a call found */
 export type GateTriage =
   /** No part of the call is in an enforced class: it is a shadow observation, as before */
   | { kind: "shadow" }
-  /** The policy cannot be trusted and the call is risky: it is stopped */
-  | { kind: "rejected"; parts: GatePart[]; error: string }
+  /**
+   * The gate cannot decide this call. With `hold` it is stopped whatever the
+   * settings say; without, each class's `onError` decides.
+   */
+  | {
+      kind: "rejected";
+      parts: GatePart[];
+      error: string;
+      cause: RejectCause;
+      hold: boolean;
+      /** The settings, when the policy could be read and trusted */
+      settings?: GateSettings;
+    }
   /** At least one part is enforced */
   | {
       kind: "enforced";
       policy: Record<string, unknown>;
       settings: GateSettings;
       parts: GatePart[];
-      /** Risky parts beyond `PARTS_MAX` */
+      /** Risky parts beyond `PARTS_MAX` that are in no enforced class */
       more: number;
       anchor: TrustAnchor | undefined;
       git: { repo?: string; branch?: string };
+      chain: ChainIndex;
     };
 
 /** The call with its ids cut and cleaned as they are stored */
@@ -398,68 +522,214 @@ export function cleanCall(call: GateCall): GateCall {
   };
 }
 
+export interface TriageOptions {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  cliDir?: string;
+  now?: Date;
+  /**
+   * Set by the enforcing hook: a fleet workspace that is missing is then an
+   * error, not "the gate was never set up".
+   */
+  fleetRequired?: boolean;
+  /** The call could not be looked at: why, and what to call it */
+  unchecked?: { cause: "too-large" | "unreadable"; summary: string };
+}
+
+/** The policy and whether it can be followed */
+type PolicyState =
+  | { state: "trusted"; policy: Record<string, unknown>; settings: GateSettings }
+  /** Never set up for enforcing: no key now, and none the event log knows of */
+  | { state: "none" }
+  | { state: "broken"; cause: "policy" | "key"; error: string };
+
+function policyState(
+  fleet: string,
+  anchor: TrustAnchor | undefined,
+  chain: ChainIndex
+): PolicyState {
+  const pinned = chain.keyIds.length > 0;
+  const keyExists = anchor !== undefined || existsSync(approvalPaths(fleet).key);
+  if (pinned && anchor === undefined)
+    return {
+      state: "broken",
+      cause: "key",
+      error:
+        "the approver key the event log recorded is gone (gate/approver.json); a person restores it from a backup or sets the gate up again with awp gate key init",
+    };
+  if (
+    pinned &&
+    anchor?.source === "fleet" &&
+    anchor.key.keyId !== chain.keyIds[chain.keyIds.length - 1]
+  )
+    return {
+      state: "broken",
+      cause: "key",
+      error: `the approver key in gate/approver.json (${anchor.key.keyId}) is not the one the event log recorded last (${chain.keyIds[chain.keyIds.length - 1]})`,
+    };
+  try {
+    const policy = readPolicySync(fleet);
+    const settings = parseGateSettings(policy);
+    if (keyExists || pinned) {
+      const problem = policySignatureProblem(fleet, policy, anchor, chain.policyVersion);
+      if (problem) throw new Error(problem);
+    }
+    return { state: "trusted", policy, settings };
+  } catch (err) {
+    if (!keyExists && !pinned) return { state: "none" };
+    return { state: "broken", cause: "policy", error: redactText((err as Error).message, 200) };
+  }
+}
+
+/**
+ * The settings of a policy that can be followed; undefined otherwise. For what
+ * runs a command or changes behaviour on the policy's word (the notification,
+ * the wait for a decision): only a policy whose signature verifies counts.
+ */
+export function trustedSettings(
+  fleet: string,
+  env: NodeJS.ProcessEnv = process.env,
+  now: Date = new Date()
+): GateSettings | undefined {
+  const anchor = loadTrustAnchor(fleet, env);
+  if (anchor === undefined) return undefined;
+  const state = policyState(fleet, anchor, readChainIndex(fleet, now));
+  return state.state === "trusted" ? state.settings : undefined;
+}
+
 /**
  * Look at a call: is any part of it in an enforced class? Reads the policy,
- * its signature and the project's gate file, and classifies the call. Never
- * throws.
+ * its signature, the event log's index and the project's gate file, and
+ * classifies the call. Never throws.
  *
- * With an approver key, a policy that is missing, damaged or does not match
- * its signature stops every risky call: letting them through would make
- * damaging the policy file the way past the gate. Without any key a policy
- * that cannot be read means the gate was never switched on: shadow, as before.
- * A readable policy that enforces is followed with or without a key, so
- * deleting the key files does not switch the gate off.
+ * With an approver key, now or ever according to the event log, a policy that
+ * is missing, damaged, does not match its signature or is older than the
+ * newest signed one stops every risky call: letting them through would make
+ * damaging or restoring a file the way past the gate. Without any key a
+ * policy that cannot be read means the gate was never switched on: shadow, as
+ * before.
+ *
+ * Every risky part's mode is looked at before the list is cut to `PARTS_MAX`:
+ * a call with more enforced parts than that is stopped, not let through.
  */
 export function triageGateCall(
   fleet: string,
   call: GateCall,
-  options: { env?: NodeJS.ProcessEnv; home?: string; cliDir?: string } = {}
+  options: TriageOptions = {}
 ): GateTriage {
   const env = options.env ?? process.env;
   const git = gitInfo(call.cwd);
   const anchor = loadTrustAnchor(fleet, env);
-  const keyExists = anchor !== undefined || existsSync(approvalPaths(fleet).key);
+  const chain = readChainIndex(fleet, options.now);
   const risky = (): GateClassification[] =>
-    classifyToolCall(
-      {
-        harness: "claude-code",
-        tool: call.tool,
-        input: call.input,
-        cwd: call.cwd,
-        ...(git.branch !== undefined ? { gitBranch: git.branch } : {}),
-      },
-      { resolveBranch: (dir) => gitInfo(dir).branch }
-    );
-  const tamper = () => classifyTamper(call, tamperContext(fleet, call, options));
+    options.unchecked
+      ? []
+      : classifyToolCall(
+          {
+            harness: "claude-code",
+            tool: call.tool,
+            input: call.input,
+            cwd: call.cwd,
+            ...(git.branch !== undefined ? { gitBranch: git.branch } : {}),
+          },
+          { resolveBranch: (dir) => gitInfo(dir).branch }
+        );
+  const tamper = () =>
+    options.unchecked ? [] : classifyTamper(call, tamperContext(fleet, call, options));
+  /** The call that could not be looked at, as one part */
+  const uncheckedPart = (): GatePart[] =>
+    options.unchecked
+      ? [
+          {
+            class: UNCHECKED_CLASS,
+            kind: options.unchecked.cause,
+            effect: "unknown",
+            summary: options.unchecked.summary,
+            mode: "enforce",
+          },
+        ]
+      : [];
+  const allEnforced = (): GatePart[] =>
+    options.unchecked
+      ? uncheckedPart()
+      : [...tamper(), ...risky()]
+          .slice(0, PARTS_MAX)
+          .map((c) => ({ ...c, mode: "enforce" as const }));
 
-  let policy: Record<string, unknown>;
-  let settings: GateSettings;
-  let project: ProjectGate | undefined;
-  try {
-    policy = readPolicySync(fleet);
-    settings = parseGateSettings(policy);
-    project = loadProjectGate(call.cwd);
-    if (keyExists) {
-      const problem = policySignatureProblem(fleet, policy, anchor);
-      if (problem) throw new Error(problem);
-    }
-  } catch (err) {
-    if (!keyExists) return { kind: "shadow" };
-    const found = [...tamper(), ...risky()];
-    if (found.length === 0) return { kind: "shadow" };
+  const state = policyState(fleet, anchor, chain);
+  const noFleet = options.fleetRequired === true && !existsSync(join(fleet, MANIFEST_PATH));
+  if (state.state === "broken") {
+    const parts = allEnforced();
+    if (parts.length === 0) return { kind: "shadow" };
+    return { kind: "rejected", parts, error: state.error, cause: state.cause, hold: true };
+  }
+  if (state.state === "none") {
+    if (!noFleet) return { kind: "shadow" };
+    // The enforcing hook without a fleet workspace: nothing says what is enforced
+    const parts = allEnforced();
+    if (parts.length === 0) return { kind: "shadow" };
     return {
       kind: "rejected",
-      parts: found.slice(0, PARTS_MAX).map((c) => ({ ...c, mode: "enforce" as const })),
+      parts,
+      error: `there is no fleet workspace at ${fleet}`,
+      cause: "fleet",
+      hold: false,
+    };
+  }
+  const { policy, settings } = state;
+  let project: ProjectGate | undefined;
+  try {
+    project = options.unchecked ? undefined : projectGateFor(settings, call.cwd);
+  } catch (err) {
+    const parts = allEnforced();
+    if (parts.length === 0) return { kind: "shadow" };
+    return {
+      kind: "rejected",
+      parts,
       error: redactText((err as Error).message, 200),
+      cause: "policy",
+      hold: true,
+      settings,
+    };
+  }
+  if (options.unchecked) {
+    if (!anyEnforcedAnywhere(settings)) return { kind: "shadow" };
+    return {
+      kind: "rejected",
+      parts: uncheckedPart(),
+      error: options.unchecked.summary,
+      cause: options.unchecked.cause,
+      hold: true,
+      settings,
     };
   }
   if (!anyEnforced(settings, project)) return { kind: "shadow" };
-  const all = [...tamper(), ...risky()];
-  const parts: GatePart[] = all.slice(0, PARTS_MAX).map((c) => ({
+  const all: GatePart[] = [...tamper(), ...risky()].map((c) => ({
     ...c,
     mode: modeOf(settings, c.class, c.kind, project),
   }));
-  if (!parts.some((p) => p.mode === "enforce")) return { kind: "shadow" };
+  const enforced = all.filter((p) => p.mode === "enforce");
+  if (enforced.length === 0) return { kind: "shadow" };
+  if (noFleet)
+    return {
+      kind: "rejected",
+      parts: enforced.slice(0, PARTS_MAX),
+      error: `the fleet workspace at ${fleet} has lost its marker (.awp/workspace.json)`,
+      cause: "fleet",
+      hold: false,
+      settings,
+    };
+  if (enforced.length > PARTS_MAX)
+    return {
+      kind: "rejected",
+      parts: enforced.slice(0, PARTS_MAX),
+      error: `the call has ${enforced.length} parts in enforced classes; at most ${PARTS_MAX} are handled`,
+      cause: "too-many-parts",
+      hold: true,
+      settings,
+    };
+  // Every enforced part, and as many of the others as fit
+  const parts = [...enforced, ...all.filter((p) => p.mode !== "enforce")].slice(0, PARTS_MAX);
   return {
     kind: "enforced",
     policy,
@@ -468,7 +738,49 @@ export function triageGateCall(
     more: all.length - parts.length,
     anchor,
     git,
+    chain,
   };
+}
+
+/**
+ * Where a push to `remote` from `dir` goes: the remote's push URL as git
+ * resolves it (with `pushurl` and `url.*.insteadOf`), without scheme and user
+ * part, and the remote's push refspecs when it has any. Two short git calls.
+ * A remote git cannot resolve gives `unresolved`.
+ */
+export function pushDestination(dir: string, remote: string): string {
+  const git = (...args: string[]): string | undefined => {
+    try {
+      return execFileSync("git", ["-C", dir, ...args], {
+        encoding: "utf-8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+      });
+    } catch {
+      return undefined;
+    }
+  };
+  const clean = (url: string): string =>
+    url
+      .trim()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .replace(/^[^@/]*@/, "")
+      .replace(/\.git\/?$/, "")
+      .replace(/\/+$/, "");
+  const urls = (git("remote", "get-url", "--push", "--all", remote) ?? "")
+    .split("\n")
+    .filter((l) => l.trim() !== "")
+    .map(clean);
+  if (urls.length === 0) return "unresolved";
+  const refspecs = (git("config", "--get-all", `remote.${remote}.push`) ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return redactText(
+    urls.join(" ") + (refspecs.length > 0 ? ` push=${refspecs.join(",")}` : ""),
+    400
+  );
 }
 
 /** Count a fail-open or fail-closed where no lock is needed, so it shows even when the log cannot be written */
@@ -608,15 +920,6 @@ export function wasAsked(fleet: string, toolUseId: string): boolean {
 export function cliDirOf(moduleUrl: string): string {
   // The hook modules are in `dist/lib`; the CLI is everything under `dist`
   return resolve(dirname(fileURLToPath(moduleUrl)), "..");
-}
-
-/** The gate settings of the fleet policy, or undefined when the policy cannot be read */
-export function settingsOrUndefined(fleet: string): GateSettings | undefined {
-  try {
-    return parseGateSettings(JSON.parse(readFileSync(gatePaths(fleet).policy, "utf-8")));
-  } catch {
-    return undefined;
-  }
 }
 
 /**
