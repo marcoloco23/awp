@@ -403,9 +403,16 @@ export async function gateApproveCommand(
     const minutes = options.minutes !== undefined ? Number(options.minutes) : undefined;
     if (scope === "once" && minutes !== undefined)
       fail("--minutes belongs to --scope session or --scope repo.");
-    const pending = (await listGateApprovals(fleet)).filter((a) => a.status === "pending");
-    const wanted = pending.find((a) => a.id === id || a.shortId === id || a.id.endsWith(id));
+    // A denied request can be approved after all, for one call
+    const open = (await listGateApprovals(fleet)).filter(
+      (a) => a.status === "pending" || a.status === "denied"
+    );
+    const wanted = open.find((a) => a.id === id || a.shortId === id || a.id.endsWith(id));
     if (wanted) {
+      if (wanted.status === "denied")
+        console.error(
+          "This request was denied. Approving it now lets the call run once; after that the denial holds again until its time is over."
+        );
       // Always shown, also to a program that passes the passphrase on: it is what gets approved
       console.error(approvalLine(wanted));
       for (const line of wholeCallLines(wanted)) console.error(line);

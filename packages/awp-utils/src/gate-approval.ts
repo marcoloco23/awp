@@ -258,11 +258,20 @@ export interface TrustAnchor {
 /**
  * Why a system trust file does not protect the key; undefined when it does.
  * The file is worth something only if the user's own processes cannot write
- * it: owned by root, and not writable by group or others.
+ * it: owned by root, and not writable by group or others. The same holds for
+ * the directory it is in (`directory`, when given): whoever can write that can
+ * put another file in its place. Directories further up are not looked at.
  */
-export function trustFileProblem(stat: { uid: number; mode: number }): string | undefined {
+export function trustFileProblem(
+  stat: { uid: number; mode: number },
+  directory?: { uid: number; mode: number }
+): string | undefined {
   if (stat.uid !== 0) return "it is not owned by root";
   if ((stat.mode & 0o022) !== 0) return "group or others can write it";
+  if (directory !== undefined) {
+    if (directory.uid !== 0) return "its directory is not owned by root";
+    if ((directory.mode & 0o022) !== 0) return "group or others can write its directory";
+  }
   return undefined;
 }
 
@@ -294,7 +303,7 @@ export function loadTrustAnchor(
     let problem: string | undefined;
     if (source === "system" && process.platform !== "win32") {
       try {
-        problem = trustFileProblem(stat(file));
+        problem = trustFileProblem(stat(file), stat(dirname(file)));
       } catch {
         problem = "its owner and mode cannot be read";
       }

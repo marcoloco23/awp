@@ -167,6 +167,18 @@ describe("gate settings", () => {
       expect(() => parseGateSettings({ gate }), JSON.stringify(gate)).toThrow();
   });
 
+  it("says what a number of minutes may be, and that 0 is not one", () => {
+    expect(() => parseGateSettings({ gate: { notify: { afterMinutes: 0 } } })).toThrow(
+      "gate.notify.afterMinutes must be a number of minutes greater than 0 and at most 10080; 0 is not accepted, for the shortest time give a fraction such as 0.1"
+    );
+    expect(() => parseGateSettings({ gate: { pendingTtlMinutes: -5 } })).toThrow(
+      /greater than 0 and at most \d+$/
+    );
+    expect(parseGateSettings({ gate: { notify: { afterMinutes: 0.1 } } }).notify.afterMinutes).toBe(
+      0.1
+    );
+  });
+
   it("lets a kind differ from its class, and enforces gate-tamper as soon as anything is enforced", () => {
     const s = parseGateSettings({
       gate: { modes: { "cloud-prod": "enforce", "cloud-prod/terraform": "shadow" } },

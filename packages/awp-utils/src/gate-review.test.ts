@@ -412,6 +412,48 @@ describe("system trust file", () => {
     expect(trustFileProblem({ uid: 0, mode: 0o100664 })).toMatch(/group or others can write/);
     expect(trustFileProblem({ uid: 0, mode: 0o100646 })).toMatch(/group or others can write/);
   });
+
+  it("is only as good as the directory it is in: whoever can write that can put another file there", async () => {
+    const root = { uid: 0, mode: 0o100644 };
+    expect(trustFileProblem(root, { uid: 0, mode: 0o40755 })).toBeUndefined();
+    expect(trustFileProblem(root, { uid: 501, mode: 0o40755 })).toMatch(
+      /its directory is not owned by root/
+    );
+    expect(trustFileProblem(root, { uid: 0, mode: 0o40775 })).toMatch(
+      /group or others can write its directory/
+    );
+    expect(trustFileProblem(root, { uid: 0, mode: 0o41777 })).toMatch(
+      /group or others can write its directory/
+    );
+
+    // As the gate reads it, with the owner and mode handed in: no root is needed here
+    const dir = await mkdtemp(join(tmpdir(), "awp-gate-trust-"));
+    try {
+      const PASS = ["correct", "horse", "battery"].join(" ");
+      createApproverKey(dir, PASS);
+      const file = approvalPaths(dir).trust;
+      const env = { AWP_GATE_TRUST_FILE: file };
+      const stats =
+        (directory: { uid: number; mode: number }) =>
+        (path: string): { uid: number; mode: number } =>
+          path === file ? root : directory;
+      expect(loadTrustAnchor(dir, env, stats({ uid: 0, mode: 0o40755 }))).toMatchObject({
+        source: "system",
+      });
+      expect(loadTrustAnchor(dir, env, stats({ uid: 0, mode: 0o40755 }))?.problem).toBeUndefined();
+      expect(loadTrustAnchor(dir, env, stats({ uid: 501, mode: 0o40755 }))?.problem).toMatch(
+        /its directory is not owned by root/
+      );
+      expect(
+        loadTrustAnchor(dir, env, (path) => {
+          if (path === file) return root;
+          throw new Error("no such directory");
+        })?.problem
+      ).toMatch(/cannot be read/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("policy version", () => {

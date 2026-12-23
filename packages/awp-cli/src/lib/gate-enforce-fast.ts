@@ -150,7 +150,9 @@ export function checkModeKey(key: string): string {
 function minutes(value: unknown, fallback: number, name: string, max: number): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > max)
-    throw new Error(`gate.${name} must be a number of minutes between 0 and ${max}`);
+    throw new Error(
+      `gate.${name} must be a number of minutes greater than 0 and at most ${max}${value === 0 ? "; 0 is not accepted, for the shortest time give a fraction such as 0.1" : ""}`
+    );
   return value;
 }
 
