@@ -1,8 +1,13 @@
 import { NextResponse } from "next/server";
 import { ApprovalDecisionError, ApprovalExpiredError } from "@agent-workspace/agent";
-import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
+import {
+  ApprovalAlreadyDecidedError,
+  MarkdownConflictError,
+  type ApprovalStatus,
+} from "@agent-workspace/store";
 import {
   decideLiveApproval,
+  decisionConflictMessage,
   LedgerIncompleteError,
   readLiveApprovals,
 } from "@/lib/governance";
@@ -83,6 +88,8 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ approval: updated });
   } catch (err) {
+    if (err instanceof MarkdownConflictError)
+      return NextResponse.json({ error: decisionConflictMessage(err) }, { status: 409 });
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to record approval decision" },
       {

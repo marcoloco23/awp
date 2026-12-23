@@ -2,8 +2,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
-import { withWorkspaceStore } from "@agent-workspace/store";
+import { afterEach, expect, it, vi } from "vitest";
+import { PolicyEngine } from "@agent-workspace/agent";
+import { appendWorkspaceEvents, withWorkspaceStore } from "@agent-workspace/store";
 import { POST } from "./route";
 
 const env = { url: process.env.AWP_STORE_URL, root: process.env.AWP_WORKSPACE };
@@ -55,6 +56,32 @@ it.each([
   try {
     expect((await post(body, SAME_ORIGIN)).status).toBe(400);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("answers 409 and writes nothing when the event log changed while deciding", async () => {
+  const root = await pendingWorkspace();
+  const decideApproval = PolicyEngine.prototype.decideApproval;
+  const spy = vi
+    .spyOn(PolicyEngine.prototype, "decideApproval")
+    .mockImplementation(async function (this: PolicyEngine, ...args) {
+      // A writer that did not wait for the workspace lock
+      await appendWorkspaceEvents(root, [{ type: "ELSEWHERE", actorDid: "did:awp:other", payload: {} }]);
+      return decideApproval.apply(this, args);
+    });
+  try {
+    const res = await decide({ approvalId: "approval:1", status: "approved" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(
+      "The event log changed on disk while deciding; nothing was written. Try again."
+    );
+    const record = await withWorkspaceStore(root, (store) => store.approvals.get("approval:1"), {
+      sections: ["approvals"],
+    });
+    expect(record?.status).toBe("pending");
+  } finally {
+    spy.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -8,6 +8,7 @@
 
 import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import {
+  MarkdownConflictError,
   withWorkspaceStore,
   type AgentRecord,
   type ApprovalRecord,
@@ -137,6 +138,16 @@ async function lastLineIncomplete(root: string): Promise<boolean> {
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * The answer to a decision whose session found a file it writes changed on disk
+ * meanwhile (`MarkdownConflictError`): nothing was written, and deciding again
+ * works on what is there now.
+ */
+export function decisionConflictMessage(err: MarkdownConflictError): string {
+  const what = err.path.endsWith("events.jsonl") ? "The event log" : err.path;
+  return `${what} changed on disk while deciding; nothing was written. Try again.`;
 }
 
 /**
