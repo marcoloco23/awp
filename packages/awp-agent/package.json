@@ -1,7 +1,7 @@
 {
   "name": "@agent-workspace/agent",
   "version": "0.11.0",
-  "description": "Agent runtime for AWP experiments \u2014 framework-agnostic adapter pattern with OpenAI and Anthropic implementations",
+  "description": "Agent runtime for AWP experiments — framework-agnostic adapter pattern with OpenAI and Anthropic implementations",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",

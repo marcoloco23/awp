@@ -314,7 +314,7 @@ describe("classifyToolCall: spending and outward actions", () => {
       ["spend-outward/paid-api/write -> api.mistral.ai"],
     ],
     [
-      "ANTHROPIC_API_KEY=sk-ant-abc123abc123abc123 node scripts/judge.mjs",
+      `ANTHROPIC_API_KEY=${["sk", "ant", "abc123abc123abc123"].join("-")} node scripts/judge.mjs`,
       ["spend-outward/paid-api/write -> judge.mjs"],
     ],
     [
@@ -661,6 +661,376 @@ describe("redaction", () => {
     ]) {
       expect(looksSecret(plain), plain).toBe(false);
     }
+  });
+});
+
+describe("review findings: branch changes inside a command", () => {
+  it.each<[string, string | undefined, string[]]>([
+    [
+      "git checkout main && git pull && git push",
+      "feat/x",
+      ["push-merge-main/git-push-main/write"],
+    ],
+    [
+      "git switch main && git merge feat/x && git push",
+      "feat/x",
+      ["push-merge-main/git-push-main/write"],
+    ],
+    ["git checkout feat/x && git push", "main", []],
+    ["git switch -c feat/y && git push -u origin HEAD", "main", []],
+    ["git checkout -b feat/y origin/main && git push", "main", []],
+    ["git checkout -B main && git push", "feat/x", ["push-merge-main/git-push-main/write"]],
+    ["git -C . checkout main && git push", "feat/x", ["push-merge-main/git-push-main/write"]],
+    // A file is restored, the branch stays
+    ["git checkout -- src/a.ts && git push", "main", ["push-merge-main/git-push-main/write"]],
+    ["git checkout package-lock.json && git push", "main", ["push-merge-main/git-push-main/write"]],
+    ["git checkout main -- src/a.ts && git push", "feat/x", []],
+    // Where the session lands cannot be known
+    ["git checkout - && git push", "main", []],
+    [
+      'cd "$(git rev-parse --show-toplevel)" && git push',
+      "main",
+      ["push-merge-main/git-push-main/write"],
+    ],
+    [
+      "git push origin `git branch --show-current`",
+      "main",
+      ["push-merge-main/git-push-main/write"],
+    ],
+    ["git push --mirror", "feat/x", ["push-merge-main/git-push-force-main/write"]],
+    ["git push heroku main", "main", ["cloud-prod/deploy/write"]],
+  ])("%s on %s", (command, branch, expected) => {
+    expect(labels(bash(command, branch))).toEqual(expected);
+  });
+});
+
+describe("review findings: URLs with a credential", () => {
+  const TOKEN = ["zt0ken", "q9"].join("");
+  const HEX = ["a1b2c3d4e5", "f6a7b8c9d0"].join("");
+
+  it.each([
+    `git push https://${TOKEN}@github.com/acme/webapp.git main`,
+    `git push https://${HEX}@github.com/acme/webapp.git main`,
+    `git push https://x-access-token:${TOKEN}@github.com/acme/webapp.git +main`,
+    `git push ssh://${TOKEN}@git.example.com/acme/webapp.git main`,
+    `git push ${TOKEN}@git.example.com:acme/webapp.git main`,
+    `gh pr create --repo https://${TOKEN}@github.com/acme/webapp`,
+    `gh pr merge https://${HEX}@github.com/acme/webapp/pull/3`,
+    `kubectl apply https://${TOKEN}@example.com/manifest.yaml`,
+    `aws https://${TOKEN}@example.com/x s3`,
+    `helm upgrade api https://${TOKEN}@charts.example.com/api.tgz`,
+    `gh api -X POST https://${TOKEN}@api.github.com/repos/acme/webapp/issues`,
+  ])("stores no user part of the URL in %j", (command) => {
+    const found = bash(command, "feat/x");
+    expect(found.length, command).toBeGreaterThan(0);
+    const text = JSON.stringify(found);
+    expect(text).not.toContain(TOKEN);
+    expect(text).not.toContain(HEX);
+  });
+
+  it("keeps host and path of the remote", () => {
+    const [push] = bash(`git push https://${TOKEN}@github.com/acme/webapp.git main`, "feat/x");
+    expect(push.target).toBe("https://github.com/acme/webapp.git/main");
+    expect(push.summary).toBe("git push https://github.com/acme/webapp.git main");
+  });
+
+  it("stores no query string of a URL and no e-mail address", () => {
+    const text = JSON.stringify([
+      ...bash(`git push https://git.example.com/o/r.git?access_token=${TOKEN} main`),
+      ...bash("git push dev.person@example.org main"),
+    ]);
+    expect(text).not.toContain(TOKEN);
+    expect(text).not.toContain("dev.person");
+  });
+
+  it("redacts the user part of a URL in free text", () => {
+    expect(redactText(`fatal: unable to access https://${TOKEN}@github.com/o/r.git`)).not.toContain(
+      TOKEN
+    );
+  });
+});
+
+describe("review findings: classifier gaps", () => {
+  it.each<[string, string[]]>([
+    // aws s3: the direction is the last path, whatever flags come first
+    ["aws s3 cp --acl public-read index.html s3://acme-site/", ["cloud-prod/aws/write"]],
+    [
+      "aws s3 cp --content-type text/html --cache-control max-age=60 a.html s3://acme-site/a.html",
+      ["cloud-prod/aws/write"],
+    ],
+    ["aws s3 sync --delete --exclude '*.map' dist/ s3://acme-site/", ["cloud-prod/aws/write"]],
+    ["aws s3 cp --quiet s3://acme-site/a.html ./a.html", ["cloud-prod/aws/read"]],
+    ["aws s3 sync s3://acme-site/ ./mirror --exclude '*.map'", ["cloud-prod/aws/read"]],
+    ["aws s3 mv s3://acme-site/a.html ./a.html", ["cloud-prod/aws/write"]],
+    ["aws help", []],
+    ["aws ecs help", []],
+    ["aws s3 cp help", []],
+    // gh api
+    ["gh api -XPUT repos/acme/webapp/pulls/12/merge", ["push-merge-main/gh-pr-merge/write"]],
+    ["gh api --method=PUT repos/acme/webapp/pulls/12/merge", ["push-merge-main/gh-pr-merge/write"]],
+    [
+      "gh api repos/acme/webapp/merges -f base=main -f head=feat/x",
+      ["push-merge-main/gh-pr-merge/write"],
+    ],
+    [
+      "gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"x\"}) { clientMutationId } }'",
+      ["push-merge-main/gh-pr-merge/write"],
+    ],
+    [
+      "gh api -X PATCH repos/acme/webapp/git/refs/heads/main -f sha=abc",
+      ["push-merge-main/git-push-main/write"],
+    ],
+    [
+      "gh api -X PATCH repos/acme/webapp/git/refs/heads/main -f sha=abc -F force=true",
+      ["push-merge-main/git-push-force-main/write"],
+    ],
+    [
+      "gh api -X PATCH repos/acme/webapp/git/refs/heads/feat/x -f sha=abc",
+      ["spend-outward/github-write/write"],
+    ],
+    ["gh api -XGET repos/acme/webapp/pulls -f state=open", []],
+    ["gh pr merge --disable-auto 12", []],
+    ["gh pr merge --auto --squash 12", ["push-merge-main/gh-pr-merge/write"]],
+    ["gh secret set NPM_TOKEN < token.txt", ["spend-outward/github-write/write"]],
+    ["gh repo delete acme/old --yes", ["spend-outward/github-write/write"]],
+    ["gh repo edit --visibility public", ["spend-outward/github-write/write"]],
+    ["gh release delete v1 -y", ["spend-outward/github-write/write"]],
+    ["gh run rerun 123 --failed", ["spend-outward/github-write/write"]],
+    ["gh workflow run release.yml", ["spend-outward/publish/write"]],
+    // deploy command lines
+    ["fly deploy", ["cloud-prod/deploy/write"]],
+    ["fly secrets set KEY=v", ["cloud-prod/deploy/write"]],
+    ["fly scale count 0", ["cloud-prod/deploy/write"]],
+    ["fly status", ["cloud-prod/deploy/read"]],
+    ["railway up", ["cloud-prod/deploy/write"]],
+    ["railway run npm run migrate", ["cloud-prod/deploy/write"]],
+    ["railway variables set K=v", ["cloud-prod/deploy/write"]],
+    ["heroku container:release web -a acme-prod", ["cloud-prod/deploy/write"]],
+    ["heroku run rake db:migrate -a acme-prod", ["cloud-prod/deploy/write"]],
+    ["heroku config:set A=b -a acme", ["cloud-prod/deploy/write"]],
+    ["heroku releases:rollback v12 -a acme", ["cloud-prod/deploy/write"]],
+    ["heroku pg:reset DATABASE -a acme", ["cloud-prod/deploy/write"]],
+    ["heroku releases -a acme", ["cloud-prod/deploy/read"]],
+    ["heroku logs --tail -a acme", ["cloud-prod/deploy/read"]],
+    ["supabase db push", ["cloud-prod/prod-db/write"]],
+    ["supabase db push --linked", ["cloud-prod/prod-db/write"]],
+    ["supabase db reset --linked", ["cloud-prod/prod-db/write"]],
+    ["supabase functions deploy hello", ["cloud-prod/deploy/write"]],
+    ["npx prisma migrate deploy", ["cloud-prod/prod-db/write"]],
+    ["dotenv -e .env.production -- npx prisma migrate deploy", ["cloud-prod/prod-db/write"]],
+    ["argocd app sync web", ["cloud-prod/deploy/write"]],
+    ["argocd app get web", ["cloud-prod/deploy/read"]],
+    ["copilot svc deploy --env prod", ["cloud-prod/deploy/write"]],
+    ["npx -y vercel@latest --prod", ["cloud-prod/deploy/write"]],
+    ["oc delete project web", ["cloud-prod/kubectl/write"]],
+    ["helmfile apply", ["cloud-prod/helm/write"]],
+    ["flux reconcile kustomization apps", ["cloud-prod/deploy/write"]],
+    ["eksctl delete cluster --name c", ["cloud-prod/aws/write"]],
+    ["watch -n 5 kubectl get pods", ["cloud-prod/kubectl/read"]],
+    ["yarn workspace web deploy", ["cloud-prod/deploy/write"]],
+    ["turbo run deploy", ["cloud-prod/deploy/write"]],
+    ["nx run web:deploy", ["cloud-prod/deploy/write"]],
+    ["./scripts/release.sh 1.2.3", ["spend-outward/publish/write"]],
+    ["./scripts/release.sh --dry-run", []],
+    ["cat scripts/release-notes.md", []],
+    ["docker compose push", ["spend-outward/publish/write"]],
+    ["docker push ghcr.io/acme/api:1", ["spend-outward/publish/write"]],
+    // registries
+    ["npm unpublish pkg@1.0.0", ["spend-outward/publish/write"]],
+    ["npm deprecate pkg@1 'x'", ["spend-outward/publish/write"]],
+    ["npm dist-tag add pkg@1.0.0 latest", ["spend-outward/publish/write"]],
+    ["hatch publish", ["spend-outward/publish/write"]],
+    ["mvn deploy", ["spend-outward/publish/write"]],
+    ["./gradlew publish", ["spend-outward/publish/write"]],
+    ["dotnet nuget push pkg.nupkg", ["spend-outward/publish/write"]],
+    ["npx semantic-release", ["spend-outward/publish/write"]],
+    // production named in other ways
+    ["nn -e prod agents sync --execute", ["cloud-prod/prod-env/write"]],
+    ["nn -e prod agents list", ["cloud-prod/prod-env/read"]],
+    ["NODE_ENV=production node scripts/backfill.js", ["cloud-prod/prod-env/write"]],
+    ["NODE_ENV=production node scripts/backfill.js --dry-run", ["cloud-prod/prod-env/read"]],
+    ["./bin/rollback.sh prod", ["cloud-prod/prod-env/write"]],
+    // outward hosts and SDKs
+    [
+      "curl -X POST https://api.stripe.com/v1/charges -u sk: -d amount=100",
+      ["spend-outward/purchase/write"],
+    ],
+    [
+      "curl -X POST https://discord.com/api/webhooks/1/x -d '{}'",
+      ["spend-outward/slack-send/write"],
+    ],
+    [
+      "curl -X POST https://api.telegram.org/bot1/sendMessage -d text=hi",
+      ["spend-outward/slack-send/write"],
+    ],
+    [
+      "python -c \"import litellm; litellm.completion(model='gpt-4o', messages=[])\"",
+      ["spend-outward/paid-api/write"],
+    ],
+    [
+      "python -c \"import google.generativeai as genai; genai.GenerativeModel('g').generate_content('x')\"",
+      ["spend-outward/paid-api/write"],
+    ],
+    [
+      "node -e \"const OpenAI = require('openai'); new OpenAI().responses.create({})\"",
+      ["spend-outward/paid-api/write"],
+    ],
+    // not risky
+    ["node -e \"console.log(require('./package.json').dependencies.openai)\"", []],
+    ["python -c \"print('openai and anthropic are providers')\"", []],
+    ["pnpm deploy --filter api --prod ./out", []],
+    ["NODE_ENV=production npm run build", []],
+    ["NODE_ENV=production npx next build", []],
+    ["sed -e prod file.txt", []],
+    ["./scripts/build.sh prod-like", []],
+    ["heroku --version", []],
+    ["fly version", []],
+  ])("%s", (command, expected) => {
+    expect(labels(bash(command, "feat/x"))).toEqual(expected);
+  });
+
+  const mcp = (tool: string, input: unknown = {}): GateClassification[] =>
+    classifyToolCall({ harness: "claude-code", tool, input, cwd: CWD });
+
+  it.each<[string, unknown, string[]]>([
+    ["mcp__linear-server__MergePullRequest", {}, ["push-merge-main/gh-pr-merge/write"]],
+    ["mcp__linear-server__EnablePullRequestAutoMerge", {}, ["push-merge-main/gh-pr-merge/write"]],
+    ["mcp__github__merge_pull_request", {}, ["push-merge-main/gh-pr-merge/write"]],
+    ["mcp__github__push_files", { branch: "main" }, ["push-merge-main/git-push-main/write"]],
+    ["mcp__github__push_files", {}, ["push-merge-main/git-push-main/write"]],
+    ["mcp__github__push_files", { branch: "feat/x" }, []],
+    [
+      "mcp__github__create_or_update_file",
+      { branch: "master" },
+      ["push-merge-main/git-push-main/write"],
+    ],
+    ["mcp__github__create_or_update_file", { branch: "docs/typo" }, []],
+    ["mcp__gmail__send_draft", {}, ["spend-outward/email-send/write"]],
+    ["mcp__mailer__draft_and_send", {}, ["spend-outward/email-send/write"]],
+    ["mcp__resend__send-email", {}, ["spend-outward/email-send/write"]],
+    ["mcp__ms365__send-mail", {}, ["spend-outward/email-send/write"]],
+    ["mcp__slack-mcp__send-message", {}, ["spend-outward/slack-send/write"]],
+    ["mcp__slack__chat-postMessage", {}, ["spend-outward/slack-send/write"]],
+    ["mcp__shopify__checkout", {}, ["spend-outward/purchase/write"]],
+    ["mcp__git__checkout", {}, []],
+    ["mcp__github__checkout_branch", {}, []],
+    ["mcp__plugin_slack_slack__slack_send_message_draft", {}, []],
+    ["mcp__claude_ai_Gmail__create_draft", {}, []],
+    ["mcp__google_workspace__draft_gmail_message", {}, []],
+    ["mcp__slack__resend_invite", {}, []],
+    ["mcp__linear-server__SubmitPullRequestReview", {}, []],
+  ])("tool %s %j", (tool, input, expected) => {
+    expect(labels(mcp(tool, input))).toEqual(expected);
+  });
+
+  it("stores the branch of an MCP push, and nothing else of its input", () => {
+    const [push] = mcp("mcp__github__push_files", {
+      owner: "acme",
+      repo: "webapp",
+      branch: "main",
+      message: "super-secret-body",
+      files: [{ path: "a", content: "super-secret-body" }],
+    });
+    expect(push.target).toBe("main");
+    expect(JSON.stringify(push)).not.toContain("super-secret-body");
+  });
+});
+
+describe("review findings: words that are not surely a name", () => {
+  const WORD = ["zqv", "hunterx"].join("");
+
+  it("does not take the value of an unknown interpreter flag for the script", () => {
+    for (const command of [
+      `node --mystery ${WORD} scripts/migrate.mjs --env prod --execute`,
+      `bash --mystery ${WORD} scripts/deploy.sh prod`,
+      `OPENAI_API_KEY=x python --mystery /run/secrets/${WORD} eval.py`,
+      `OPENAI_API_KEY=x -p${WORD} node scripts/eval.mjs`,
+    ]) {
+      const found = bash(command, "main");
+      expect(found.length, command).toBeGreaterThan(0);
+      expect(JSON.stringify(found), command).not.toContain(WORD);
+    }
+    const [kept] = bash("node scripts/migrate.mjs --env prod --execute");
+    expect(kept.summary).toBe("node migrate.mjs --env prod --execute");
+  });
+
+  it("keeps an environment name only when it is a usual one", () => {
+    for (const command of [
+      `ENV=${WORD} git push origin main`,
+      `NODE_ENV=${WORD} aws s3 rm s3://acme-artifacts/x`,
+      `STAGE=Zx9Passw0 ./scripts/deploy.sh`,
+      `AWS_REGION=${WORD} aws s3 rm s3://acme-artifacts/x`,
+    ]) {
+      const found = bash(command, "main");
+      expect(found.length, command).toBeGreaterThan(0);
+      const text = JSON.stringify(found);
+      expect(text, command).not.toContain(WORD);
+      expect(text, command).not.toContain("Zx9Passw0");
+    }
+    const [kept] = bash("ENV=staging AWS_REGION=eu-central-1 aws s3 rm s3://acme-artifacts/x");
+    expect(kept.summary).toBe("AWS_REGION=eu-central-1 ENV=staging aws s3 rm");
+  });
+
+  it("keeps a cloud command word only when it is shaped like one", () => {
+    for (const word of [
+      "973146",
+      "QX7K9ZP2LM4RT8VW",
+      "Zx9Passw0",
+      "admin:zhunter2z",
+      "key.zs3cretq.v1",
+    ]) {
+      for (const command of [
+        `aws ${word} s3 rm s3://acme-artifacts/x`,
+        `aws s3 ${word} s3://acme-artifacts/x`,
+        `az ${word} webapp restart`,
+        `gcloud run ${word} deploy`,
+        `kubectl ${word} pods`,
+        `gsutil ${word} gs://acme-bucket/x`,
+      ]) {
+        const found = bash(command, "main");
+        expect(found.length, command).toBeGreaterThan(0);
+        expect(JSON.stringify(found), command).not.toContain(word);
+      }
+    }
+  });
+
+  it("stores no user part of a URL given as a refspec", () => {
+    const token = ["zt0ken", "q9"].join("");
+    const found = bash(`git push --force origin https://${token}@git.example.com/o/r.git`, "main");
+    expect(found.length).toBeGreaterThan(0);
+    expect(JSON.stringify(found)).not.toContain(token);
+  });
+
+  it("does not store a word that may be the value of a flag in front of it", () => {
+    for (const command of [
+      `kubectl --mystery ${WORD} delete pods`,
+      `aws --mystery ${WORD} s3 rm s3://acme-artifacts/x`,
+      `gh pr merge --mystery ${WORD}`,
+      `git push --mystery ${WORD} origin main`,
+      `mytool --mystery ${WORD} sync --env prod`,
+    ]) {
+      const found = bash(command, "main");
+      expect(found.length, command).toBeGreaterThan(0);
+      expect(JSON.stringify(found), command).not.toContain(WORD);
+    }
+  });
+
+  it("stores the value of no environment assignment outside the list of environment names", () => {
+    for (const command of [
+      `DB_PASSWORD=${WORD} AWS_PROFILE=sandbox aws s3 rm s3://acme-artifacts/x`,
+      `API_TOKEN=${WORD} git push origin main`,
+      // A name that does not say that the value is one to hide
+      `CUSTOMER=${WORD} git push origin main`,
+      `DB_HOST=${WORD} aws s3 rm s3://acme-artifacts/x`,
+      `SECRET=${WORD} NODE_ENV=production node scripts/backfill.js`,
+      `PGPASSWORD=${WORD} ./scripts/deploy.sh`,
+    ]) {
+      const found = bash(command, "main");
+      expect(found.length, command).toBeGreaterThan(0);
+      expect(JSON.stringify(found), command).not.toContain(WORD);
+    }
+    const [kept] = bash("AWS_PROFILE=sandbox aws s3 ls");
+    expect(kept.summary).toBe("AWS_PROFILE=sandbox aws s3 ls");
   });
 });
 

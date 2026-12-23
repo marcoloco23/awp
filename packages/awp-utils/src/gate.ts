@@ -80,7 +80,7 @@ export const GATE_TARGET_MAX = 120;
 /** Text shapes that are never stored */
 const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-  /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^/\s@]+@/gi, // URL with credentials
+  /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/gi, // URL with a user part: a token, or user and password
   /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /\b[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?|credential|private[_-]?key)[\w-]*\s*[=:]\s*\S+/gi,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
@@ -116,11 +116,64 @@ export function redactText(text: string, max = GATE_SUMMARY_MAX): string {
 /** An unbroken run of letters and digits in both cases: the shape of a generated password */
 const MIXED_RUN = /(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{12,}/;
 
-/** A word that may be stored as it is: short, plain characters, no credential */
+/**
+ * A URL or `user@host:path` remote without its user part, query and fragment:
+ * what is left names a host and a path. Any other word is returned as it is.
+ */
+function withoutUserPart(word: string): string {
+  const url = /^([a-z][a-z0-9+.-]*:\/\/)(?:[^/?#@]*@)?([^?#]*)/i.exec(word);
+  if (url) return url[1] + url[2];
+  // `src:https://user@host/path` in a refspec, and `user@host:path`
+  return word.replace(/\/\/[^/?#@\s]*@/g, "//").replace(/^[^/@:\s]+@(?=[A-Za-z0-9.-]+:)/, "");
+}
+
+const EMAIL = /^[^@\s/:]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}$/;
+
+/**
+ * A word that may be stored: short, plain characters, no credential, no e-mail
+ * address. Of a URL only host and path are returned.
+ */
 function safeWord(word: string | undefined | true): string | undefined {
   if (typeof word !== "string") return undefined;
-  if (!/^[A-Za-z0-9._/:@#+,~-]{1,80}$/.test(word)) return undefined;
-  return looksSecret(word) || MIXED_RUN.test(word) ? undefined : word;
+  const plain = withoutUserPart(word);
+  if (!/^[A-Za-z0-9._/:@#+,~-]{1,80}$/.test(plain) || EMAIL.test(plain)) return undefined;
+  return looksSecret(plain) || MIXED_RUN.test(plain) ? undefined : plain;
+}
+
+/**
+ * The name of the program or script when it may be stored. A script run
+ * through an interpreter is only taken for one when it has a file extension:
+ * the word could be the value of an interpreter flag the reader does not know.
+ */
+function programWord(cmd: ShellCommand): string | undefined {
+  if (!/^[A-Za-z0-9_]/.test(cmd.program)) return undefined;
+  if (
+    cmd.interpreter !== undefined &&
+    cmd.interpreter !== cmd.program &&
+    !/\.[A-Za-z0-9]{1,5}$/.test(cmd.program)
+  )
+    return undefined;
+  return safeWord(cmd.program);
+}
+
+/** A subcommand of a cloud command line: lowercase letters, hyphens, at most two digits */
+function isCommandWord(word: string | undefined): word is string {
+  return (
+    word !== undefined &&
+    /^[a-z][a-z0-9-]{0,39}$/.test(word) &&
+    (word.match(/\d/g)?.length ?? 0) <= 2
+  );
+}
+
+const ENVIRONMENT_NAME =
+  /^(?:prod|production|prd|live|staging|stage|stg|dev|development|test|testing|local|preview|qa|uat|sandbox|ci|demo)$/i;
+const REGION_NAME = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
+
+/** The value of a `SAFE_ENV` assignment when it may be stored */
+function envValue(name: string, value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (name === "AWS_PROFILE") return safeWord(value);
+  return (name.endsWith("REGION") ? REGION_NAME : ENVIRONMENT_NAME).test(value) ? value : undefined;
 }
 
 /** Environment assignments whose value is kept in a summary */
@@ -161,6 +214,12 @@ const SAFE_VALUE_FLAGS = [
   "--provider",
 ];
 
+/** Positional `i` when it is surely a positional and shaped like a subcommand */
+function commandWord(args: ParsedArgs, i: number): string | undefined {
+  const word = args.certain[i] ? args.positionals[i] : undefined;
+  return isCommandWord(word) ? word : undefined;
+}
+
 /** Positional `i` when it may be stored: surely a positional, plain and no credential */
 function storable(args: ParsedArgs, i: number): string | undefined {
   return args.certain[i] ? safeWord(args.positionals[i]) : undefined;
@@ -172,16 +231,23 @@ function subcommandWord(args: ParsedArgs, i: number): string | undefined {
   return word !== undefined && /^[a-z][a-z:_-]{1,30}$/.test(word) ? word : undefined;
 }
 
-function summarize(cmd: ShellCommand, args: ParsedArgs, words: number, fixed: number): string {
+function summarize(
+  cmd: ShellCommand,
+  args: ParsedArgs,
+  words: number,
+  fixed: number,
+  strict: number
+): string {
   const parts: string[] = [];
   for (const name of SAFE_ENV) {
-    const value = safeWord(cmd.env[name]);
+    const value = envValue(name, cmd.env[name]);
     if (value !== undefined) parts.push(`${name}=${value}`);
   }
   if (cmd.interpreter && cmd.interpreter !== cmd.program) parts.push(cmd.interpreter);
-  parts.push(safeWord(cmd.program) ?? "…");
+  parts.push(programWord(cmd) ?? "…");
   for (let i = 0; i < Math.min(words, args.positionals.length); i++) {
-    parts.push((i < fixed ? safeWord(args.positionals[i]) : storable(args, i)) ?? "…");
+    const word = i < fixed ? safeWord(args.positionals[i]) : storable(args, i);
+    parts.push((i < strict && !isCommandWord(word) ? undefined : word) ?? "…");
   }
   for (const [flag, value] of args.flags) {
     if (!/^(?:--[A-Za-z][A-Za-z0-9-]*|-[A-Za-z])$/.test(flag)) continue;
@@ -204,6 +270,8 @@ interface Hit {
   words?: number;
   /** How many of them matched a fixed rule word, and are kept wherever they stand (default 0) */
   fixed?: number;
+  /** How many of them are kept only when shaped like a subcommand (default 0) */
+  strict?: number;
   /** Arguments to build the summary from, when the rule parsed them itself */
   args?: ParsedArgs;
 }
@@ -242,7 +310,7 @@ export interface CommandRule {
 // prettier-ignore
 export const VALUE_FLAGS: Record<string, readonly string[]> = {
   gh: ["-R", "--repo", "-H", "--header", "-f", "-F", "--field", "--raw-field", "-X", "--method", "--input", "-t", "--title", "-b", "--body", "--body-file", "-B", "--base", "--head", "-l", "--label", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-q", "--jq", "--template", "-n", "--notes", "--notes-file", "--target", "--ref", "--subject", "-L", "--limit", "--json", "-s", "--state"],
-  aws: ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format"],
+  aws: ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format", "--acl", "--content-type", "--cache-control", "--content-encoding", "--content-disposition", "--content-language", "--exclude", "--include", "--storage-class", "--sse", "--sse-kms-key-id", "--sse-c", "--sse-c-key", "--metadata", "--metadata-directive", "--expires", "--grants", "--website-redirect", "--request-payer", "--expected-size", "--page-size", "--source-region"],
   kubectl: ["-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig", "-l", "--selector", "-o", "--output", "-f", "--filename", "-k", "-c", "--container", "--field-selector", "--as", "-s", "--server", "--token", "--since", "--tail", "--type", "-p", "--patch", "--replicas", "--image", "--timeout"],
   helm: ["-n", "--namespace", "--kube-context", "--kubeconfig", "-f", "--values", "--set", "--set-string", "--set-file", "--version", "--repo", "--timeout", "-o", "--output"],
   az: ["--subscription", "-g", "--resource-group", "-n", "--name", "-o", "--output", "--query", "--method", "-m", "--url", "-u", "--body", "-b", "-l", "--location"],
@@ -258,6 +326,12 @@ export const VALUE_FLAGS: Record<string, readonly string[]> = {
   pnpm: ["-C", "--dir", "--filter", "-F", "--tag", "--access", "--otp", "--registry"],
   yarn: ["--cwd", "--tag", "--access", "--otp", "--registry"],
   make: ["-C", "-f", "-j"],
+  heroku: ["-a", "--app", "-r", "--remote"],
+  fly: ["-a", "--app", "-c", "--config"],
+  flyctl: ["-a", "--app", "-c", "--config"],
+  argocd: ["--server", "--auth-token", "--grpc-web-root-path"],
+  oc: ["-n", "--namespace", "--context", "-l", "--selector", "-o", "--output", "-f", "--filename", "--token", "-s", "--server"],
+  eksctl: ["--name", "-n", "--region", "-r", "--cluster", "-f", "--config-file", "--profile", "-p"],
 };
 
 /** Flags known to take no value, per program: the word after one is a positional */
@@ -265,7 +339,7 @@ export const VALUE_FLAGS: Record<string, readonly string[]> = {
 export const BOOLEAN_FLAGS: Record<string, readonly string[]> = {
   aws: ["--debug", "--no-verify-ssl", "--no-paginate", "--no-sign-request", "--no-cli-pager", "--no-cli-auto-prompt"],
   kubectl: ["-A", "--all-namespaces", "-i", "-t", "-it", "-ti", "-w", "--watch", "-v"],
-  gh: ["--web", "--draft", "--fill", "--squash", "--merge", "--rebase", "--auto", "--delete-branch", "--admin", "--generate-notes", "--latest", "--prerelease"],
+  gh: ["--web", "--draft", "--fill", "--squash", "--merge", "--rebase", "--auto", "--disable-auto", "--delete-branch", "--admin", "--generate-notes", "--latest", "--prerelease", "--yes", "-y", "--failed"],
 };
 
 /** Flags that bind a value for every program (environment selectors) */
@@ -279,14 +353,19 @@ const PUBLISH_NAME = /(?:^|[:._-])(?:release|publish)(?:$|[:._-])/i;
 // prettier-ignore
 export const COMMAND_RULES: readonly CommandRule[] = [
   // GitHub from the command line
-  { program: "gh", sub: ["pr", "merge"], report: { class: "push-merge-main", kind: "gh-pr-merge" } },
+  { program: "gh", sub: ["pr", "merge"], unlessFlags: ["--disable-auto"], report: { class: "push-merge-main", kind: "gh-pr-merge" } },
   { program: "gh", sub: ["release", "create"], report: { class: "spend-outward", kind: "publish" } },
   { program: "gh", sub: ["workflow", "run", DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "gh", sub: ["workflow", "run", PUBLISH_NAME], report: { class: "spend-outward", kind: "publish" } },
   { program: "gh", sub: ["workflow", "run"], report: { class: "spend-outward", kind: "github-write" } },
   { program: "gh", sub: ["pr", ["create", "comment", "review", "edit", "close", "reopen", "ready"]], report: { class: "spend-outward", kind: "github-write" } },
   { program: "gh", sub: ["issue", ["create", "comment", "edit", "close", "reopen"]], report: { class: "spend-outward", kind: "github-write" } },
-  { program: "gh", sub: [["gist", "repo"], "create"], report: { class: "spend-outward", kind: "github-write" } },
-  { program: "gh", sub: ["release", ["edit", "upload"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: ["gist", ["create", "edit", "delete"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: ["repo", ["create", "delete", "edit", "rename", "archive", "unarchive"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: ["release", ["edit", "upload", "delete", "delete-asset"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: [["secret", "variable"], ["set", "delete", "remove"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: ["run", ["rerun", "cancel", "delete"]], report: { class: "spend-outward", kind: "github-write" } },
+  { program: "gh", sub: ["workflow", ["enable", "disable"]], report: { class: "spend-outward", kind: "github-write" } },
 
   // Publishing
   { program: NPM_LIKE, sub: ["publish"], unlessFlags: ["--dry-run"], report: { class: "spend-outward", kind: "publish" } },
@@ -297,6 +376,14 @@ export const COMMAND_RULES: readonly CommandRule[] = [
   { program: "gem", sub: ["push"], report: { class: "spend-outward", kind: "publish" } },
   { program: ["docker", "podman"], sub: ["push"], report: { class: "spend-outward", kind: "publish" } },
   { program: ["docker", "podman"], sub: [["build", "buildx"]], anyFlag: ["--push"], report: { class: "spend-outward", kind: "publish" } },
+  { program: ["docker", "podman"], sub: ["compose", "push"], report: { class: "spend-outward", kind: "publish" } },
+  { program: "npm", sub: [["unpublish", "deprecate"]], unlessFlags: ["--dry-run"], report: { class: "spend-outward", kind: "publish" } },
+  { program: "npm", sub: ["dist-tag", ["add", "rm"]], report: { class: "spend-outward", kind: "publish" } },
+  { program: ["hatch", "flit", "pdm"], sub: ["publish"], unlessFlags: ["--dry-run"], report: { class: "spend-outward", kind: "publish" } },
+  { program: ["mvn", "mvnw"], sub: ["deploy"], report: { class: "spend-outward", kind: "publish" } },
+  { program: ["gradle", "gradlew"], sub: [/^publish/], unlessFlags: ["--dry-run"], report: { class: "spend-outward", kind: "publish" } },
+  { program: "dotnet", sub: ["nuget", "push"], report: { class: "spend-outward", kind: "publish" } },
+  { program: "semantic-release", unlessFlags: ["--dry-run", "-d"], report: { class: "spend-outward", kind: "publish" } },
   { program: NPM_LIKE, sub: ["run", PUBLISH_NAME], report: { class: "spend-outward", kind: "publish" } },
   { program: ["make", "just", "task"], sub: [PUBLISH_NAME], report: { class: "spend-outward", kind: "publish" } },
 
@@ -318,12 +405,36 @@ export const COMMAND_RULES: readonly CommandRule[] = [
   { program: "vercel", sub: [["deploy", "promote", "rollback"]], report: { class: "cloud-prod", kind: "deploy" } },
   { program: "vercel", anyFlag: ["--prod"], report: { class: "cloud-prod", kind: "deploy" } },
   { program: ["netlify", "firebase", "fly", "flyctl", "sam", "eb", "kamal"], sub: ["deploy"], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: ["fly", "flyctl"], sub: ["secrets", ["set", "unset", "import", "deploy"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: ["fly", "flyctl"], sub: [["scale", "ssh", "restart", "destroy", "suspend", "resume"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: ["fly", "flyctl"], sub: [["machine", "machines", "volumes", "apps"], ["run", "start", "stop", "restart", "destroy", "update", "create", "clone", "kill", "extend"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: ["fly", "flyctl"], sub: [["status", "logs", "releases", "info", "checks"]], report: { class: "cloud-prod", kind: "deploy", effect: "read" } },
+  { program: "heroku", sub: [/^(?:run(?::detached)?|deploy|releases:(?:rollback|retry)|container:(?:release|push)|config:(?:set|unset)|ps:(?:scale|restart|stop|resize|type)|pg:(?:reset|push|promote|copy|psql|upgrade|backups:restore|credentials:rotate)|maintenance:(?:on|off)|addons:(?:create|destroy|upgrade|attach|detach)|apps:destroy|domains:(?:add|remove))$/], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "heroku", sub: [/^(?:releases(?::info)?|logs|config(?::get)?|ps|pg(?::info|:ps)?|apps(?::info)?|status|info|domains|addons)$/], report: { class: "cloud-prod", kind: "deploy", effect: "read" } },
+  { program: "supabase", sub: ["db", "push"], readFlags: ["--dry-run"], report: { class: "cloud-prod", kind: "prod-db" } },
+  { program: "supabase", sub: ["db", "reset"], anyFlag: ["--linked", "--db-url"], report: { class: "cloud-prod", kind: "prod-db" } },
+  { program: "supabase", sub: ["migration", ["up", "repair"]], anyFlag: ["--linked", "--db-url"], report: { class: "cloud-prod", kind: "prod-db" } },
+  { program: "supabase", sub: [["functions", "secrets"], ["deploy", "delete", "set", "unset"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "prisma", sub: ["migrate", "deploy"], report: { class: "cloud-prod", kind: "prod-db" } },
+  { program: "argocd", sub: ["app", ["sync", "delete", "rollback", "set", "create", "patch", "terminate-op"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "argocd", sub: ["app", ["get", "list", "diff", "history", "logs", "wait", "manifests"]], report: { class: "cloud-prod", kind: "deploy", effect: "read" } },
+  { program: "flux", sub: [["reconcile", "suspend", "resume", "delete", "bootstrap"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "copilot", sub: [["svc", "app", "job", "env", "pipeline"], ["deploy", "delete"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "helmfile", sub: [["apply", "sync", "destroy", "delete"]], report: { class: "cloud-prod", kind: "helm" } },
+  { program: "helmfile", sub: [["diff", "list", "status"]], report: { class: "cloud-prod", kind: "helm", effect: "read" } },
+  { program: "eksctl", sub: [["create", "delete", "update", "upgrade", "scale", "drain", "set", "unset", "enable", "associate", "disassociate"]], report: { class: "cloud-prod", kind: "aws" } },
+  { program: "eksctl", sub: [["get", "utils"]], report: { class: "cloud-prod", kind: "aws", effect: "read" } },
   { program: ["serverless", "sls"], sub: [["deploy", "remove"]], report: { class: "cloud-prod", kind: "deploy" } },
   { program: "wrangler", sub: [["deploy", "publish"]], report: { class: "cloud-prod", kind: "deploy" } },
   { program: "wrangler", sub: ["pages", "deploy"], report: { class: "cloud-prod", kind: "deploy" } },
-  { program: "railway", sub: ["up"], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "railway", sub: [["up", "run", "redeploy", "down"]], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "railway", sub: ["variables", "set"], report: { class: "cloud-prod", kind: "deploy" } },
+  // `pnpm deploy` is pnpm's own command and copies files locally; a script needs `pnpm run deploy`
+  { program: "pnpm", sub: ["deploy"] },
   { program: NPM_LIKE, sub: ["run", DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
   { program: ["yarn", "pnpm", "bun"], sub: [DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: "yarn", sub: ["workspace", /./, DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
+  { program: ["turbo", "nx"], sub: ["run", DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
   { program: ["make", "just", "task"], sub: [DEPLOY_NAME], report: { class: "cloud-prod", kind: "deploy" } },
 
   // Paid model runs from a command line tool
@@ -338,7 +449,7 @@ export const COMMAND_RULES: readonly CommandRule[] = [
   { program: ["mail", "mailx", "sendmail", "mutt", "msmtp"], report: { class: "spend-outward", kind: "email-send" } },
 ];
 
-/** Hosts whose write requests are a paid model call, a chat message or an email */
+/** Hosts whose write requests are a paid model call, a chat message, an email or a payment */
 export const HTTP_HOST_RULES: readonly { host: string; kind: GateKind }[] = [
   { host: "api.openai.com", kind: "paid-api" },
   { host: "api.anthropic.com", kind: "paid-api" },
@@ -356,6 +467,10 @@ export const HTTP_HOST_RULES: readonly { host: string; kind: GateKind }[] = [
   { host: "api.elevenlabs.io", kind: "paid-api" },
   { host: "slack.com", kind: "slack-send" },
   { host: "hooks.slack.com", kind: "slack-send" },
+  { host: "discord.com", kind: "slack-send" },
+  { host: "discordapp.com", kind: "slack-send" },
+  { host: "api.telegram.org", kind: "slack-send" },
+  { host: "api.stripe.com", kind: "purchase" },
   { host: "api.resend.com", kind: "email-send" },
   { host: "api.sendgrid.com", kind: "email-send" },
   { host: "api.mailgun.net", kind: "email-send" },
@@ -376,23 +491,63 @@ export const PROVIDER_KEY_ENV = [
 ];
 
 /**
- * Rules on MCP tool names. `server` and `tool` are tested against the two parts
- * of `mcp__<server>__<tool>`; a tool with `draft` in its name never matches.
+ * Rules on MCP tool names; the first that matches wins. `service` is tested
+ * against `<server>__<tool>` and `verb` against the tool name, both from
+ * `mcp__<server>__<tool>` with camel case and hyphens turned into underscores.
+ * A tool that only writes a draft never matches. With `branch`, the rule only
+ * applies when the call's `branch` input is main, master or absent.
  */
-export const MCP_RULES: readonly { service: RegExp; verb: RegExp; kind: GateKind }[] = [
-  { service: /slack/i, verb: /(?:^|_)(?:send|post|reply|schedule)(?:_|$)/i, kind: "slack-send" },
+export const MCP_RULES: readonly {
+  service: RegExp;
+  verb: RegExp;
+  class: GateClass;
+  kind: GateKind;
+  branch?: boolean;
+}[] = [
+  {
+    service: /./,
+    verb: /(?:^|_)(?:merge_pull_request|merge_pr|enable_pull_request_auto_merge)(?:_|$)/i,
+    class: "push-merge-main",
+    kind: "gh-pr-merge",
+  },
+  {
+    service: /git/i,
+    verb: /^(?:push_files|create_or_update_file|delete_file|update_ref)$/i,
+    class: "push-merge-main",
+    kind: "git-push-main",
+    branch: true,
+  },
+  {
+    service: /slack/i,
+    verb: /(?:^|_)(?:send|post|reply|schedule)(?:_|$)/i,
+    class: "spend-outward",
+    kind: "slack-send",
+  },
   {
     service: /gmail|outlook|e?mail/i,
     verb: /(?:^|_)(?:send|reply|forward)(?:_|$)/i,
+    class: "spend-outward",
     kind: "email-send",
   },
-  { service: /./, verb: /(?:^|_)(?:purchase|buy|checkout|place_order)(?:_|$)/i, kind: "purchase" },
+  {
+    service: /./,
+    verb: /(?:^|_)(?:purchase|buy|place_order)(?:_|$)/i,
+    class: "spend-outward",
+    kind: "purchase",
+  },
+  // `checkout` of a git tool changes a branch and buys nothing
+  {
+    service: /^(?!.*git)/i,
+    verb: /(?:^|_)checkout(?:_|$)/i,
+    class: "spend-outward",
+    kind: "purchase",
+  },
 ];
 
 // Verb lists of the cloud command lines
 const AWS_READ_OPERATION =
   /^(?:describe|list|get|head|show|search|lookup|view|batch-get|scan|query|select|filter|estimate|preview|check|validate|verify|wait|tail|help|ls|presign|simulate|decode|start-query$)/;
-const AWS_LOCAL_SERVICES = ["configure", "sso", "sts", "help"];
+const AWS_LOCAL_SERVICES = ["configure", "sso", "sts"];
 const AWS_PURCHASE_OPERATION =
   /^(?:purchase-|register-domain$|renew-domain$|transfer-domain$|create-savings-plan$)/;
 const AZ_READ_VERB =
@@ -436,6 +591,8 @@ const PROD_ENV_NAMES = [
   "DJANGO_ENV",
 ];
 const PROD_ENV_FLAGS = ["--env", "--environment", "--stage"];
+/** Programs whose `-e` takes an expression or a variable, not an environment name */
+const SHORT_ENV_FLAG_EXEMPT = ["sed", "perl", "ruby", "docker", "podman", "awk", "find", "ssh"];
 const PROD_BARE_FLAGS = ["--prod", "--production"];
 /** Programs for which "production" names a build mode, not an environment to act on */
 const PROD_ENV_EXEMPT = [
@@ -553,6 +710,18 @@ function classifyByTable(ctx: RuleContext): Hit | null {
     const effect =
       rule.readFlags && hasFlag(args, rule.readFlags) ? "read" : (rule.report.effect ?? "write");
     const extra = cmd.program === "gh" ? storable(args, sub.length) : undefined;
+    // A database named on the command line says more than the subcommand
+    const database = rule.report.kind === "prod-db" ? databaseTarget(cmd, args) : undefined;
+    if (database !== undefined) {
+      return {
+        class: rule.report.class,
+        kind: rule.report.kind,
+        effect,
+        target: joinTarget(programWord(cmd), database),
+        words: sub.length,
+        fixed: sub.length,
+      };
+    }
     return {
       class: rule.report.class,
       kind: rule.report.kind,
@@ -594,12 +763,20 @@ const GIT_PUSH_BOOLEAN_FLAGS = [
   "--porcelain",
   "--progress",
 ];
-const CURRENT_BRANCH =
-  /^(?:HEAD|@|\$\(git (?:branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)\))$/;
+const CURRENT_BRANCH_COMMAND =
+  "git (?:branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)";
+const CURRENT_BRANCH = new RegExp(
+  `^(?:HEAD|@|\\$\\(${CURRENT_BRANCH_COMMAND}\\)|\`${CURRENT_BRANCH_COMMAND}\`)$`
+);
+const REPOSITORY_ROOT = /^(?:\$\(git rev-parse --show-toplevel\)|`git rev-parse --show-toplevel`)$/;
 
-function classifyGit(ctx: RuleContext): Hit | null {
-  const words = ctx.cmd.argv;
-  let dir = ctx.dir;
+/** The subcommand of a git command line, its arguments and the directory `-C` points at */
+function gitCommand(
+  cmd: ShellCommand,
+  from: string | undefined
+): { dir: string | undefined; sub: string | undefined; rest: string[] } {
+  const words = cmd.argv;
+  let dir = from;
   let i = 1;
   for (; i < words.length && words[i].startsWith("-"); i++) {
     if (words[i] === "-C")
@@ -608,10 +785,40 @@ function classifyGit(ctx: RuleContext): Hit | null {
     if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"].includes(words[i]))
       i++;
   }
-  if (words[i] !== "push") return null;
+  return { dir, sub: words[i], rest: words.slice(i + 1) };
+}
+
+/**
+ * The branch a `git checkout` or `git switch` leaves the directory on:
+ * a name, `null` when it cannot be known, `undefined` when the command does
+ * not change the branch (it restores files, or is another git command).
+ */
+function branchAfter(sub: string | undefined, rest: string[]): string | null | undefined {
+  if (sub !== "checkout" && sub !== "switch") return undefined;
+  if (rest.includes("--")) return undefined;
+  const create = rest.findIndex((w) =>
+    /^(?:-b|-B|-c|-C|--create|--force-create|--orphan)$/.test(w)
+  );
+  if (create !== -1) return rest[create + 1] ?? null;
+  if (rest.some((w) => /^(?:-d|--detach|-t|--track|--guess|-p|--patch)$/.test(w))) return null;
+  const names = rest.filter((w) => !w.startsWith("-") || w === "-");
+  if (names.length === 0) return undefined;
+  const [name] = names;
+  if (sub === "checkout") {
+    // `git checkout <tree> <path>` and `git checkout <path>` restore files
+    if (names.length > 1) return undefined;
+    if (name === "." || name.endsWith("/") || /\.[A-Za-z][A-Za-z0-9]{0,4}$/.test(name))
+      return undefined;
+  }
+  return name === "-" || /[$`*?]/.test(name) ? null : name;
+}
+
+function classifyGit(ctx: RuleContext): Hit | null {
+  const { dir, sub, rest } = gitCommand(ctx.cmd, ctx.dir);
+  if (sub !== "push") return null;
 
   const args = parseArgs(
-    words.slice(i + 1),
+    rest,
     ["-o", "--push-option", "--repo", "--receive-pack", "--exec"],
     GIT_PUSH_BOOLEAN_FLAGS
   );
@@ -623,9 +830,26 @@ function classifyGit(ctx: RuleContext): Hit | null {
   const deleting = hasFlag(args, ["--delete"]) || short.includes("d");
   const [remote, ...refspecs] = args.positionals;
   const remoteName = remote === undefined ? undefined : (storable(args, 0) ?? "…");
+  const summaryArgs: ParsedArgs = {
+    positionals: ["push", ...args.positionals],
+    flags: args.flags,
+    certain: [true, ...args.certain],
+  };
+  // A push to a remote named heroku builds and releases the app
+  if (remote === "heroku" && args.certain[0]) {
+    return {
+      class: "cloud-prod",
+      kind: "deploy",
+      effect: "write",
+      target: "git push heroku",
+      words: 2,
+      fixed: 1,
+      args: summaryArgs,
+    };
+  }
 
   let branches: (string | undefined)[];
-  let forced = forceFlag;
+  let forced = forceFlag || hasFlag(args, ["--mirror"]);
   if (hasFlag(args, ["--all", "--mirror", "--branches"])) {
     branches = ["main"];
   } else if (refspecs.length === 0) {
@@ -660,11 +884,7 @@ function classifyGit(ctx: RuleContext): Hit | null {
     target: [remoteName, safeWord(branch) ?? "?"].filter((p) => p !== undefined).join("/"),
     words: 1 + args.positionals.length,
     fixed: 1,
-    args: {
-      positionals: ["push", ...args.positionals],
-      flags: args.flags,
-      certain: [true, ...args.certain],
-    },
+    args: summaryArgs,
   };
 }
 
@@ -673,41 +893,60 @@ function classifyGh(ctx: RuleContext): Hit | null {
   if (args.positionals[0] !== "api") return classifyByTable(ctx);
   const endpoint = args.positionals[1] ?? "";
   const fields = ["-f", "-F", "--field", "--raw-field", "--input"];
+  // `-XPUT`: the method attached to the flag
+  const attached = [...args.flags.keys()].map((f) => /^-X(.+)$/.exec(f)?.[1]).find((m) => m);
   const method = String(
-    args.flags.get("-X") ?? args.flags.get("--method") ?? (hasFlag(args, fields) ? "POST" : "GET")
+    args.flags.get("-X") ??
+      args.flags.get("--method") ??
+      attached ??
+      (hasFlag(args, fields) ? "POST" : "GET")
   ).toUpperCase();
   if (method === "GET") return null;
-  if (endpoint === "graphql" && !ctx.cmd.argv.some((w) => /\bmutation\b/.test(w))) return null;
-  const merge = /\/pulls\/\d+\/merge$/.test(endpoint);
-  return {
-    class: merge ? "push-merge-main" : "spend-outward",
-    kind: merge ? "gh-pr-merge" : "github-write",
+  const words = ctx.cmd.argv;
+  if (endpoint === "graphql" && !words.some((w) => /\bmutation\b/.test(w))) return null;
+
+  const hit = (cls: GateClass, kind: GateKind): Hit => ({
+    class: cls,
+    kind,
     effect: "write",
     target: joinTarget("gh api", safeWord(method), storable(args, 1)),
     words: 1,
     fixed: 1,
-  };
+  });
+  const merges =
+    /\/pulls\/\d+\/merge$|\/merges$/.test(endpoint) ||
+    (endpoint === "graphql" &&
+      words.some((w) => /\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b/.test(w)));
+  if (merges) return hit("push-merge-main", "gh-pr-merge");
+  // Moving or deleting the main branch through the refs API is a push to it
+  if (/\/git\/refs\/heads\/(?:main|master)$/.test(endpoint)) {
+    const forced = words.some((w) => /^force=true$/.test(w));
+    return hit("push-merge-main", forced ? "git-push-force-main" : "git-push-main");
+  }
+  return hit("spend-outward", "github-write");
 }
 
 function classifyAws(ctx: RuleContext): Hit | null {
   const { args, cmd } = ctx;
   const [service, operation = ""] = args.positionals;
-  if (service === undefined) return null;
+  if (service === undefined || args.positionals.slice(0, 3).includes("help")) return null;
   const profile = safeWord(args.flags.get("--profile")) ?? safeWord(cmd.env.AWS_PROFILE);
   const target = joinTarget(
-    storable(args, 0),
-    storable(args, 1),
+    commandWord(args, 0),
+    commandWord(args, 1),
     profile ? `@${profile}` : undefined
   );
   if (AWS_PURCHASE_OPERATION.test(operation)) {
-    return { class: "spend-outward", kind: "purchase", effect: "write", target };
+    return { class: "spend-outward", kind: "purchase", effect: "write", target, strict: 2 };
   }
   let read = AWS_LOCAL_SERVICES.includes(service) || AWS_READ_OPERATION.test(operation);
   if (service === "s3" && ["cp", "sync"].includes(operation)) {
-    read = !(args.positionals[3] ?? "").startsWith("s3://");
+    // The destination is the last path, whatever flags stand in front of the paths
+    const paths = args.positionals.slice(2);
+    read = paths.length >= 2 && !paths[paths.length - 1].startsWith("s3://");
   }
   if (hasFlag(args, ["--dryrun", "--dry-run", "--no-execute-changeset"])) read = true;
-  return { class: "cloud-prod", kind: "aws", effect: read ? "read" : "write", target };
+  return { class: "cloud-prod", kind: "aws", effect: read ? "read" : "write", target, strict: 2 };
 }
 
 /** Words in front of the first flag: the command group path of `az` and `gcloud` */
@@ -732,8 +971,9 @@ function classifyAz(ctx: RuleContext): Hit | null {
     class: "cloud-prod",
     kind: "az",
     effect: read ? "read" : "write",
-    target: joinTarget(...path.slice(0, 4).map((w) => safeWord(w))),
+    target: joinTarget(...path.slice(0, 4).map((w) => (isCommandWord(w) ? w : undefined))),
     words: Math.min(path.length, 4),
+    strict: 4,
   };
 }
 
@@ -753,10 +993,11 @@ function classifyGcloud(ctx: RuleContext): Hit | null {
     kind: "gcloud",
     effect: read ? "read" : "write",
     target: joinTarget(
-      ...path.slice(0, shown).map((w) => safeWord(w)),
+      ...path.slice(0, shown).map((w) => (isCommandWord(w) ? w : undefined)),
       project ? `@${project}` : undefined
     ),
     words: shown,
+    strict: shown,
   };
 }
 
@@ -770,8 +1011,9 @@ function classifyGsutil(ctx: RuleContext): Hit | null {
     class: "cloud-prod",
     kind: "gsutil",
     effect: read ? "read" : "write",
-    target: storable(ctx.args, 0),
+    target: commandWord(ctx.args, 0),
     words: 1,
+    strict: 1,
   };
 }
 
@@ -788,7 +1030,12 @@ function classifyKubectl(ctx: RuleContext): Hit | null {
     class: "cloud-prod",
     kind: "kubectl",
     effect: read ? "read" : "write",
-    target: joinTarget(storable(args, 0), storable(args, 1), context ? `@${context}` : undefined),
+    target: joinTarget(
+      commandWord(args, 0),
+      storable(args, 1),
+      context ? `@${context}` : undefined
+    ),
+    strict: 1,
   };
 }
 
@@ -871,7 +1118,7 @@ function classifyDatabase(ctx: RuleContext): Hit | null {
     class: "cloud-prod",
     kind: "prod-db",
     effect,
-    target: joinTarget(safeWord(cmd.program), databaseTarget(cmd, args) ?? "prod"),
+    target: joinTarget(programWord(cmd), databaseTarget(cmd, args) ?? "prod"),
     words: 0,
   };
 }
@@ -879,10 +1126,18 @@ function classifyDatabase(ctx: RuleContext): Hit | null {
 function classifyProdEnv(ctx: RuleContext): Hit | null {
   const { cmd, args } = ctx;
   if (PROD_ENV_EXEMPT.includes(cmd.program)) return null;
+  const script = cmd.interpreter !== undefined || cmd.argv[0].includes("/");
   const named =
     PROD_ENV_FLAGS.some((f) => PROD_VALUE.test(String(args.flags.get(f) ?? ""))) ||
     hasFlag(args, PROD_BARE_FLAGS) ||
-    PROD_ENV_NAMES.some((n) => PROD_VALUE.test(cmd.env[n] ?? ""));
+    PROD_ENV_NAMES.some((n) => PROD_VALUE.test(cmd.env[n] ?? "")) ||
+    // `-e prod`
+    (!SHORT_ENV_FLAG_EXEMPT.includes(cmd.program) &&
+      cmd.argv.some((w, i) => i > 0 && w === "-e" && PROD_VALUE.test(cmd.argv[i + 1] ?? ""))) ||
+    // A script run with NODE_ENV=production acts on production; a build tool only builds for it
+    (cmd.interpreter !== undefined && PROD_VALUE.test(cmd.env.NODE_ENV ?? "")) ||
+    // `./bin/rollback.sh prod`
+    (script && args.positionals.some((w) => /^prod(?:uction)?$/i.test(w)));
   if (!named) return null;
   const read =
     !hasFlag(args, WRITE_FLAGS) &&
@@ -891,15 +1146,19 @@ function classifyProdEnv(ctx: RuleContext): Hit | null {
     class: "cloud-prod",
     kind: "prod-env",
     effect: read ? "read" : "write",
-    target: joinTarget(
-      safeWord(cmd.program),
-      subcommandWord(args, 0),
-      subcommandWord(args, 1),
-      "@prod"
-    ),
+    target: joinTarget(programWord(cmd), subcommandWord(args, 0), subcommandWord(args, 1), "@prod"),
     words: 0,
   };
 }
+
+/** Inline code that loads a paid model SDK or names a provider's API host; a mere mention is not enough */
+const MODEL_SDK_USE = new RegExp(
+  [
+    "(?:^|[;\\n]\\s*)(?:import|from)\\s+(?:openai|anthropic|litellm|google\\.generativeai|google\\.genai|mistralai|cohere|groq)\\b",
+    "(?:require\\(|from\\s+|import\\s*\\(?)\\s*['\"](?:openai|@anthropic-ai/[\\w-]+|@google/generative-ai|@google/genai|groq-sdk|@mistralai/[\\w-]+|cohere-ai)['\"]",
+    "\\bapi\\.(?:openai|anthropic)\\.com\\b",
+  ].join("|")
+);
 
 function classifyPaidRun(ctx: RuleContext): Hit | null {
   const { cmd, args } = ctx;
@@ -921,23 +1180,38 @@ function classifyPaidRun(ctx: RuleContext): Hit | null {
   const offline = /^(?:sim|replay|mock|fake)$/.test(String(args.flags.get("--provider") ?? ""));
   if (runner && experiment && !offline && !hasFlag(args, ["--help"]))
     return hit("run-experiment", 1);
-  if (PROVIDER_KEY_ENV.some((n) => (cmd.env[n] ?? "") !== "")) return hit(safeWord(cmd.program));
-  if (cmd.inline !== undefined && /\b(?:openai|anthropic)\b/i.test(cmd.inline))
-    return hit(safeWord(cmd.program));
+  if (PROVIDER_KEY_ENV.some((n) => (cmd.env[n] ?? "") !== "")) return hit(programWord(cmd));
+  if (cmd.inline !== undefined && MODEL_SDK_USE.test(cmd.inline)) return hit(programWord(cmd));
   return null;
 }
 
+/** A script run by path or through an interpreter whose name says that it deploys or releases */
 function classifyDeployScript(ctx: RuleContext): Hit | null {
   const name = ctx.cmd.program;
   const script = ctx.cmd.interpreter !== undefined || ctx.cmd.argv[0].includes("/");
-  if (!script || !/^deploy(?:[._-][\w.-]*)?$|[._-]deploy(?:\.\w+)?$/i.test(name)) return null;
-  return {
-    class: "cloud-prod",
-    kind: "deploy",
-    effect: hasFlag(ctx.args, DRY_FLAGS) ? "read" : "write",
-    target: safeWord(name),
-    words: 0,
-  };
+  if (!script) return null;
+  const named = (verb: string): boolean =>
+    new RegExp(`^${verb}(?:[._-][\\w.-]*)?$|[._-]${verb}(?:\\.\\w+)?$`, "i").test(name);
+  const dry = hasFlag(ctx.args, DRY_FLAGS);
+  if (named("deploy")) {
+    return {
+      class: "cloud-prod",
+      kind: "deploy",
+      effect: dry ? "read" : "write",
+      target: safeWord(name),
+      words: 0,
+    };
+  }
+  if ((named("release") || named("publish")) && !dry) {
+    return {
+      class: "spend-outward",
+      kind: "publish",
+      effect: "write",
+      target: safeWord(name),
+      words: 0,
+    };
+  }
+  return null;
 }
 
 /**
@@ -974,6 +1248,7 @@ const PROGRAM_CLASSIFIERS: Record<string, (ctx: RuleContext) => Hit | null> = {
   gcloud: classifyGcloud,
   gsutil: classifyGsutil,
   kubectl: classifyKubectl,
+  oc: classifyKubectl,
   ...Object.fromEntries(HTTP_CLIENTS.map((p) => [p, classifyHttp])),
 };
 
@@ -1009,12 +1284,21 @@ function classifyBash(
   const results: GateClassification[] = [];
   const root = joinPath("/", call.cwd);
   let dir = root;
+  /** Branch a directory was left on by a checkout or switch earlier in the command; null = unknown */
+  const switched = new Map<string, string | null>();
   for (const cmd of parseShellCommands(command)) {
     if (TEXT_PROGRAMS.includes(cmd.program)) continue;
     if (cmd.program === "cd" || cmd.program === "pushd") {
       const to = cmd.argv[1];
+      // The root of the repository the session is in is on the same branch
+      if (to !== undefined && REPOSITORY_ROOT.test(to)) continue;
       dir = dir !== undefined && to !== undefined && to !== "-" ? joinPath(dir, to) : undefined;
       continue;
+    }
+    if (cmd.program === "git") {
+      const git = gitCommand(cmd, dir);
+      const branch = branchAfter(git.sub, git.rest);
+      if (branch !== undefined && git.dir !== undefined) switched.set(git.dir, branch);
     }
     const args = parseArgs(
       cmd.argv.slice(1),
@@ -1027,6 +1311,7 @@ function classifyBash(
       dir,
       branch: (at) => {
         if (at === undefined) return undefined;
+        if (switched.has(at)) return switched.get(at) ?? undefined;
         return at === root && call.gitBranch !== undefined
           ? call.gitBranch
           : options.resolveBranch?.(at);
@@ -1046,7 +1331,7 @@ function classifyBash(
         kind: hit.kind,
         effect: hit.effect,
         ...(target ? { target } : {}),
-        summary: summarize(cmd, hit.args ?? args, hit.words ?? 2, hit.fixed ?? 0),
+        summary: summarize(cmd, hit.args ?? args, hit.words ?? 2, hit.fixed ?? 0, hit.strict ?? 0),
       });
     }
   }
@@ -1076,8 +1361,10 @@ function classifyMcp(call: GateToolCall): GateClassification[] {
   const m = /^mcp__(.+?)__(.+)$/.exec(call.tool);
   if (!m) return [];
   const server = m[1];
-  const tool = m[2].replace(/([a-z0-9])([A-Z])/g, "$1_$2");
-  if (/draft/i.test(tool)) return [];
+  const tool = m[2].replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_");
+  // A tool that writes a draft sends nothing; one that sends a draft does
+  const sendsDraft = /(?:^|_)send_drafts?(?:_|$)|draft.*_send(?:_|$)/i.test(tool);
+  if (/draft/i.test(tool) && !sendsDraft) return [];
   const rule = MCP_RULES.find((r) => r.service.test(`${server}__${tool}`) && r.verb.test(tool));
   if (!rule) return [];
 
@@ -1086,6 +1373,22 @@ function classifyMcp(call: GateToolCall): GateClassification[] {
     unknown
   >;
   const name = redactText(call.tool, 100);
+  if (rule.branch) {
+    const branch = input.branch;
+    if (typeof branch === "string" && !MAIN_BRANCH.test(branch.replace(/^refs\/heads\//, "")))
+      return [];
+    const known =
+      typeof branch === "string" ? safeWord(branch.replace(/^refs\/heads\//, "")) : undefined;
+    return [
+      {
+        class: rule.class,
+        kind: rule.kind,
+        effect: "write",
+        ...(known ? { target: known } : {}),
+        summary: `${name}${known ? ` branch=${known}` : ""}`,
+      },
+    ];
+  }
   const length = textLength(input, [
     "text",
     "message",
@@ -1112,7 +1415,7 @@ function classifyMcp(call: GateToolCall): GateClassification[] {
   }
   return [
     {
-      class: "spend-outward",
+      class: rule.class,
       kind: rule.kind,
       effect: "write",
       ...(target ? { target } : {}),

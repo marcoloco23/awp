@@ -234,6 +234,8 @@ interface Wrapper {
   afterDashes?: boolean;
   /** The skipped positional names a cloud profile (`aws-vault exec <profile>`) */
   profile?: boolean;
+  /** The inner command is a package name that may carry a version (`npx vercel@latest`) */
+  pkg?: boolean;
 }
 
 /**
@@ -256,14 +258,15 @@ export const SHELL_WRAPPERS: Record<string, Wrapper[]> = {
   timeout: [{ valueFlags: ["-s", "-k", "--signal", "--kill-after"], skip: 1 }],
   gtimeout: [{ valueFlags: ["-s", "-k", "--signal", "--kill-after"], skip: 1 }],
   xargs: [{ valueFlags: ["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"] }],
-  npx: [{ valueFlags: ["-p", "--package"] }],
-  pnpx: [{ valueFlags: ["-p", "--package"] }],
-  bunx: [{ valueFlags: ["-p", "--package"] }],
-  uvx: [{ valueFlags: ["--from", "--with", "--python"] }],
-  pnpm: [{ sub: "exec" }, { sub: "dlx" }],
-  yarn: [{ sub: "exec" }, { sub: "dlx" }],
-  npm: [{ sub: "exec", valueFlags: ["-p", "--package", "-w", "--workspace"] }],
-  bun: [{ sub: "x" }],
+  watch: [{ valueFlags: ["-n", "--interval"] }],
+  npx: [{ valueFlags: ["-p", "--package"], pkg: true }],
+  pnpx: [{ valueFlags: ["-p", "--package"], pkg: true }],
+  bunx: [{ valueFlags: ["-p", "--package"], pkg: true }],
+  uvx: [{ valueFlags: ["--from", "--with", "--python"], pkg: true }],
+  pnpm: [{ sub: "exec" }, { sub: "dlx", pkg: true }],
+  yarn: [{ sub: "exec" }, { sub: "dlx", pkg: true }],
+  npm: [{ sub: "exec", valueFlags: ["-p", "--package", "-w", "--workspace"], pkg: true }],
+  bun: [{ sub: "x", pkg: true }],
   uv: [{ sub: "run", valueFlags: ["--with", "--python", "--project", "--env-file"] }],
   poetry: [{ sub: "run" }],
   pipenv: [{ sub: "run" }],
@@ -360,6 +363,8 @@ function resolve(
       }
       if (words[i] === "--") i++;
       words = words.slice(i);
+      if (wrapper.pkg && words.length > 0)
+        words[0] = words[0].replace(/^(@?[^@/]+(?:\/[^@/]+)?)@[^/]+$/, "$1");
       continue;
     }
 
