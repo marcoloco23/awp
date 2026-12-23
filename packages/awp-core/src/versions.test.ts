@@ -11,6 +11,8 @@ const read = (path: string) => readFileSync(new URL(path, repoRoot), "utf8");
 interface Manifest {
   name: string;
   version: string;
+  private?: boolean;
+  license?: string;
   [field: string]: unknown;
 }
 
@@ -43,6 +45,22 @@ describe("package versions", () => {
     for (const [name, range] of internal) {
       expect(`${name}@${range}`).toBe(`${name}@^${root.version}`);
     }
+  });
+});
+
+describe("license", () => {
+  const license = read("LICENSE");
+
+  it("is the Apache License 2.0", () => {
+    expect(license).toContain("Apache License\n                           Version 2.0, January 2004");
+    expect(root.license).toBe("Apache-2.0");
+  });
+
+  // npm packs a LICENSE only from the package's own directory
+  it.each(packages.filter((pkg) => !pkg.private))("$name ships the same LICENSE", (pkg) => {
+    const dir = pkg.name.replace("@agent-workspace/", "awp-");
+    expect(pkg.license).toBe("Apache-2.0");
+    expect(read(`packages/${dir}/LICENSE`)).toBe(license);
   });
 });
 

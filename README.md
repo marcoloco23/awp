@@ -45,4 +45,4 @@ Explore the [research index](docs/README.md#fleet-research) for peer influence, 
 
 ## License
 
-Apache-2.0
+Copyright AWP contributors. Licensed under the [Apache License 2.0](LICENSE).
