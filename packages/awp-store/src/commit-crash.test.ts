@@ -236,6 +236,34 @@ describe("a store session killed while it commits", () => {
     expect(await recordLeft()).toBe(true);
   });
 
+  it("drops a commit whose last event is in the log only with another seq", async () => {
+    const lines = (await readFile(store("events.jsonl"), "utf-8")).trimEnd().split("\n");
+    const { seq, eventHash } = JSON.parse(lines[lines.length - 1]) as EventRecord;
+    await plantRecord([{ in: "workspace", path: "artifacts/x.md", content: "x" }], {
+      lastEvent: { seq: seq + 1, eventHash },
+    });
+    await withWorkspaceStore(root, async () => undefined, {
+      mutate: true,
+      sections: ["approvals"],
+    });
+    await expect(access(join(root, "artifacts", "x.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await recordLeft()).toBe(false);
+  });
+
+  it("drops a commit whose last event line in the log is not intact", async () => {
+    await plantRecord([{ in: "workspace", path: "artifacts/x.md", content: "x" }]);
+    const log = (await readFile(store("events.jsonl"), "utf-8")).trimEnd().split("\n");
+    const last = JSON.parse(log[log.length - 1]) as EventRecord;
+    log[log.length - 1] = JSON.stringify({ ...last, payload: { n: 99 } });
+    await writeFile(store("events.jsonl"), log.join("\n") + "\n");
+    await withWorkspaceStore(root, async () => undefined, {
+      mutate: true,
+      sections: ["approvals"],
+    });
+    await expect(access(join(root, "artifacts", "x.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await recordLeft()).toBe(false);
+  });
+
   it("does not undo a later change once it finished a commit", async () => {
     const other = { ...pending, id: "approval:other" };
     await withWorkspaceStore(root, (s) => s.approvals.create(other), {
