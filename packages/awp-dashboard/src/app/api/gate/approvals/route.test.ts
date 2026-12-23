@@ -74,8 +74,12 @@ async function seed(records: ApprovalRecord[]) {
   );
 }
 
-const decide = (body: object) =>
-  POST(new Request("http://localhost/api/gate/approvals", { method: "POST", body: JSON.stringify(body) }));
+/** As the page's own fetch sends it */
+const SAME_ORIGIN = { host: "localhost:3000", origin: "http://localhost:3000", "content-type": "application/json" };
+
+const post = (body: string, headers: Record<string, string>) =>
+  POST(new Request("http://localhost:3000/api/gate/approvals", { method: "POST", headers, body }));
+const decide = (body: object) => post(JSON.stringify(body), SAME_ORIGIN);
 
 it("is empty in shadow mode", async () => {
   const res = await GET();
@@ -138,6 +142,26 @@ it("records a denial with its reason", async () => {
   const res = await decide({ approvalId: "approval:deny", status: "denied", reason: "  not on a Friday " });
   expect(res.status).toBe(200);
   expect((await res.json()).item).toMatchObject({ status: "denied", decisionNote: "not on a Friday" });
+});
+
+it.each<[string, Record<string, string>, string, number]>([
+  ["a foreign Origin", { ...SAME_ORIGIN, origin: "https://evil.example" }, "approved", 403],
+  ["a rebinding Host", { ...SAME_ORIGIN, host: "evil.example:3000", origin: "http://evil.example:3000" }, "approved", 403],
+  [
+    "a cross-site Sec-Fetch-Site",
+    { host: "localhost:3000", "sec-fetch-site": "cross-site", "content-type": "application/json" },
+    "denied",
+    403,
+  ],
+  ["a form content type", { ...SAME_ORIGIN, "content-type": "application/x-www-form-urlencoded" }, "approved", 415],
+])("refuses a decision with %s and writes nothing", async (_name, headers, status, code) => {
+  await seed([gateRecord("approval:guarded")]);
+  const body = JSON.stringify({ approvalId: "approval:guarded", status, reason: "from elsewhere" });
+  const res = await post(body, headers);
+  expect(res.status).toBe(code);
+  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:guarded", status: "pending" });
+  // The same decision from the page itself goes through
+  expect((await post(body, SAME_ORIGIN)).status).toBe(200);
 });
 
 it("shows a pending request past its expiry as expired", () => {
