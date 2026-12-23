@@ -3,13 +3,7 @@ import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
-import {
-  validateSlug,
-  slugToSwarmPath,
-  loadSwarm,
-  listSwarms,
-  ensureSwarmsDir,
-} from "./swarm.js";
+import { validateSlug, slugToSwarmPath, loadSwarm, listSwarms, ensureSwarmsDir } from "./swarm.js";
 import type { SwarmFrontmatter } from "@agent-workspace/core";
 
 async function makeWorkspace(): Promise<string> {
@@ -82,7 +76,7 @@ describe("loadSwarm + listSwarms", () => {
     await writeFile(join(root, "swarms", "broken.md"), "not yaml ---\n");
     await writeFile(
       join(root, "swarms", "note.md"),
-      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("\n# Note\n", { awp: "1.0.0", type: "other" })
     );
     const list = await listSwarms(root);
     expect(list).toHaveLength(1);

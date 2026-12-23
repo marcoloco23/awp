@@ -61,6 +61,7 @@ import {
   GATE_EVENTS,
   modeOf,
   pendingIndexFile,
+  TALLY_CALL,
   TALLY_FAIL_CLOSED,
   TALLY_FAIL_OPEN,
   type GateMode,
@@ -1844,9 +1845,10 @@ export function summarizeEnforcement(
         [TALLY_FAIL_OPEN, summary.failOpen],
         [TALLY_FAIL_CLOSED, summary.failClosed],
       ] as const) {
+        // Calls are counted once; a call with parts in two classes is in both classes' counts
+        if (line === `${prefix}${TALLY_CALL}`) into.total += n;
         if (!line.startsWith(`${prefix}:`)) continue;
         const cls = line.slice(prefix.length + 1);
-        into.total += n;
         into.byClass[cls] = (into.byClass[cls] ?? 0) + n;
       }
     }

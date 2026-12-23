@@ -20,11 +20,9 @@ export async function loadSwarm(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<SwarmFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.swarms.get(slug),
-    { sections: ["swarms"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.swarms.get(slug), {
+    sections: ["swarms"],
+  });
   if (!rec) {
     throw new Error(`Swarm "${slug}" not found`);
   }
@@ -41,11 +39,9 @@ export async function loadSwarm(
 export async function listSwarms(
   workspaceRoot: string
 ): Promise<WorkspaceFile<SwarmFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.swarms.list(),
-    { sections: ["swarms"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.swarms.list(), {
+    sections: ["swarms"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter,
     body: rec.body,

@@ -246,9 +246,11 @@ export async function gateEnforceMain(): Promise<never> {
     drop();
     if (!onTimeout) process.exit(0);
     // A call the gate had already refused to decide is counted where that was found
-    if (!onTimeout.counted)
-      for (const cls of onTimeout.classes)
-        tally(fleet, `${onTimeout.closed ? "!failclosed" : "!failopen"}:${cls}`);
+    if (!onTimeout.counted && onTimeout.classes.length > 0) {
+      const prefix = onTimeout.closed ? "!failclosed" : "!failopen";
+      tally(fleet, `${prefix}.call`);
+      for (const cls of onTimeout.classes) tally(fleet, `${prefix}:${cls}`);
+    }
     logGateLine(fleet, onTimeout.closed ? "fail-closed" : "fail-open", "the hook ran out of time");
     answer(
       onTimeout.closed

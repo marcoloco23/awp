@@ -35,11 +35,9 @@ export async function loadArtifact(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<ArtifactFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.artifacts.get(slug),
-    { sections: ["artifacts"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.artifacts.get(slug), {
+    sections: ["artifacts"],
+  });
   if (!rec) {
     throw new Error(`Artifact "${slug}" not found`);
   }
@@ -56,11 +54,9 @@ export async function loadArtifact(
 export async function listArtifacts(
   workspaceRoot: string
 ): Promise<WorkspaceFile<ArtifactFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.artifacts.list(),
-    { sections: ["artifacts"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.artifacts.list(), {
+    sections: ["artifacts"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter,
     body: rec.body,

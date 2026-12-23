@@ -57,7 +57,7 @@ describe("inspectWorkspace", () => {
         name: "test",
         created: new Date().toISOString(),
         agent: { did: "did:awp:test", identityFile: "IDENTITY.md" },
-      }),
+      })
     );
     for (const [filename, body] of Object.entries(extras)) {
       await writeFile(join(root, filename), body);

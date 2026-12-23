@@ -27,11 +27,9 @@ export async function loadContract(
   workspaceRoot: string,
   slug: string
 ): Promise<WorkspaceFile<DelegationContractFrontmatter>> {
-  const rec = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.contracts.get(slug),
-    { sections: ["contracts"] }
-  );
+  const rec = await withWorkspaceStore(workspaceRoot, (store) => store.contracts.get(slug), {
+    sections: ["contracts"],
+  });
   if (!rec) {
     throw new Error(`Contract "${slug}" not found`);
   }
@@ -48,11 +46,9 @@ export async function loadContract(
 export async function listContracts(
   workspaceRoot: string
 ): Promise<WorkspaceFile<DelegationContractFrontmatter>[]> {
-  const records = await withWorkspaceStore(
-    workspaceRoot,
-    (store) => store.contracts.list(),
-    { sections: ["contracts"] }
-  );
+  const records = await withWorkspaceStore(workspaceRoot, (store) => store.contracts.list(), {
+    sections: ["contracts"],
+  });
   return records.map((rec) => ({
     frontmatter: rec.frontmatter as unknown as DelegationContractFrontmatter,
     body: rec.body,

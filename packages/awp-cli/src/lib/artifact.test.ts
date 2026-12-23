@@ -3,7 +3,14 @@ import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
-import { validateSlug, idFromSlug, slugFromId, slugToPath, loadArtifact, listArtifacts } from "./artifact.js";
+import {
+  validateSlug,
+  idFromSlug,
+  slugFromId,
+  slugToPath,
+  loadArtifact,
+  listArtifacts,
+} from "./artifact.js";
 
 describe("artifact utilities", () => {
   describe("validateSlug", () => {
@@ -99,7 +106,7 @@ describe("loadArtifact + listArtifacts (against a tmpdir workspace)", () => {
     await writeFile(join(root, "artifacts", "b.md"), buildArtifact("b"));
     await writeFile(
       join(root, "artifacts", "note.md"),
-      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" }),
+      stringifyDocument("# Note\n", { awp: "1.0.0", type: "other" })
     );
     await writeFile(join(root, "artifacts", "broken.md"), "not valid yaml ---\n");
     const list = await listArtifacts(root);

@@ -98,6 +98,8 @@ export const GATE_EVENTS = {
 /** Tally lines of the enforcing gate (see `gate-fast.ts`) */
 export const TALLY_FAIL_OPEN = "!failopen";
 export const TALLY_FAIL_CLOSED = "!failclosed";
+/** Suffix of the counter of calls, next to the counters by class (`!failopen:<class>`) */
+export const TALLY_CALL = ".call";
 
 /** The `gate` section of the fleet policy, with defaults filled in */
 export interface GateSettings {
@@ -806,8 +808,25 @@ export function pushDestination(dir: string, remote: string): string {
 
 /** Count a fail-open or fail-closed where no lock is needed, so it shows even when the log cannot be written */
 export function tallyFailure(fleet: string, open: boolean, parts: GatePart[], now: Date): void {
-  for (const part of parts.filter((p) => p.mode === "enforce"))
-    tally(fleet, `${open ? TALLY_FAIL_OPEN : TALLY_FAIL_CLOSED}:${part.class}`, now);
+  tallyFailedCall(
+    fleet,
+    open,
+    parts.filter((p) => p.mode === "enforce").map((p) => p.class),
+    now
+  );
+}
+
+/** Count one call the gate could not decide: once in all, and once for each class it has a part in */
+export function tallyFailedCall(
+  fleet: string,
+  open: boolean,
+  classes: readonly string[],
+  now?: Date
+): void {
+  if (classes.length === 0) return;
+  const prefix = open ? TALLY_FAIL_OPEN : TALLY_FAIL_CLOSED;
+  tally(fleet, `${prefix}${TALLY_CALL}`, now);
+  for (const cls of new Set(classes)) tally(fleet, `${prefix}:${cls}`, now);
 }
 
 /** Id of the grant of a `once` approval: one per request */

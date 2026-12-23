@@ -804,12 +804,25 @@ describe("when the gate cannot decide", () => {
     const d = await decide(call(PUSH), T0, quick);
     expect(d).toMatchObject({ action: "pass", via: "fail-open" });
     expect(d.error).toContain("File lock timeout");
-    expect(Object.values(await readTally(fleet))[0]).toEqual({ "!failopen:push-merge-main": 1 });
+    expect(Object.values(await readTally(fleet))[0]).toEqual({
+      "!failopen.call": 1,
+      "!failopen:push-merge-main": 1,
+    });
     expect(await readFile(gatePaths(fleet).errorLog, "utf-8")).toContain(
       "fail-open: lock: File lock timeout"
     );
     const summary = summarizeEnforcement([], await readTally(fleet), new Date(0), new Date());
     expect(summary.failOpen).toMatchObject({ total: 1, byClass: { "push-merge-main": 1 } });
+  });
+
+  it("counts a call the gate could not decide once, however many risky parts it has", async () => {
+    await enforcePush({ onError: { "push-merge-main": "deny" } });
+    await holdLock();
+    const line = `${PUSH} && git push --force origin main && git push origin main --tags && git push origin main`;
+    for (let i = 0; i < 2; i++)
+      expect((await decide(call(line), T0, quick)).via).toBe("fail-closed");
+    const summary = summarizeEnforcement([], await readTally(fleet), new Date(0), new Date());
+    expect(summary.failClosed).toMatchObject({ total: 2, byClass: { "push-merge-main": 2 } });
   });
 
   it("stops the call when the lock is held and its class fails closed", async () => {
@@ -818,7 +831,10 @@ describe("when the gate cannot decide", () => {
     const d = await decide(call(PUSH), T0, quick);
     expect(d).toMatchObject({ action: "deny", via: "fail-closed" });
     expect(d.reason).toContain("could not decide this call (lock)");
-    expect(Object.values(await readTally(fleet))[0]).toEqual({ "!failclosed:push-merge-main": 1 });
+    expect(Object.values(await readTally(fleet))[0]).toEqual({
+      "!failclosed.call": 1,
+      "!failclosed:push-merge-main": 1,
+    });
   });
 
   it("denies tampering even when nothing can be read or written", async () => {
@@ -860,7 +876,10 @@ describe("when the gate cannot decide", () => {
         await damage();
         const open = await decide(call(command));
         expect(open).toMatchObject({ action: "pass", via: "fail-open" });
-        expect(Object.values(await readTally(fleet))[0]).toEqual({ [`!failopen:${cls}`]: 1 });
+        expect(Object.values(await readTally(fleet))[0]).toEqual({
+          "!failopen.call": 1,
+          [`!failopen:${cls}`]: 1,
+        });
       });
 
       it(`${cls}: fails closed on request when ${what}`, async () => {
@@ -870,7 +889,10 @@ describe("when the gate cannot decide", () => {
         const closed = await decide(call(command));
         expect(closed).toMatchObject({ action: "deny", via: "fail-closed" });
         expect(closed.reason).toContain(`(${cause})`);
-        expect(Object.values(await readTally(fleet))[0]).toEqual({ [`!failclosed:${cls}`]: 1 });
+        expect(Object.values(await readTally(fleet))[0]).toEqual({
+          "!failclosed.call": 1,
+          [`!failclosed:${cls}`]: 1,
+        });
       });
     }
   }
