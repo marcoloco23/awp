@@ -10,7 +10,9 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeF
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
+import { SqliteStore } from "@agent-workspace/store";
 import { executeToolCall } from "./tools.js";
+import { PolicyEngine } from "./policy-engine.js";
 
 let base: string;
 let ws: string;
@@ -108,6 +110,13 @@ const REFUSED: string[] = [
   "notes\\x.md",
   "C:\\escape.md",
   "notes/x\0.md",
+  // control characters and drive-letter forms
+  "notes/a\nb.md",
+  "notes/a\rb.md",
+  "notes/\tx.md",
+  "notes/x\u007f.md",
+  "C:/x.md",
+  "c:/notes/x.md",
   // symbolic links
   "out-link/x.md",
   "out-link/deep/x.md",
@@ -164,5 +173,49 @@ describe("agent document write path rule", () => {
 
   it("covers at least forty paths", () => {
     expect(REFUSED.length + ALLOWED.length).toBeGreaterThanOrEqual(40);
+  });
+});
+
+describe("constitution files reached through a symbolic link", () => {
+  beforeEach(async () => {
+    await mkdir(join(ws, "schedules"), { recursive: true });
+    await mkdir(join(ws, "organizations", "acme"), { recursive: true });
+    await symlink(ws, join(ws, "self"), "dir");
+    await symlink(join(ws, "schedules"), join(ws, "sched"), "dir");
+  });
+
+  const PATHS = [
+    "self/schedules/x.md",
+    "sched/x.md",
+    "self/organizations/acme/charter.md",
+    "self/SOUL.md",
+    "self/HEARTBEAT.md",
+  ];
+
+  for (const path of PATHS) {
+    it(`a worker cannot write ${path}, without or with a policy engine`, async () => {
+      const store = new SqliteStore({ path: ":memory:" });
+      await store.initialize();
+      const engine = new PolicyEngine({ store, mode: "enforced" });
+      try {
+        for (const context of [undefined, { policyEngine: engine, actorDid: "did:awp:agent" }]) {
+          const before = await snapshot(base);
+          const r = await executeToolCall(ws, "awp_document_write", { path, content: "x" }, context);
+          expect(r.isError, String(r.result)).toBe(true);
+          expect(String(r.result)).toMatch(/constitution/);
+          expect(await snapshot(base)).toEqual(before);
+        }
+      } finally {
+        await store.close();
+      }
+    });
+  }
+
+  it("the human owner's write through the link lands at the resolved path", async () => {
+    const r = await executeToolCall(ws, "awp_document_write", { path: "sched/x.md", content: "plan" }, owner);
+    expect(r.isError, String(r.result)).toBeFalsy();
+    expect(String(r.result)).toContain("schedules/x.md");
+    expect(await readFile(join(ws, "schedules", "x.md"), "utf-8")).toContain("plan");
+    expect((await lstat(join(ws, "sched"))).isSymbolicLink()).toBe(true);
   });
 });

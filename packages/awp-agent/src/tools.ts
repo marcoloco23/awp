@@ -277,16 +277,18 @@ export async function executeToolCall(
 ): Promise<ToolExecutionResult> {
   try {
     const targetPath = resolveTargetPath(name, args);
+    // Where a document write lands once symbolic links are resolved: the rules below
+    // apply to it as well as to the key as written
+    const writeKey = DOCUMENT_WRITE_TOOLS.has(name)
+      ? await assertAgentWritablePath(workspace, targetPath ?? String(args.path ?? args.key ?? ""))
+      : undefined;
+    const guardedPaths = [targetPath, writeKey].filter((p): p is string => Boolean(p));
 
     // Hard constitution guard even when no PolicyEngine instance was injected
-    if (
-      !context?.policyEngine &&
-      targetPath &&
-      isConstitutionPath(targetPath) &&
-      context?.principalType !== "human_owner"
-    ) {
+    const constitutionPath = guardedPaths.find((p) => isConstitutionPath(p));
+    if (!context?.policyEngine && constitutionPath && context?.principalType !== "human_owner") {
       return {
-        result: `Policy denied: worker agents have read-only access to immutable constitution file "${targetPath}"`,
+        result: `Policy denied: worker agents have read-only access to immutable constitution file "${constitutionPath}"`,
         isError: true,
       };
     }
@@ -323,6 +325,24 @@ export async function executeToolCall(
           result: `Message sent on channel "${String(args.channel ?? "general")}"`,
           policyDecision: msgDecision,
         };
+      }
+
+      // The resolved path is checked against the constitution before the call is authorized
+      if (writeKey && writeKey !== targetPath) {
+        const resolvedCheck = await context.policyEngine.evaluateConstitutionWrite({
+          actorDid,
+          targetPath: writeKey,
+          principalType: context.principalType,
+          orgId: context.orgSlug ? `org:${context.orgSlug}` : undefined,
+          rulePatchProposalId: context.rulePatchProposalId,
+        });
+        if (!resolvedCheck.allowed) {
+          return {
+            result: `Policy blocked tool "${name}" (${resolvedCheck.rule}): ${resolvedCheck.reason}`,
+            isError: true,
+            policyDecision: resolvedCheck,
+          };
+        }
       }
 
       policyDecision = await context.policyEngine.authorizeToolCall({
@@ -416,6 +436,7 @@ export async function executeToolCall(
           ...(await executeDocumentWrite(
             workspace,
             targetPath ?? String(args.path ?? args.key ?? ""),
+            writeKey ?? "",
             String(args.content ?? ""),
             (args.frontmatter as Record<string, unknown> | undefined) ?? undefined
           )),
@@ -458,19 +479,38 @@ async function lstatIfExists(path: string): Promise<Stats | undefined> {
   }
 }
 
+const DOCUMENT_WRITE_TOOLS = new Set([
+  "awp_document_write",
+  "awp_workspace_write",
+  "awp_identity_write",
+  "awp_soul_write",
+  "awp_heartbeat_write",
+  "awp_policy_write",
+]);
+
 /**
- * The one rule for where the agent's document tools may write, checked under the
- * workspace lock right before the write. The key must be a relative path of safe
- * segments (no `..`, no absolute path, no backslash, no NUL); no segment may start
- * with "." (no dotfile or dot-directory at any depth: `.env`, `.git/`, `.github/`,
- * `.awp/`, `.claude/`); the target must not be a symbolic link; and the deepest part
- * of the path that exists must resolve, symbolic links followed, to a place inside
- * the workspace that is not under a dot-directory either. There is no allowlist:
- * nothing the agent legitimately writes through these tools has a dot path.
+ * The one rule for where the agent's document tools may write, checked before the
+ * call is authorized and again under the workspace lock right before the write. The
+ * key must be a relative path of safe segments (no `..`, no absolute path, no
+ * backslash, no NUL or other control character, no drive letter such as `C:`); no
+ * segment may start with "." (no dotfile or dot-directory at any depth: `.env`,
+ * `.git/`, `.github/`, `.awp/`, `.claude/`); the target must not be a symbolic link;
+ * and the deepest part of the path that exists must resolve, symbolic links followed,
+ * to a place inside the workspace that is not under a dot-directory either. There is
+ * no allowlist: nothing the agent legitimately writes through these tools has a dot
+ * path. Returns the workspace-relative path the write lands at, symbolic links
+ * resolved; key-based rules (the constitution files) apply to it too.
  */
-async function assertAgentWritablePath(workspace: string, key: string): Promise<void> {
-  const refuse = (why: string) => new Error(`Refusing to write "${key}": ${why}`);
+async function assertAgentWritablePath(workspace: string, key: string): Promise<string> {
+  const refuse = (why: string) => new Error(`Refusing to write ${JSON.stringify(key)}: ${why}`);
   assertRelativeKey(key, "document path");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(key)) {
+    throw refuse("the path contains a control character.");
+  }
+  if (/^[A-Za-z]:/.test(key)) {
+    throw refuse("the path starts with a drive letter.");
+  }
   if (key.split("/").some((segment) => segment.startsWith("."))) {
     throw refuse("agents may not write dotfiles or into dot-directories.");
   }
@@ -494,10 +534,15 @@ async function assertAgentWritablePath(workspace: string, key: string): Promise<
   if (isAbsolute(resolved) || resolved.split(sep).some((segment) => segment.startsWith("."))) {
     throw refuse("a symbolic link leads outside the workspace or into a dot-directory.");
   }
+  const missing = relative(existing, target);
+  return [...resolved.split(sep), ...(missing ? missing.split(sep) : [])]
+    .filter((segment) => segment !== "")
+    .join("/");
 }
 
 async function executeDocumentWrite(
   workspace: string,
+  requestedKey: string,
   docKey: string,
   content: string,
   frontmatter?: Record<string, unknown>
@@ -509,7 +554,12 @@ async function executeDocumentWrite(
   await withWorkspaceStore(
     workspace,
     async (store) => {
-      await assertAgentWritablePath(workspace, docKey);
+      // The path was checked before the call was authorized; a link changed since is refused
+      if ((await assertAgentWritablePath(workspace, requestedKey)) !== docKey) {
+        throw new Error(
+          `Refusing to write ${JSON.stringify(requestedKey)}: a symbolic link on its path changed while the call ran.`
+        );
+      }
       const existing = await store.documents.get(docKey);
       await store.documents.upsert({
         key: docKey,
