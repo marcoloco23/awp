@@ -33,6 +33,8 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `@agent-workspace/agent/policy-engine` as an import path for the policy engine alone.
 - A `LICENSE` file (Apache-2.0) in the repository and in every published package, and READMEs for `@agent-workspace/store` and `@agent-workspace/sync`.
 - `resolveDependencies` and the `unresolved` field of `analyzeGraph` in `@agent-workspace/utils`.
+- A Gate section in the dashboard (`/gate`): how often the gate would have asked per day, activity by class and verdict, breakdowns by class, project, session and target with CSV and JSON export, a what-if panel for rules and grant lengths, the ledger's chain check and an approvals queue for enforce mode. It reads the fleet workspace (`AWP_FLEET_DIR`) and never writes the policy.
+- The dashboard listens on 127.0.0.1: `awp dashboard` runs the production server (building it when needed; `--dev` for `next dev`), and `--host <addr>` binds elsewhere with a warning and `AWP_DASHBOARD_EXPOSED=1`. It answers only to a loopback `Host` or one in `AWP_DASHBOARD_ALLOWED_HOSTS`, takes approve and deny only as JSON from its own pages (same `Origin`), and refuses requests past their expiry.
 
 ### Changed
 

@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
-import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
+import {
+  ApprovalExpiredError,
+  decideLiveApproval,
+  LedgerIncompleteError,
+  readLiveApprovals,
+} from "@/lib/governance";
+import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -32,8 +38,14 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  // Only the dashboard's own pages may decide (see request-guard.ts)
+  const refused = guardResponse(request);
+  if (refused) return refused;
   try {
-    const body = (await request.json()) as {
+    const parsed: unknown = await request.json().catch(() => undefined);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+      return NextResponse.json({ error: "The body must be a JSON object" }, { status: 400 });
+    const body = parsed as {
       approvalId?: string;
       status?: string;
       decisionBy?: string;
@@ -76,9 +88,11 @@ export async function POST(request: Request) {
       { error: err instanceof Error ? err.message : "Failed to record approval decision" },
       {
         status:
-          err instanceof ApprovalDecisionError
+          err instanceof LedgerIncompleteError
+            ? 503
+            : err instanceof ApprovalDecisionError
             ? 403
-            : err instanceof ApprovalAlreadyDecidedError
+            : err instanceof ApprovalAlreadyDecidedError || err instanceof ApprovalExpiredError
               ? 409
               : 500,
       }
