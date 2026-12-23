@@ -74,7 +74,10 @@ export function registerContractTools(server: McpServer): void {
         async (store) => {
           if (!(await store.contracts.get(slug))) {
             // New names must be schema slugs; existing (legacy) names stay writable.
-            const invalidSlug = invalidInput(() => assertSlug(slug, "contract slug"));
+            const invalidSlug = invalidInput(() => {
+              assertSlug(slug, "contract slug");
+              assertSlug(delegateSlug, "delegate slug");
+            });
             if (invalidSlug) return invalidSlug;
           }
           await store.contracts.upsert({
@@ -156,9 +159,10 @@ export function registerContractTools(server: McpServer): void {
 
           // A delegate profile that exists but cannot be read must not be mistaken for a
           // missing one: stop before the contract is marked evaluated and the signal is lost.
+          // Names that differ only in case are one file on a case-insensitive file system.
           const profilePath = `${REPUTATION_DIR}/${contract.frontmatter.delegateSlug}.md`;
           const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
-            (file) => file.path === profilePath
+            (file) => file.path.toLowerCase() === profilePath.toLowerCase()
           );
           if (unreadable) {
             return { error: new UnreadableFileError(unreadable.path, unreadable.reason).message };

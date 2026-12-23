@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, writeFile, rm, access, cp, mkdtemp, readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { stringifyDocument } from "@agent-workspace/utils";
 import { openSocietyStore } from "@agent-workspace/store";
@@ -414,6 +415,47 @@ describe("contract tools", () => {
     const ok = await call(handlers, "awp_contract_evaluate", { slug: "job", scores });
     expect(ok.isError).toBe(false);
     expect(ok.text).toContain("Evaluated contracts/job.md");
+  });
+
+  it("evaluate also fails when the unreadable profile differs from delegateSlug only in case", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    await call(handlers, "awp_contract_create", {
+      slug: "job",
+      delegate: "did:awp:bob",
+      delegateSlug: "bob",
+      description: "Job",
+    });
+    // A contract written before delegate slugs were checked
+    const path = join(WS, "contracts", "job.md");
+    await writeFile(path, (await readFile(path, "utf-8")).replace("delegateSlug: bob", "delegateSlug: Bob"));
+    await mkdir(join(WS, "reputation"), { recursive: true });
+    await writeFile(join(WS, "reputation", "bob.md"), '---\ntype: [unclosed\n---\n\nnotes\n');
+    const contractBefore = await readFile(path, "utf-8");
+
+    const ev = await call(handlers, "awp_contract_evaluate", {
+      slug: "job",
+      scores: { completeness: 0.9, accuracy: 0.9, clarity: 0.9, timeliness: 0.9 },
+    });
+    expect(ev.isError).toBe(true);
+    expect(ev.text).toMatch(/reputation\/bob\.md.*could not be read/);
+    expect(await readFile(path, "utf-8")).toBe(contractBefore);
+  });
+
+  it("create refuses a new delegateSlug that is not a valid slug", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    for (const delegateSlug of ["Bob", "../escape", "a/b", "x".repeat(101)]) {
+      const r = await call(handlers, "awp_contract_create", {
+        slug: "job",
+        delegate: "did:awp:bob",
+        delegateSlug,
+        description: "Job",
+      });
+      expect(r.isError, delegateSlug).toBe(true);
+      expect(r.text).toMatch(/delegate slug/);
+    }
+    expect(existsSync(join(WS, "contracts", "job.md"))).toBe(false);
   });
 });
 
