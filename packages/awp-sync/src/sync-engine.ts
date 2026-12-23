@@ -16,7 +16,7 @@ import { scanLocalArtifacts, pullArtifacts, pushArtifacts, buildFilter } from ".
 import { exportSignals, importSignals } from "./operations/signal-sync.js";
 import type { SyncResult, SyncDiffEntry, SyncOptions } from "./types.js";
 
-/** Diff entries skipped to protect a local file that could not be read. */
+/** Diff entries skipped to protect a file that could not be read or differs only by case. */
 function refusedEntries(diffEntries: SyncDiffEntry[]): { slug: string; reason: string }[] {
   return diffEntries.filter((e) => e.refused).map((e) => ({ slug: e.slug, reason: e.reason }));
 }
@@ -40,9 +40,10 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const filter = buildFilter(options);
+      // A push sees every remote name, as push() does
       const [localArtifacts, remoteArtifacts] = await Promise.all([
         scanLocalArtifacts(this.workspace),
-        transport.listArtifacts(filter),
+        transport.listArtifacts(direction === "push" ? undefined : filter),
       ]);
 
       // Apply slug filter to local artifacts too
@@ -143,9 +144,10 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const filter = buildFilter(options);
+      // Every remote name: one the filter leaves out can still be the file a push writes
       const [localArtifacts, remoteArtifacts] = await Promise.all([
         scanLocalArtifacts(this.workspace),
-        transport.listArtifacts(filter),
+        transport.listArtifacts(),
       ]);
 
       const slugPattern = filter?.slugPattern;
@@ -168,6 +170,7 @@ export class SyncEngine {
           updated: diffEntries.filter((e) => e.action === "push").map((e) => e.slug),
           conflicts: diffEntries.filter((e) => e.action === "conflict").map((e) => e.slug),
           skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+          refused: refusedEntries(diffEntries),
           signalsSynced: 0,
         };
       }
@@ -187,6 +190,7 @@ export class SyncEngine {
         updated: pushed,
         conflicts,
         skipped: diffEntries.filter((e) => e.action === "skip").map((e) => e.slug),
+        refused: refusedEntries(diffEntries),
         signalsSynced: 0,
       };
     } finally {

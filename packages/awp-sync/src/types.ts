@@ -82,6 +82,8 @@ export interface RemoteArtifactManifest {
   confidence?: number;
   tags?: string[];
   authors: string[];
+  /** Set when the remote file exists but could not be read: why. Such a file is never written. */
+  unreadable?: string;
 }
 
 /** Filter for listing artifacts */
@@ -128,7 +130,7 @@ export interface SyncDiffEntry {
   localVersion: number | null;
   remoteVersion: number;
   reason: string;
-  /** True for a skip that protects a local file which could not be read */
+  /** True for a skip that protects a file which could not be read or differs only by case */
   refused?: boolean;
 }
 
@@ -141,7 +143,10 @@ export interface SyncResult {
   updated: string[];
   conflicts: string[];
   skipped: string[];
-  /** Artifacts left alone because the local file exists but could not be read, with the reason */
+  /**
+   * Artifacts left alone, with the reason: the file it would write exists but could not
+   * be read, or its name differs only by case from a file on the other side
+   */
   refused?: { slug: string; reason: string }[];
   signalsSynced: number;
 }

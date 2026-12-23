@@ -5,11 +5,12 @@
  * case of syncing between workspaces on the same machine.
  */
 
-import { readFile, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { MANIFEST_PATH, ARTIFACTS_DIR, REPUTATION_DIR } from "@agent-workspace/core";
-import { atomicWriteFile, loadJsonFile, parseDocument } from "@agent-workspace/utils";
+import { atomicWriteFile, loadJsonFile } from "@agent-workspace/utils";
 import { withWorkspaceFileLock } from "../workspace-lock.js";
+import { readRecordFile, unreadableProfilesError, unreadableReason } from "../record-file.js";
 import type {
   SyncTransport,
   SyncRemote,
@@ -63,8 +64,7 @@ export class LocalFsTransport implements SyncTransport {
       }
 
       try {
-        const raw = await readFile(join(artifactsDir, file), "utf-8");
-        const { data } = parseDocument(raw);
+        const { data } = await readRecordFile(join(artifactsDir, file));
 
         // Apply tag filter
         if (filter?.tags && filter.tags.length > 0) {
@@ -85,8 +85,10 @@ export class LocalFsTransport implements SyncTransport {
           tags: data.tags as string[] | undefined,
           authors: (data.authors as string[]) || [],
         });
-      } catch {
-        // Skip unparseable files
+      } catch (err) {
+        // Listed whatever the other filters say, so that a push never takes the slug
+        // for a free one and writes over it
+        manifests.push({ slug, version: 0, lastModified: "", authors: [], unreadable: unreadableReason(err) });
       }
     }
 
@@ -97,8 +99,7 @@ export class LocalFsTransport implements SyncTransport {
     slug: string
   ): Promise<{ frontmatter: Record<string, unknown>; content: string; raw: string }> {
     const filePath = join(this.remotePath, ARTIFACTS_DIR, `${slug}.md`);
-    const raw = await readFile(filePath, "utf-8");
-    const { data, content } = parseDocument(raw);
+    const { data, content, raw } = await readRecordFile(filePath);
     return { frontmatter: data, content, raw };
   }
 
@@ -132,12 +133,12 @@ export class LocalFsTransport implements SyncTransport {
       };
     }
 
+    const unreadable: { path: string; reason: string }[] = [];
     for (const file of files) {
       if (!file.endsWith(".md")) continue;
 
       try {
-        const raw = await readFile(join(repDir, file), "utf-8");
-        const { data } = parseDocument(raw);
+        const { data } = await readRecordFile(join(repDir, file));
 
         const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
         const subjectDid = data.agentDid as string;
@@ -161,10 +162,11 @@ export class LocalFsTransport implements SyncTransport {
             });
           }
         }
-      } catch {
-        // Skip unparseable profiles
+      } catch (err) {
+        unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
       }
     }
+    if (unreadable.length > 0) throw unreadableProfilesError(this.remotePath, unreadable);
 
     return {
       sourceWorkspace: (manifest?.name as string) || "unknown",

@@ -5,7 +5,7 @@
  * signals from remote workspaces with deduplication.
  */
 
-import { lstat, readFile, readdir, mkdir } from "node:fs/promises";
+import { lstat, readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { REPUTATION_DIR, MANIFEST_PATH } from "@agent-workspace/core";
 import {
@@ -15,11 +15,11 @@ import {
   loadJsonFile,
   updateDimension,
   stripUndefined,
-  parseDocument,
   stringifyDocument,
 } from "@agent-workspace/utils";
 import type { ReputationDimension } from "@agent-workspace/core";
 import type { ExportedSignalBatch, ExportedSignal } from "../types.js";
+import { readRecordFile, unreadableProfilesError, unreadableReason } from "../record-file.js";
 
 /**
  * Export reputation signals from a workspace since a given timestamp.
@@ -49,12 +49,12 @@ export async function exportSignals(
     };
   }
 
+  const unreadable: { path: string; reason: string }[] = [];
   for (const file of files) {
     if (!file.endsWith(".md")) continue;
 
     try {
-      const raw = await readFile(join(repDir, file), "utf-8");
-      const { data } = parseDocument(raw);
+      const { data } = await readRecordFile(join(repDir, file));
 
       const profileSignals = (data.signals as Array<Record<string, unknown>>) || [];
       const subjectDid = data.agentDid as string;
@@ -78,10 +78,11 @@ export async function exportSignals(
           });
         }
       }
-    } catch {
-      // Skip unparseable profiles
+    } catch (err) {
+      unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
     }
   }
+  if (unreadable.length > 0) throw unreadableProfilesError(workspace, unreadable);
 
   return {
     sourceWorkspace: (manifest?.name as string) || "unknown",
@@ -125,13 +126,16 @@ async function importSignalsLocked(workspace: string, batch: ExportedSignalBatch
 
   for (const [subjectDid, signals] of bySubject) {
     // Find existing profile by scanning reputation dir for matching agentDid
-    const profilePath = await findProfileByDid(repDir, subjectDid);
+    const { path: profilePath, unreadable } = await findProfileByDid(repDir, subjectDid);
 
     if (profilePath) {
       // Update existing profile
       const imported = await updateExistingProfile(profilePath, signals);
       totalImported += imported;
     } else {
+      // A profile that could not be read may be this subject's: a second one would
+      // split its signals, so nothing is created until the file is fixed
+      if (unreadable.length > 0) throw unreadableProfilesError(workspace, unreadable);
       // Create new profile from first signal's subject info
       const firstSignal = signals[0];
       const slug = subjectDid.replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
@@ -161,29 +165,32 @@ async function entryExists(path: string): Promise<boolean> {
   }
 }
 
-/** Find a reputation profile file by agent DID */
-async function findProfileByDid(repDir: string, agentDid: string): Promise<string | null> {
+/** Find a reputation profile file by agent DID, and the profiles that could not be read */
+async function findProfileByDid(
+  repDir: string,
+  agentDid: string
+): Promise<{ path: string | null; unreadable: { path: string; reason: string }[] }> {
+  const unreadable: { path: string; reason: string }[] = [];
   let files: string[];
   try {
     files = await readdir(repDir);
   } catch {
-    return null;
+    return { path: null, unreadable };
   }
 
   for (const file of files) {
     if (!file.endsWith(".md")) continue;
     try {
-      const raw = await readFile(join(repDir, file), "utf-8");
-      const { data } = parseDocument(raw);
+      const { data } = await readRecordFile(join(repDir, file));
       if (data.agentDid === agentDid) {
-        return join(repDir, file);
+        return { path: join(repDir, file), unreadable };
       }
-    } catch {
-      continue;
+    } catch (err) {
+      unreadable.push({ path: `${REPUTATION_DIR}/${file}`, reason: unreadableReason(err) });
     }
   }
 
-  return null;
+  return { path: null, unreadable };
 }
 
 /** Update an existing reputation profile with new signals (deduplicated) */
@@ -194,8 +201,7 @@ async function updateExistingProfile(
   let imported = 0;
 
   await withFileLock(profilePath, async () => {
-    const raw = await readFile(profilePath, "utf-8");
-    const { data, content } = parseDocument(raw);
+    const { data, content } = await readRecordFile(profilePath);
 
     const existingSignals = (data.signals as Array<Record<string, unknown>>) || [];
     const existingKeys = new Set(

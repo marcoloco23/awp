@@ -160,11 +160,18 @@ export async function syncPushCommand(
     if (result.skipped.length > 0) {
       console.log(`  Skipped: ${result.skipped.join(", ")}`);
     }
+    for (const { slug, reason } of result.refused ?? []) {
+      console.log(`  Refused: ${slug} — ${reason}`);
+    }
 
-    if (result.updated.length === 0 && result.conflicts.length === 0) {
+    const refused = result.refused?.length ?? 0;
+    if (result.updated.length === 0 && result.conflicts.length === 0 && refused === 0) {
       console.log("Nothing to push.");
     } else if (!options.dryRun) {
       console.log(`\nPushed ${result.updated.length} artifact(s) to "${remote}".`);
+      if (refused > 0) {
+        console.log(`${refused} artifact(s) not pushed — fix, move or rename the file named above, then push again.`);
+      }
     }
   } catch (err) {
     console.error(`Error: ${(err as Error).message}`);

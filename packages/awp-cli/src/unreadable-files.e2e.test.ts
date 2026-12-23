@@ -321,6 +321,26 @@ describe("CLI — content is never dropped or replaced unseen", () => {
     }
   });
 
+  it("sync push refuses to write over an unreadable remote artifact and says so", async () => {
+    const remote = join(WS, "..", `${WS.split("/").pop()}-remote`);
+    await mkdir(remote, { recursive: true });
+    try {
+      await runCli(["init", "."], remote);
+      await writeFile(join(remote, "artifacts", "extra.md"), BROKEN);
+      await runCli(["artifact", "create", "extra", "-t", "Extra"], WS);
+      expect((await runCli(["sync", "remote", "add", "peer", remote, "--transport", "local-fs"], WS)).code).toBe(0);
+
+      const r = await runCli(["sync", "push", "peer"], WS);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toMatch(/Refused: extra — Remote artifacts\/extra\.md could not be read/);
+      expect(r.stdout).toContain("1 artifact(s) not pushed");
+      expect(r.stdout).not.toContain("Nothing to push");
+      expect(await readFile(join(remote, "artifacts/extra.md"), "utf-8")).toBe(BROKEN);
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+    }
+  });
+
   for (const [label, content] of [
     ["has no frontmatter", "# Identity\n\nHand-written.\n"],
     ["is empty", ""],
