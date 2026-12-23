@@ -435,6 +435,14 @@ export async function decideGateCall(
       : { action: "pass", via: "fail-open", parts, error };
   };
 
+  // Where a push goes is part of what is approved. Asked before the lock is
+  // taken: these are two git processes, and other sessions wait on the lock
+  for (const p of parts) {
+    if (p.mode !== "enforce" || p.class !== "push-merge-main") continue;
+    if (!p.kind.startsWith("git-push") || !p.target) continue;
+    p.dest = pushDestination(call.cwd, p.target.split("/")[0]);
+  }
+
   const budget = Math.max(
     1,
     Math.min(ENFORCE_LOCK_BUDGET_MS, (options.remaining?.() ?? Infinity) - 600)
@@ -506,12 +514,6 @@ export async function decideGateCall(
         if (need.length === 0)
           return finish({ action: "pass", via: "allow", parts }, enforcedEvents("allow"));
 
-        // Where a push goes is part of what is approved
-        for (const p of need) {
-          if (p.class !== "push-merge-main" || !p.kind.startsWith("git-push") || !p.target)
-            continue;
-          p.dest = pushDestination(call.cwd, p.target.split("/")[0]);
-        }
         // What the event log says is used up or taken back, whatever the files say
         const chain = readChainIndex(fleet, now);
 
