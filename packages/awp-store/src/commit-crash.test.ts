@@ -1,6 +1,16 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -243,6 +253,97 @@ describe("a store session killed while it commits", () => {
       });
       expect((await readdir(root)).sort()).toEqual([".awp"]);
       expect(await recordLeft()).toBe(true);
+    }
+  );
+});
+
+const artifact = (slug: string, body: string) => ({
+  slug,
+  frontmatter: {
+    awp: "0.4.0",
+    smp: "1.0",
+    type: "knowledge-artifact" as const,
+    id: `artifact:${slug}`,
+    title: slug,
+    authors: [],
+    version: 1,
+    created: "2026-01-01T00:00:00.000Z",
+    provenance: [],
+  },
+  body,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+});
+
+/** What every error about an interrupted commit has to say */
+const explainsRecord = /commit\.json[^]*next writing session[^]*move/;
+
+describe("a commit that cannot be finished", () => {
+  const unwritable = process.platform === "win32" || process.getuid?.() === 0;
+
+  it("explains the commit record when a file of it cannot be written", async () => {
+    await mkdir(join(root, "artifacts", "dir.md"), { recursive: true });
+    await plantRecord([{ in: "workspace", path: "artifacts/dir.md", content: "x" }]);
+    const err = await withWorkspaceStore(root, async () => undefined, {
+      mutate: true,
+      sections: ["approvals"],
+    }).catch((e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(Error);
+    expect(err?.message).toMatch(explainsRecord);
+    expect(err?.message).toContain("artifacts/dir.md");
+    expect(err?.cause).toBeInstanceOf(Error);
+    expect(await recordLeft()).toBe(true);
+  });
+
+  it.each([
+    ["a folder that became a symbolic link", "artifacts/evil.md", true],
+    ["a name too long for the file system", `artifacts/${"x".repeat(300)}.md`, false],
+  ])("explains the commit record for %s", async (_case, path, link) => {
+    const outside = await mkdtemp(join(tmpdir(), "awp-commit-outside-"));
+    try {
+      if (link) await symlink(outside, join(root, "artifacts"));
+      await plantRecord([{ in: "workspace", path, content: "x" }]);
+      await expect(
+        withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] })
+      ).rejects.toThrow(explainsRecord);
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(unwritable)(
+    "says the commit is recorded when one of its files fails after its events were logged",
+    async () => {
+      await withWorkspaceStore(root, (s) => s.artifacts.upsert(artifact("a", "\nfirst\n")), {
+        mutate: true,
+        sections: ["artifacts"],
+      });
+      await chmod(join(root, "artifacts"), 0o555);
+      try {
+        const err = await withWorkspaceStore(
+          root,
+          async (s) => {
+            await s.artifacts.upsert(artifact("a", "\nsecond\n"));
+            await s.events.append({
+              type: "ARTIFACT_UPDATED",
+              actorDid: "did:awp:test",
+              payload: {},
+            });
+          },
+          { mutate: true, sections: ["artifacts", "events"] }
+        ).catch((e: unknown) => e as Error);
+        expect(err?.message).toMatch(/artifacts\/a\.md[^]*commit\.json[^]*next writing session/);
+        expect((err?.cause as NodeJS.ErrnoException | undefined)?.code).toBe("EACCES");
+        expect(await readFile(store("events.jsonl"), "utf-8")).toContain("ARTIFACT_UPDATED");
+      } finally {
+        await chmod(join(root, "artifacts"), 0o755);
+      }
+      await withWorkspaceStore(root, async () => undefined, {
+        mutate: true,
+        sections: ["approvals"],
+      });
+      expect(await readFile(join(root, "artifacts", "a.md"), "utf-8")).toContain("second");
+      expect(await recordLeft()).toBe(false);
     }
   );
 });

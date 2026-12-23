@@ -1368,7 +1368,17 @@ export async function openMarkdownSession(
       await atomicWriteFile(recordPath, JSON.stringify(record) + "\n");
       await mkdir(dirname(logPath), { recursive: true });
       appendEventLines(logPath, tail?.lead ?? "", logged);
-      await applyCommit(files, deletes);
+      await applyCommit(
+        files,
+        deletes,
+        (path, err) =>
+          new Error(
+            `Could not write ${label(path)}: ${errorText(err)}. The commit's events are in the ` +
+              `event log, and the files it has left to write are recorded in ${label(recordPath)}: ` +
+              "the next writing session writes them once the cause is fixed.",
+            { cause: err }
+          )
+      );
       await unlink(recordPath);
     }
     return {
@@ -2017,22 +2027,52 @@ export function commitTarget(
   return joined;
 }
 
-/** Write the files of a commit, then delete the files it deletes */
-async function applyCommit(files: [string, string][], deletes: string[]): Promise<void> {
+/**
+ * Write the files of a commit, then delete the files it deletes. `failed` turns the
+ * error of a file that cannot be written into the one to throw.
+ */
+async function applyCommit(
+  files: [string, string][],
+  deletes: string[],
+  failed: (path: string, err: unknown) => unknown = (_path, err) => err
+): Promise<void> {
   for (const [path, content] of files) {
-    await atomicWriteFile(path, content);
+    try {
+      await atomicWriteFile(path, content);
+    } catch (err: unknown) {
+      throw failed(path, err);
+    }
   }
   for (const path of deletes) {
     await unlink(path).catch(() => {});
   }
 }
 
+/** The message of an error, whatever was thrown */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A commit record that a session cannot finish; no session writes until it is resolved */
+class InterruptedCommitError extends Error {
+  constructor(record: string, reason: string, cause?: unknown) {
+    super(
+      `Cannot finish the interrupted commit recorded in ${record}: ${reason}. ` +
+        "The record lists the files that a store session stopped after logging its events " +
+        "still had to write, and no session writes to the workspace until they are written. " +
+        "Fix the cause and the next writing session finishes the commit, or move the record " +
+        "away to give those writes up (the files then stay behind the event log).",
+      cause === undefined ? undefined : { cause }
+    );
+    this.name = "InterruptedCommitError";
+  }
+}
+
 /**
  * Finish or drop the commit of a session that was stopped in the middle of it (see
- * `CommitRecord`). Only files a session writes can be named in the record: a path
- * with a segment that starts with a dot is refused, except the manifest and the JSON
- * files in `.awp/store/`, and so is one that leaves its folder. The caller holds the
- * workspace store lock.
+ * `CommitRecord`). Only files a session writes can be named in the record (see
+ * `commitTarget`). Whatever goes wrong is reported as an `InterruptedCommitError`.
+ * The caller holds the workspace store lock.
  */
 async function finishInterruptedCommit(
   workspaceRoot: string,
@@ -2042,57 +2082,67 @@ async function finishInterruptedCommit(
 ): Promise<void> {
   const recordPath = commitRecordPath(workspaceRoot);
   if (!(await entryExists(recordPath))) return;
-  const raw = await readFile(recordPath, "utf-8");
-  const refuse = (reason: string): never => {
-    throw new Error(
-      `Cannot finish the interrupted commit recorded in ${label(recordPath)}: ${reason}. ` +
-        "Check the file, then move it away."
-    );
+  const refuse = (reason: string, cause?: unknown): never => {
+    throw new InterruptedCommitError(label(recordPath), reason, cause);
   };
-  let record: Partial<CommitRecord> | null = null;
   try {
-    record = JSON.parse(raw) as Partial<CommitRecord> | null;
-  } catch {
-    refuse("it is not JSON");
-  }
-  const lastEvent = record?.lastEvent;
-  if (
-    typeof lastEvent?.seq !== "number" ||
-    typeof lastEvent.eventHash !== "string" ||
-    !Array.isArray(record?.write) ||
-    !Array.isArray(record?.delete)
-  ) {
-    return refuse("it is not a commit record");
-  }
-  const target = (file: unknown): string => {
+    const raw = await readFile(recordPath, "utf-8");
+    let record: Partial<CommitRecord> | null = null;
     try {
-      return commitTarget(file, workspaceRoot, societiesDir);
-    } catch (err: unknown) {
-      return refuse((err as Error).message);
-    }
-  };
-  const files = record.write.map((file): [string, string] => {
-    if (typeof file?.content !== "string") refuse("an entry has no content");
-    return [target(file), file.content];
-  });
-  const deletes = record.delete.map(target);
-  for (const path of [...files.map(([p]) => p), ...deletes]) {
-    await assertWriteContained(path, roots, label(path));
-  }
-
-  // Finished when its events are in the log, dropped when they never got there
-  const log = await readFile(eventLogPath(workspaceRoot), "utf-8").catch(() => "");
-  const logged = log.split("\n").some((line) => {
-    if (!line.includes(lastEvent.eventHash)) return false;
-    try {
-      const event: unknown = JSON.parse(line);
-      return isIntactEvent(event) && event.seq === lastEvent.seq && event.eventHash === lastEvent.eventHash;
+      record = JSON.parse(raw) as Partial<CommitRecord> | null;
     } catch {
-      return false;
+      refuse("it is not JSON");
     }
-  });
-  if (logged) await applyCommit(files, deletes);
-  await unlink(recordPath);
+    const lastEvent = record?.lastEvent;
+    if (
+      typeof lastEvent?.seq !== "number" ||
+      typeof lastEvent.eventHash !== "string" ||
+      !Array.isArray(record?.write) ||
+      !Array.isArray(record?.delete)
+    ) {
+      return refuse("it is not a commit record");
+    }
+    const target = (file: unknown): string => {
+      try {
+        return commitTarget(file, workspaceRoot, societiesDir);
+      } catch (err: unknown) {
+        return refuse(errorText(err));
+      }
+    };
+    const files = record.write.map((file): [string, string] => {
+      if (typeof file?.content !== "string") refuse("an entry has no content");
+      return [target(file), file.content];
+    });
+    const deletes = record.delete.map(target);
+    for (const path of [...files.map(([p]) => p), ...deletes]) {
+      await assertWriteContained(path, roots, label(path));
+    }
+
+    // Finished when its events are in the log, dropped when they never got there
+    const log = await readFile(eventLogPath(workspaceRoot), "utf-8").catch(() => "");
+    const logged = log.split("\n").some((line) => {
+      if (!line.includes(lastEvent.eventHash)) return false;
+      try {
+        const event: unknown = JSON.parse(line);
+        return (
+          isIntactEvent(event) &&
+          event.seq === lastEvent.seq &&
+          event.eventHash === lastEvent.eventHash
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (logged) {
+      await applyCommit(files, deletes, (path, err) =>
+        refuse(`writing ${label(path)} failed: ${errorText(err)}`, err)
+      );
+    }
+    await unlink(recordPath);
+  } catch (err: unknown) {
+    if (err instanceof InterruptedCommitError) throw err;
+    refuse(errorText(err), err);
+  }
 }
 
 /** The path of a workspace's event log */
