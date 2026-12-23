@@ -79,6 +79,21 @@ describe("a planted path in society.json", () => {
     expect(await statusOf("s1")).toBe("paused");
   });
 
+  it("a planted path naming another society's folder writes neither that society nor its file", async () => {
+    await plant(join(root, "b"), society("b", { status: "paused" }));
+    const bBefore = await readFile(join(root, "b", "society.json"), "utf-8");
+    await plant(join(root, "a"), society("a", { path: join(root, "b") }));
+    const manager = new SocietyManager(root);
+    await manager.pauseSociety("a");
+    expect(await readFile(join(root, "b", "society.json"), "utf-8")).toBe(bBefore);
+    expect(await statusOf("a")).toBe("paused");
+
+    // updateSociety too: it writes <societies>/<id>/society.json, whatever `path` says
+    await manager.updateSociety(society("a", { path: join(root, "b"), status: "archived" }));
+    expect(await readFile(join(root, "b", "society.json"), "utf-8")).toBe(bBefore);
+    expect(await statusOf("a")).toBe("archived");
+  });
+
   it("refuses a society file that names another society", async () => {
     await plant(join(root, "other"), society("other"));
     await plant(join(root, "s1"), society("other"));

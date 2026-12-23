@@ -13,7 +13,7 @@ import type {
   ReputationProfileFrontmatter,
   WorkspaceManifest,
 } from "@agent-workspace/core";
-import { societyExportDir, withWorkspaceStore } from "@agent-workspace/store";
+import { withWorkspaceStore } from "@agent-workspace/store";
 import {
   assertPathSegment,
   safeWriteJson,
@@ -346,11 +346,12 @@ Initial reputation profile for experiment participant.
   }
 
   /**
-   * Update society config. Its `path` is honoured only inside the societies
-   * directory; otherwise the config is written to `<societies>/<id>`.
+   * Update society config. It is always written to `<societies>/<id>/society.json`:
+   * its `path` cannot redirect the write, not even to another society's folder.
    */
   async updateSociety(config: SocietyConfig): Promise<void> {
-    const configPath = join(societyExportDir(this.rootDir, config.id, config.path), "society.json");
+    assertPathSegment(config.id, "society id");
+    const configPath = join(this.rootDir, config.id, "society.json");
     await withFileLock(configPath, async () => {
       await safeWriteJson(configPath, config);
     });
