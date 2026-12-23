@@ -242,6 +242,18 @@ describe("install and uninstall cover the worktrees of the repository", () => {
     expect(existsSync(settingsOf(beta))).toBe(false);
     expect(existsSync(join(MAIN, ".git", "hooks", "post-checkout"))).toBe(false);
   });
+
+  it("uninstall leaves the gate's post-checkout alone once somebody changed it", async () => {
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const hook = join(MAIN, ".git", "hooks", "post-checkout");
+    const changed = (await readFile(hook, "utf-8")) + "echo checked out\n";
+    await writeFile(hook, changed);
+    const r = await gate(["uninstall", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`Left ${hook}`);
+    expect(await readFile(hook, "utf-8")).toBe(changed);
+    expect(existsSync(join(MAIN, ".git", "hooks", "awp-gate-worktree"))).toBe(false);
+  });
 });
 
 describe("worktrees created after the install", () => {
@@ -536,7 +548,11 @@ describe("review fixes: what install writes", () => {
     ];
     for (const [cwd, args] of cases) {
       await rm(join(cwd, ".claude"), { recursive: true, force: true });
-      expect(await run("sh", [script, ...args], { cwd, stdin: "" })).toMatchObject({ code: 0 });
+      // Nothing reaches the person running git either
+      expect(await run("sh", [script, ...args], { cwd, stdin: "" })).toMatchObject({
+        code: 0,
+        stderr: "",
+      });
       expect(existsSync(settingsOf(cwd)), `${cwd} ${args.join(" ")}`).toBe(false);
     }
     expect(await run("sh", [script, zeros, head, "1"], { cwd: linked, stdin: "" })).toMatchObject({
