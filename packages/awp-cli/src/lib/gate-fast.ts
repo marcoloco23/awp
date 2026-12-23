@@ -4,7 +4,16 @@
  * risky class costs one small append.
  */
 
-import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { MANIFEST_PATH } from "@agent-workspace/core";
@@ -18,6 +27,17 @@ const ERROR_LOG_MAX_BYTES = 256 * 1024;
 /** Tally lines that are not tool names */
 export const TALLY_DROPPED = "!dropped";
 export const TALLY_ERROR = "!error";
+/** `!lost:<cause>`: a risky part that was seen and could not be recorded */
+export const TALLY_LOST = "!lost";
+/** A call with more risky parts than are recorded for one call */
+export const TALLY_OVERFLOW = "!overflow";
+/** A cut-off last line of the event log was set aside */
+export const TALLY_REPAIRED = "!repaired";
+
+/** A name as it is stored: word characters, dots, colons and hyphens only, and capped */
+export function cleanName(value: string, max: number): string {
+  return value.replace(/[^\w.:-]/g, "_").slice(0, max);
+}
 
 /** The one fleet workspace of this machine: `AWP_FLEET_DIR`, or `~/.awp/fleet` */
 export function fleetDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -83,10 +103,10 @@ export function tally(fleet: string, name: string, at: Date = new Date()): boole
 }
 
 /**
- * Append one line to the gate's error log, redacted and capped, and count it.
- * The log is rotated once, so it holds at most twice its size limit. Never throws.
+ * Append one line to the gate's log, redacted and capped. The log is rotated
+ * once, so it holds at most twice its size limit. Never throws.
  */
-export function logGateError(
+export function logGateLine(
   fleet: string,
   where: string,
   err: unknown,
@@ -104,7 +124,43 @@ export function logGateError(
   } catch {
     // An unwritable workspace: nothing to do, and nothing to tell the session
   }
+}
+
+/** Log an error of the hook and count it. Never throws. */
+export function logGateError(
+  fleet: string,
+  where: string,
+  err: unknown,
+  at: Date = new Date()
+): void {
+  logGateLine(fleet, where, err, at);
   tally(fleet, TALLY_ERROR, at);
+}
+
+/**
+ * Remove the lock files and queue tickets of this process in the fleet
+ * workspace, synchronously: for a hook that has to exit while it holds or
+ * waits for a lock. Other processes would break such a lock once they see that
+ * its holder is gone; this spares them the wait. Never throws.
+ */
+export function releaseOwnLocksSync(fleet: string): void {
+  for (const lock of [join(fleet, ".awp", "store.sync.lock"), `${gatePaths(fleet).tally}.lock`]) {
+    try {
+      const holder = JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown };
+      if (holder.pid === process.pid) unlinkSync(lock);
+    } catch {
+      // No lock, or not ours to read
+    }
+    try {
+      const queue = `${lock}.queue`;
+      for (const ticket of readdirSync(queue)) {
+        if (ticket.split(".")[2] === String(process.pid)) unlinkSync(join(queue, ticket));
+      }
+      rmdirSync(queue); // Succeeds only when nobody else waits
+    } catch {
+      // No queue, or others are waiting in it
+    }
+  }
 }
 
 /** Branch and repository name of the git checkout that contains `dir`, read from its files */

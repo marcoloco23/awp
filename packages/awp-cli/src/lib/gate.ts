@@ -18,7 +18,15 @@ import {
 } from "@agent-workspace/store";
 import { atomicWriteFile, withFileLock, withStoreLock } from "@agent-workspace/utils";
 import { gatePolicyAction, type GateClassification } from "@agent-workspace/utils/gate";
-import { gatePaths, localDay, TALLY_DROPPED, TALLY_ERROR } from "./gate-fast.js";
+import {
+  gatePaths,
+  localDay,
+  TALLY_DROPPED,
+  TALLY_ERROR,
+  TALLY_LOST,
+  TALLY_OVERFLOW,
+  TALLY_REPAIRED,
+} from "./gate-fast.js";
 
 /** Event type of one recorded observation in the fleet workspace's event log */
 export const GATE_EVENT = "GATE_SHADOW_OBSERVED";
@@ -129,6 +137,24 @@ export interface GateCallContext {
 /** Payload of a `GATE_SHADOW_OBSERVED` event; the event's timestamp is the time of the call */
 export interface GateObservation extends GateCallContext, GateClassification, GateVerdict {
   policy: FleetPolicy["ref"];
+  /** On the last recorded part of a call: how many further risky parts it had */
+  moreParts?: number;
+}
+
+/** Why a risky part could not be recorded: the policy, the event log, or the workspace */
+export type GateLossCause = "policy" | "log" | "store";
+
+/** Run a step of recording; an error of it carries the cause as `gateCause` */
+async function step<T>(cause: GateLossCause, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("File lock timeout")) throw err;
+    const tagged = err instanceof Error ? err : new Error(String(err));
+    if ((tagged as { gateCause?: string }).gateCause === undefined)
+      Object.assign(tagged, { gateCause: cause });
+    throw tagged;
+  }
 }
 
 /** The principal an observation is evaluated and logged for */
@@ -142,15 +168,23 @@ export function gateActor(ctx: Pick<GateCallContext, "harness" | "sessionId">): 
  * appended at the end of the log file, so the cost of a call does not grow with
  * the log. Returns `dropped` when the workspace lock was not free within
  * `lockTimeoutMs`; nothing is written then. `onAppended` is called as soon as
- * the events are in the log.
+ * the events are in the log. A last line of the log that a crash cut off is
+ * set aside (`onRepair`). An error carries its cause as `gateCause`.
  */
 export async function recordObservations(
   fleet: string,
   ctx: GateCallContext,
   found: readonly GateClassification[],
-  options: { lockTimeoutMs: number; now?: Date; onAppended?: () => void }
+  options: {
+    lockTimeoutMs: number;
+    now?: Date;
+    /** Risky parts of the call beyond `found`, noted on the last event */
+    moreParts?: number;
+    onAppended?: () => void;
+    onRepair?: (savedTo: string) => void;
+  }
 ): Promise<"recorded" | "dropped"> {
-  const { policy, ref } = await loadFleetPolicy(fleet);
+  const { policy, ref } = await step("policy", () => loadFleetPolicy(fleet));
   const actorDid = gateActor(ctx);
   const timestamp = (options.now ?? new Date()).toISOString();
   try {
@@ -158,18 +192,32 @@ export async function recordObservations(
       fleet,
       async () => {
         // The verdicts come from a session that is not written back (see evaluateGate)
-        const verdicts = await withWorkspaceStore(
-          fleet,
-          (store) => evaluateGate(store, policy, actorDid, ctx.tool, found),
-          // The fleet workspace is its own files, whatever store the session's project uses
-          { sections: ["orgs", "agents"], ignoreEnvStore: true }
+        const verdicts = await step("store", () =>
+          withWorkspaceStore(
+            fleet,
+            (store) => step("policy", () => evaluateGate(store, policy, actorDid, ctx.tool, found)),
+            // The fleet workspace is its own files, whatever store the session's project uses
+            { sections: ["orgs", "agents"], ignoreEnvStore: true }
+          )
         );
-        await appendWorkspaceEvents(
-          fleet,
-          found.map((c, i) => {
-            const payload: GateObservation = { ...ctx, ...c, ...verdicts[i], policy: ref };
-            return { type: GATE_EVENT, actorDid, timestamp, payload: { ...payload } };
-          })
+        await step("log", () =>
+          appendWorkspaceEvents(
+            fleet,
+            found.map((c, i) => {
+              const payload: GateObservation = {
+                ...ctx,
+                ...c,
+                ...verdicts[i],
+                policy: ref,
+                ...(options.moreParts && i === found.length - 1
+                  ? { moreParts: options.moreParts }
+                  : {}),
+              };
+              return { type: GATE_EVENT, actorDid, timestamp, payload: { ...payload } };
+            }),
+            undefined,
+            { repairTornTail: true, onRepair: options.onRepair }
+          )
         );
         // Runs before any timer can: from here on the call counts as recorded
         options.onAppended?.();
@@ -183,12 +231,53 @@ export async function recordObservations(
   return "recorded";
 }
 
-/** Read the observations of the fleet workspace, oldest first */
-export async function readObservations(fleet: string): Promise<EventRecord[]> {
-  return withWorkspaceStore(fleet, (store) => store.events.list({ type: GATE_EVENT }), {
-    sections: ["events"],
-    ignoreEnvStore: true,
-  });
+/** The observations of the fleet workspace as read from its event log */
+export interface GateLedger {
+  /** Oldest first */
+  events: EventRecord[];
+  /** The last line of the log is cut off and was skipped; the next recorded call sets it aside */
+  tornLastLine: boolean;
+}
+
+/**
+ * Read the observations of the fleet workspace from its event log. A last line
+ * that is cut off is skipped and reported. Throws when any other line cannot be
+ * read: the log is damaged, and a report from it would be wrong.
+ */
+export async function readObservations(fleet: string): Promise<GateLedger> {
+  const file = join(fleet, ".awp", "store", "events.jsonl");
+  let text: string;
+  try {
+    text = await readFile(file, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT")
+      return { events: [], tornLastLine: false };
+    throw err;
+  }
+  const lines = text.split("\n");
+  const events: EventRecord[] = [];
+  let tornLastLine = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") continue;
+    let event: EventRecord | null = null;
+    try {
+      event = JSON.parse(lines[i]) as EventRecord | null;
+    } catch {
+      // Handled below
+    }
+    if (event === null || typeof event !== "object" || typeof event.timestamp !== "string") {
+      if (i === lines.length - 1) {
+        tornLastLine = true;
+        break;
+      }
+      throw new Error(
+        `Cannot read the event log ${file}: line ${i + 1} is not an event. The log is damaged; nothing was changed.`
+      );
+    }
+    if (event.type === GATE_EVENT && event.payload !== null && typeof event.payload === "object")
+      events.push(event);
+  }
+  return { events, tornLastLine };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -224,9 +313,14 @@ async function tallyLogDays(fleet: string): Promise<string[]> {
 /**
  * Fold the tally logs of past days into `gate/tally.json` and delete them, and
  * forget days older than `TALLY_KEEP_DAYS`. The hook runs this once a day, so
- * the tally stays one small log per day plus one small file.
+ * the tally stays one small log per day plus one small file. Waits at most
+ * `lock.timeout` ms for the lock of the tally file, then throws.
  */
-export async function foldTally(fleet: string, now: Date = new Date()): Promise<void> {
+export async function foldTally(
+  fleet: string,
+  now: Date = new Date(),
+  lock: { timeout?: number } = {}
+): Promise<void> {
   const paths = gatePaths(fleet);
   const today = localDay(now);
   await withFileLock(
@@ -245,7 +339,7 @@ export async function foldTally(fleet: string, now: Date = new Date()): Promise<
       for (const day of past)
         await unlink(join(paths.tallyDir, `${day}.log`)).catch(() => undefined);
     },
-    { timeout: 2000 }
+    { timeout: lock.timeout ?? 2000 }
   );
 }
 
@@ -265,16 +359,18 @@ export async function readTally(fleet: string): Promise<Tally> {
 // Report
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Parse `--since`: `7d`, `36h`, `90m`, or a date or time */
+/** Parse `--since`: `1w`, `7d`, `36h`, `90m`, or a date or time */
 export function parseSince(value: string, now: Date = new Date()): Date {
-  const span = /^(\d+)\s*([dhm])$/.exec(value.trim());
+  const span = /^(\d+)\s*([wdhm])$/.exec(value.trim());
   if (span) {
-    const unit = { d: 86_400_000, h: 3_600_000, m: 60_000 }[span[2] as "d" | "h" | "m"];
+    const unit = { w: 604_800_000, d: 86_400_000, h: 3_600_000, m: 60_000 }[
+      span[2] as "w" | "d" | "h" | "m"
+    ];
     return new Date(now.getTime() - Number(span[1]) * unit);
   }
   const at = new Date(value);
   if (Number.isNaN(at.getTime()))
-    throw new Error(`Cannot read --since "${value}": use 7d, 36h, 90m or a date`);
+    throw new Error(`Cannot read --since "${value}": use 1w, 7d, 36h, 90m or a date`);
   return at;
 }
 
@@ -292,23 +388,50 @@ export interface GateReportGroup {
   sessions: number;
 }
 
+export interface GateReportDay {
+  day: string;
+  /** Risky parts recorded */
+  observations: number;
+  /** Risky tool calls: a call with several risky parts counts once */
+  calls: number;
+  /** Risky parts the engine would have paused for a person */
+  askParts: number;
+  /** Tool calls with at least one such part */
+  askCalls: number;
+}
+
 export interface GateReport {
   since: string;
   until: string;
-  /** Length of the reported period in days, at least 1 */
+  /** Length of the reported period in days: from `since`, or from the first observation if that is later */
   days: number;
+  /** False when the period is shorter than a day: there is no rate per day then */
+  fullDay: boolean;
+  /** Risky parts recorded */
   observations: number;
-  /** Observations the engine would have paused for a person */
-  asks: number;
-  /** `asks / days`: how often the gate would have asked per day */
-  asksPerDay: number;
+  /** Risky tool calls: a call with several risky parts counts once */
+  calls: number;
+  /** Risky parts the engine would have paused for a person */
+  askParts: number;
+  /** Tool calls the engine would have paused for a person */
+  askCalls: number;
+  /** `askCalls / days`: how often the gate would have asked per day; null without a full day of data */
+  asksPerDay: number | null;
+  /** `askParts / days`; null without a full day of data */
+  askPartsPerDay: number | null;
   sessions: number;
-  byDay: { day: string; observations: number; asks: number }[];
+  byDay: GateReportDay[];
   groups: GateReportGroup[];
   /** Calls in no risky class, per tool */
   otherCalls: { total: number; byTool: Record<string, number> };
-  /** Risky calls not recorded because the workspace lock was busy or the hook ran out of time */
+  /** Risky parts not recorded because the workspace lock was busy or the hook ran out of time */
   dropped: number;
+  /** Risky parts not recorded because of an error, by cause: `policy`, `log`, `store`, `error` */
+  lost: { total: number; byCause: Record<string, number> };
+  /** Calls with more risky parts than are recorded for one call */
+  overflowCalls: number;
+  /** Times a cut-off last line of the event log was set aside */
+  logRepairs: number;
   /** Hook errors (see `gate/hook.log`) */
   errors: number;
 }
@@ -319,7 +442,8 @@ const str = (value: unknown, fallback = "?"): string =>
 /**
  * Summarise the observations since `since`. The period starts at `since`, or at
  * the first observation if that is later, so a week-long window over two days
- * of data does not understate the rate.
+ * of data does not understate the rate. A tool call is identified by session
+ * and tool call id; a part without an id is a call of its own.
  */
 export function buildGateReport(
   events: readonly EventRecord[],
@@ -332,19 +456,20 @@ export function buildGateReport(
     return at >= since.getTime() && at <= now.getTime();
   });
   const first = inWindow.length > 0 ? Date.parse(inWindow[0].timestamp) : now.getTime();
-  const days = Math.max(
-    1,
-    (now.getTime() - Math.max(since.getTime(), Math.min(first, now.getTime()))) / 86_400_000
-  );
+  const days =
+    (now.getTime() - Math.max(since.getTime(), Math.min(first, now.getTime()))) / 86_400_000;
+  const fullDay = days >= 1;
 
   const groups = new Map<
     string,
     GateReportGroup & { targets: Map<string, number>; sessionIds: Set<string> }
   >();
-  const byDay = new Map<string, { day: string; observations: number; asks: number }>();
+  const byDay = new Map<string, GateReportDay & { seen: Set<string>; asked: Set<string> }>();
   const sessions = new Set<string>();
-  let asks = 0;
-  for (const event of inWindow) {
+  const calls = new Set<string>();
+  const askCalls = new Set<string>();
+  let askParts = 0;
+  for (const [index, event] of inWindow.entries()) {
     const p = event.payload;
     const project = str(p.repo, str(p.projectDir));
     const key = [p.class, p.kind, p.effect, project].join("\u0000");
@@ -372,39 +497,73 @@ export function buildGateReport(
     group.sessionIds.add(str(p.sessionId));
     sessions.add(str(p.sessionId));
 
+    const call =
+      typeof p.toolUseId === "string" && p.toolUseId !== ""
+        ? `${str(p.sessionId)}\u0000${p.toolUseId}`
+        : `\u0000${index}`;
     const day = localDay(new Date(event.timestamp));
-    const entry = byDay.get(day) ?? { day, observations: 0, asks: 0 };
-    entry.observations++;
-    if (verdict === "require_approval") {
-      entry.asks++;
-      asks++;
+    let entry = byDay.get(day);
+    if (!entry) {
+      entry = {
+        day,
+        observations: 0,
+        calls: 0,
+        askParts: 0,
+        askCalls: 0,
+        seen: new Set(),
+        asked: new Set(),
+      };
+      byDay.set(day, entry);
     }
-    byDay.set(day, entry);
+    entry.observations++;
+    entry.seen.add(call);
+    calls.add(call);
+    if (verdict === "require_approval") {
+      entry.askParts++;
+      entry.asked.add(call);
+      askParts++;
+      askCalls.add(call);
+    }
   }
 
   const byTool: Record<string, number> = {};
+  const lostByCause: Record<string, number> = {};
   let dropped = 0;
   let errors = 0;
+  let overflowCalls = 0;
+  let logRepairs = 0;
   const sinceDay = localDay(since);
   const untilDay = localDay(now);
   for (const [day, counts] of Object.entries(tallyDays)) {
     if (day < sinceDay || day > untilDay) continue;
     for (const [name, n] of Object.entries(counts)) {
-      if (name.startsWith(TALLY_DROPPED)) dropped += n;
-      else if (name === TALLY_ERROR) errors += n;
-      else byTool[name] = (byTool[name] ?? 0) + n;
+      if (name.startsWith(`${TALLY_DROPPED}:`) || name === TALLY_DROPPED) dropped += n;
+      else if (name.startsWith(`${TALLY_LOST}:`)) {
+        const cause = name.slice(TALLY_LOST.length + 1);
+        lostByCause[cause] = (lostByCause[cause] ?? 0) + n;
+      } else if (name === TALLY_ERROR) errors += n;
+      else if (name === TALLY_OVERFLOW) overflowCalls += n;
+      else if (name === TALLY_REPAIRED) logRepairs += n;
+      else if (!name.startsWith("!")) byTool[name] = (byTool[name] ?? 0) + n;
     }
   }
 
+  const perDay = (n: number): number | null => (fullDay ? Math.round((n / days) * 10) / 10 : null);
   return {
     since: since.toISOString(),
     until: now.toISOString(),
     days: Math.round(days * 100) / 100,
+    fullDay,
     observations: inWindow.length,
-    asks,
-    asksPerDay: Math.round((asks / days) * 10) / 10,
+    calls: calls.size,
+    askParts,
+    askCalls: askCalls.size,
+    asksPerDay: perDay(askCalls.size),
+    askPartsPerDay: perDay(askParts),
     sessions: sessions.size,
-    byDay: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
+    byDay: [...byDay.values()]
+      .map(({ seen, asked, ...d }) => ({ ...d, calls: seen.size, askCalls: asked.size }))
+      .sort((a, b) => a.day.localeCompare(b.day)),
     groups: [...groups.values()]
       .map(({ targets, sessionIds, ...group }) => ({
         ...group,
@@ -421,6 +580,9 @@ export function buildGateReport(
       ),
     otherCalls: { total: Object.values(byTool).reduce((a, b) => a + b, 0), byTool },
     dropped,
+    lost: { total: Object.values(lostByCause).reduce((a, b) => a + b, 0), byCause: lostByCause },
+    overflowCalls,
+    logRepairs,
     errors,
   };
 }
@@ -437,7 +599,11 @@ const shellQuote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
 /**
  * The hook handler for a project's `.claude/settings.local.json`. The command
  * names the node binary and the hook entry by absolute path, in shell form.
- * With `async` Claude Code starts the hook and does not wait for it.
+ * It runs the entry only when both files are there, hides everything the
+ * entry prints and always ends with exit code 0: after a clean, a branch
+ * switch without a build or a change of the node version, the session must not
+ * see a failing hook on every tool call. With `async` Claude Code starts the
+ * hook and does not wait for it.
  */
 export function gateHookHandler(
   node: string,
@@ -446,7 +612,7 @@ export function gateHookHandler(
 ): Record<string, unknown> {
   return {
     type: "command",
-    command: `${shellQuote(node)} ${shellQuote(entry)} ${GATE_HOOK_MARK}`,
+    command: `[ -x ${shellQuote(node)} ] && [ -f ${shellQuote(entry)} ] && ${shellQuote(node)} ${shellQuote(entry)} >/dev/null 2>&1 || : ${GATE_HOOK_MARK}`,
     timeout: 5,
     ...(options.sync ? {} : { async: true }),
   };
@@ -471,6 +637,44 @@ function preToolUseGroups(settings: unknown): unknown[] {
   if (groups === undefined) return [];
   if (!Array.isArray(groups)) throw new Error('"hooks.PreToolUse" is not a list');
   return groups;
+}
+
+/** The node binary and the hook entry that the gate's handler in the settings runs */
+export function gateHookTarget(settings: unknown): { node: string; entry: string } | undefined {
+  let groups: unknown[];
+  try {
+    groups = preToolUseGroups(settings);
+  } catch {
+    return undefined;
+  }
+  for (const group of groups) {
+    if (!isObject(group) || !Array.isArray(group.hooks)) continue;
+    const handler = group.hooks.find(isGateHandler) as Json | undefined;
+    if (!handler) continue;
+    // The first two quoted words, in both the guarded and the older form of the command
+    const words = [...String(handler.command).matchAll(/'((?:[^']|'\\'')*)'/g)].map((m) =>
+      m[1].replace(/'\\''/g, "'")
+    );
+    if (words.length >= 2) return { node: words[0], entry: words[1] };
+  }
+  return undefined;
+}
+
+/**
+ * The text of a settings file for `value`, in the style of the text it
+ * replaces: its indentation and whether it ends with a line end. Throws when
+ * that text holds a whole number too large to be kept exactly, because writing
+ * the file back would change it.
+ */
+export function settingsText(value: unknown, previous: string | undefined): string {
+  if (previous === undefined) return JSON.stringify(value, null, 2) + "\n";
+  for (const token of previous.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    const text = token[0];
+    if (/^-?\d+$/.test(text) && !Number.isSafeInteger(Number(text)))
+      throw new Error(`the number ${text} is too large to be written back exactly`);
+  }
+  const indent = /^[{[]\r?\n([ \t]+)\S/.exec(previous.trimStart())?.[1] ?? 2;
+  return JSON.stringify(value, null, indent) + (/\n\s*$/.test(previous) ? "\n" : "");
 }
 
 /** True when the settings contain the gate's handler */

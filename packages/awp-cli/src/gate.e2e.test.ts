@@ -1,11 +1,25 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { verifyEventChain, withWorkspaceStore, type EventRecord } from "@agent-workspace/store";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { CLI_PATH, runCli, type CliResult } from "./helpers/cli.js";
+import { gateHookHandler } from "./lib/gate.js";
+import { localDay } from "./lib/gate-fast.js";
 
 /**
  * The shadow gate through the built CLI: `awp gate ...` and the hook entry
@@ -89,6 +103,8 @@ async function events(): Promise<EventRecord[]> {
     .filter(Boolean)
     .map((line) => JSON.parse(line) as EventRecord);
 }
+
+const today = (): string => localDay(new Date());
 
 async function status(): Promise<Record<string, unknown>> {
   const r = await gate(["status", "--json"]);
@@ -182,7 +198,7 @@ describe("awp gate install and uninstall", () => {
     expect(settings.hooks.PreToolUse[0].matcher).toBe("*");
     expect(settings.hooks.PreToolUse[0].hooks[0]).toEqual({
       type: "command",
-      command: `'${process.execPath}' '${HOOK_PATH}' # awp-shadow-gate`,
+      command: `[ -x '${process.execPath}' ] && [ -f '${HOOK_PATH}' ] && '${process.execPath}' '${HOOK_PATH}' >/dev/null 2>&1 || : # awp-shadow-gate`,
       timeout: 5,
       async: true,
     });
@@ -241,6 +257,142 @@ describe("awp gate install and uninstall", () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("is not a directory");
   });
+
+  it("keeps the indentation, the missing line end and the mode of the settings file", async () => {
+    await mkdir(dirname(settingsFile()), { recursive: true });
+    const original = JSON.stringify(existing, null, 4);
+    await writeFile(settingsFile(), original);
+    await chmod(settingsFile(), 0o600);
+
+    expect((await gate(["install", PROJECT])).code).toBe(0);
+    const installed = await readFile(settingsFile(), "utf-8");
+    expect(installed).toContain('\n    "permissions": {\n        "allow"');
+    expect(installed.endsWith("}")).toBe(true);
+    expect((await stat(settingsFile())).mode & 0o777).toBe(0o600);
+
+    expect((await gate(["uninstall", PROJECT])).code).toBe(0);
+    expect(await readFile(settingsFile(), "utf-8")).toBe(original);
+    expect((await stat(settingsFile())).mode & 0o777).toBe(0o600);
+  });
+
+  it("writes through a symlinked settings file and leaves the link in place", async () => {
+    const shared = join(BASE, "dotfiles", "claude-settings.json");
+    await mkdir(dirname(shared), { recursive: true });
+    await mkdir(dirname(settingsFile()), { recursive: true });
+    const original = JSON.stringify(existing, null, 2) + "\n";
+    await writeFile(shared, original);
+    await symlink(shared, settingsFile());
+
+    const installed = await gate(["install", PROJECT]);
+    expect(installed.code, installed.stderr).toBe(0);
+    expect((await lstat(settingsFile())).isSymbolicLink()).toBe(true);
+    expect(await readFile(shared, "utf-8")).toContain("awp-shadow-gate");
+
+    expect((await gate(["uninstall", PROJECT])).code).toBe(0);
+    expect((await lstat(settingsFile())).isSymbolicLink()).toBe(true);
+    expect(await readFile(shared, "utf-8")).toBe(original);
+  });
+
+  it("refuses a settings file that is read-only, and leaves it alone", async () => {
+    await mkdir(dirname(settingsFile()), { recursive: true });
+    const original = JSON.stringify(existing, null, 2) + "\n";
+    await writeFile(settingsFile(), original);
+    await chmod(settingsFile(), 0o444);
+    const install = await gate(["install", PROJECT]);
+    expect(install.code).toBe(1);
+    expect(install.stderr).toContain("is read-only");
+    expect(await readFile(settingsFile(), "utf-8")).toBe(original);
+    expect((await stat(settingsFile())).mode & 0o777).toBe(0o444);
+
+    // The same for a file that has the hook
+    await chmod(settingsFile(), 0o644);
+    expect((await gate(["install", PROJECT])).code).toBe(0);
+    const installed = await readFile(settingsFile(), "utf-8");
+    await chmod(settingsFile(), 0o444);
+    const uninstall = await gate(["uninstall", PROJECT]);
+    expect(uninstall.code).toBe(1);
+    expect(uninstall.stderr).toContain("is read-only");
+    expect(await readFile(settingsFile(), "utf-8")).toBe(installed);
+  });
+
+  it("refuses a settings file with a number it could not write back exactly", async () => {
+    await mkdir(dirname(settingsFile()), { recursive: true });
+    const content = '{ "quota": 12345678901234567890 }\n';
+    await writeFile(settingsFile(), content);
+    const r = await gate(["install", PROJECT]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("12345678901234567890");
+    expect(await readFile(settingsFile(), "utf-8")).toBe(content);
+  });
+
+  it("says in status when the installed entry points at a file that is gone", async () => {
+    await gate(["init"]);
+    expect((await gate(["install", PROJECT])).code).toBe(0);
+    const installed = await readFile(settingsFile(), "utf-8");
+    await writeFile(
+      settingsFile(),
+      installed.replaceAll(HOOK_PATH, join(BASE, "gone", "gate-hook.js"))
+    );
+
+    const s = await status();
+    expect(s.projects).toEqual([
+      {
+        dir: PROJECT,
+        hook: "installed but not running",
+        problem: `${join(BASE, "gone", "gate-hook.js")} does not exist`,
+      },
+    ]);
+    const text = await gate(["status"]);
+    expect(text.stdout).toContain("installed but not running");
+    expect(text.stdout).toContain(`awp gate install ${PROJECT}`);
+  });
+});
+
+describe("the installed command", () => {
+  const shells = ["sh", "bash", "zsh"].filter((sh) =>
+    ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"].some((d) => existsSync(join(d, sh)))
+  );
+
+  it.each(shells)(
+    "runs under %s with odd characters in its paths, and is silent with exit 0 when the entry or node is gone",
+    async (shell) => {
+      const odd = join(BASE, `it's a "dir" with $HOME & more`);
+      await mkdir(odd, { recursive: true });
+      const node = join(odd, "node");
+      const entry = join(odd, "gate-hook.js");
+      const marker = join(odd, "ran.txt");
+      await symlink(process.execPath, node);
+      await writeFile(
+        entry,
+        `require("node:fs").writeFileSync(${JSON.stringify(marker)}, require("node:fs").readFileSync(0, "utf-8")); console.log("out"); console.error("err"); process.exit(3);`
+      );
+      const { command } = gateHookHandler(node, entry) as { command: string };
+      const run = (): Promise<CliResult> =>
+        new Promise((resolve) => {
+          const child = spawn(shell, ["-c", command], { stdio: ["pipe", "pipe", "pipe"] });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (b: Buffer) => (stdout += b.toString()));
+          child.stderr.on("data", (b: Buffer) => (stderr += b.toString()));
+          child.stdin.on("error", () => undefined);
+          child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+          child.stdin.end("the hook input");
+        });
+
+      // The entry runs and gets stdin; what it prints and its exit code do not reach the session
+      expect(await run()).toEqual({ code: 0, stdout: "", stderr: "" });
+      expect(await readFile(marker, "utf-8")).toBe("the hook input");
+
+      await rm(marker);
+      await rm(entry);
+      expect(await run()).toEqual({ code: 0, stdout: "", stderr: "" });
+      expect(existsSync(marker)).toBe(false);
+
+      await writeFile(entry, "");
+      await rm(node);
+      expect(await run()).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
+  );
 });
 
 describe("the hook records in shadow", () => {
@@ -341,19 +493,30 @@ describe("the hook records in shadow", () => {
 
     const report = JSON.parse((await gate(["report", "--json"])).stdout) as {
       observations: number;
-      asks: number;
-      asksPerDay: number;
+      askCalls: number;
+      asksPerDay: number | null;
       otherCalls: { total: number; byTool: Record<string, number> };
     };
-    expect(report).toMatchObject({ observations: 1, asks: 1, asksPerDay: 1 });
+    // Seconds of data: counts, and no rate per day
+    expect(report).toMatchObject({
+      observations: 1,
+      calls: 1,
+      askCalls: 1,
+      askParts: 1,
+      fullDay: false,
+      asksPerDay: null,
+    });
     expect(report.otherCalls).toEqual({
       total: 4,
       byTool: { Bash: 2, Read: 1, mcp__plugin_slack_slack__slack_send_message_draft: 1 },
     });
     const text = (await gate(["report", "--since", "1d"])).stdout;
+    expect(text).toContain("Less than one full day of data");
     expect(text).toContain(
-      "Would have asked you 1 times per day (1 of 1 risky calls, 1 sessions)."
+      "Would have asked you 1 times so far (1 of 1 risky tool calls; 1 of 1 risky parts; 1 sessions)."
     );
+    expect(text).not.toContain("per day (");
+    expect((await gate(["report", "--since", "1w"])).code).toBe(0);
     expect(text).toContain(
       "spend-outward/slack-send/write  acme-webapp  1x  [require_approval 1]  1 session"
     );
@@ -491,8 +654,149 @@ describe("the hook fails open", () => {
     expectSilent(await runHook(risky()));
     expect(await events()).toEqual([]);
     const s = await status();
-    expect(s).toMatchObject({ errors: 1, dropped: 0 });
+    expect(s).toMatchObject({
+      errors: 1,
+      dropped: 0,
+      lost: { total: 1, byCause: { policy: 1 } },
+    });
     expect(s.lastError).toMatch(/ hook: .*requireApprovalForCapabilities/);
+    const text = await gate(["status"]);
+    expect(text.stdout).toMatch(/Lost observations: 1 \(policy 1\)/);
+    expect(text.stdout).toMatch(/Last error: .*requireApprovalForCapabilities/);
+  });
+
+  it("counts every risky part as lost when the policy is not an object, and says so in the report", async () => {
+    await gate(["init"]);
+    await writeFile(join(FLEET, "gate", "policy.json"), "[]");
+    expectSilent(await runHook(bash("git push origin main && aws s3 rm s3://acme-artifacts/x")));
+    expectSilent(await runHook(risky()));
+    expect(await events()).toEqual([]);
+    expect(await status()).toMatchObject({ lost: { total: 3, byCause: { policy: 3 } } });
+    const report = await gate(["report"]);
+    expect(report.code).toBe(0);
+    expect(report.stdout).toMatch(/Lost observations: 3 \(policy 3\)/);
+  });
+
+  it("sets a cut-off last line of the log aside and records again; report and status read past it", async () => {
+    await gate(["init"]);
+    expectSilent(await runHook(risky()));
+    const log = join(FLEET, ".awp", "store", "events.jsonl");
+    await appendFile(log, '{"seq":2,"timestamp":"2026-01-01T00:00:00.000Z","ty');
+
+    const torn = await status();
+    expect(torn).toMatchObject({ observations: { total: 1 }, log: { tornLastLine: true } });
+    const report = await gate(["report"]);
+    expect(report.code, report.stderr).toBe(0);
+    expect(report.stdout).toContain("last line of the event log is cut off");
+
+    expectSilent(await runHook(risky()));
+    const all = await events();
+    expect(all).toHaveLength(2);
+    expect(verifyEventChain(all).valid).toBe(true);
+    expect((await readdir(dirname(log))).filter((n) => n.includes(".torn-"))).toHaveLength(1);
+    expect(await status()).toMatchObject({
+      observations: { total: 2 },
+      log: { tornLastLine: false },
+      logRepairs: 1,
+      lost: { total: 0 },
+    });
+  });
+
+  it("report and status exit 1 when the log has a damaged line that is not the last", async () => {
+    await gate(["init"]);
+    expectSilent(await runHook(risky()));
+    const log = join(FLEET, ".awp", "store", "events.jsonl");
+    await writeFile(log, `{"seq":0,"cut off\n${await readFile(log, "utf-8")}`);
+    for (const command of ["report", "status"]) {
+      const r = await gate([command]);
+      expect(r.code, command).toBe(1);
+      expect(r.stderr, command).toMatch(/events\.jsonl.*line 1/);
+    }
+  });
+
+  it("records at most fifty risky parts of one call and notes how many more there were", async () => {
+    await gate(["init"]);
+    const parts = Array.from({ length: 60 }, (_, i) => `aws s3 rm s3://acme-artifacts/${i}`);
+    expectSilent(await runHook(bash(parts.join(" && "))));
+    const all = await events();
+    expect(all).toHaveLength(50);
+    expect(all[49].payload.moreParts).toBe(10);
+    expect(all[0].payload.moreParts).toBeUndefined();
+    expect(await status()).toMatchObject({ observations: { total: 50 }, overflowCalls: 1 });
+  });
+
+  it.each<[string, string]>([
+    ["many commands", "echo aaaaaaaa; ".repeat(360_000)],
+    ["one long word", "x".repeat(5_000_000)],
+    ["nested substitutions", "$(".repeat(2_500_000)],
+    ["quotes that never close", `"'\``.repeat(1_600_000)],
+  ])(
+    "reads only the start of a 5 MB command (%s), stops in time and leaves no lock",
+    async (_n, filler) => {
+      await gate(["init"]);
+      const r = await runHook(bash(`git push origin main; ${filler}`));
+      expectSilent(r);
+      expect(existsSync(join(FLEET, ".awp", "store.sync.lock"))).toBe(false);
+      expect(await readdir(join(FLEET, ".awp", "store.sync.lock.queue")).catch(() => [])).toEqual(
+        []
+      );
+      const all = await events();
+      expect(all.map((e) => e.payload.kind)).toEqual(["git-push-main"]);
+      expect(verifyEventChain(all).valid).toBe(true);
+    }
+  );
+
+  it("stops in time on a 5 MB command of risky parts, records the first fifty and leaves no lock", async () => {
+    await gate(["init"]);
+    const r = await runHook(bash("git push origin main; ".repeat(240_000)));
+    expectSilent(r);
+    expect(r.ms).toBeLessThan(2500);
+    expect(existsSync(join(FLEET, ".awp", "store.sync.lock"))).toBe(false);
+    const all = await events();
+    expect(all).toHaveLength(50);
+    // Only the first 256 KB are read: about 11,900 of the 240,000 parts
+    expect(all[49].payload.moreParts).toBeGreaterThan(11_000);
+    expect(all[49].payload.moreParts).toBeLessThan(12_000);
+    expect(verifyEventChain(all).valid).toBe(true);
+  });
+
+  it("caps and cleans the tool name and the session id it stores", async () => {
+    await gate(["init"]);
+    const longTool = `mcp__slack__send_message ${"secret words ".repeat(40)}`;
+    expectSilent(
+      await runHook(preToolUse(longTool, {}, { session_id: `s\n${"é x".repeat(100)}` }))
+    );
+    expectSilent(await runHook(preToolUse(`Odd tool\n${"y".repeat(400)}`, {})));
+    const [event] = await events();
+    expect(String(event.payload.tool)).toMatch(/^[\w.:-]{1,120}$/);
+    expect(String(event.payload.sessionId)).toMatch(/^[\w.:-]{1,64}$/);
+    expect(event.actorDid.length).toBeLessThanOrEqual(64 + "session:claude-code:".length);
+    expect(JSON.stringify(event)).not.toContain("secret words");
+    const names = (await readFile(join(FLEET, "gate", "tally", `${today()}.log`), "utf-8"))
+      .trim()
+      .split("\n");
+    for (const name of names) expect(name).toMatch(/^[\w.:!/-]{1,120}$/);
+  });
+
+  it("does not wait for a held tally lock longer than it may, and leaves no ticket behind", async () => {
+    await gate(["init"]);
+    const lock = join(FLEET, "gate", "tally.json.lock");
+    await writeFile(
+      lock,
+      JSON.stringify({
+        pid: process.pid,
+        host: hostname(),
+        token: "held-for-the-test",
+        createdAt: new Date().toISOString(),
+      })
+    );
+    // The first call of a day folds the tally of the days before
+    const r = await runHook(preToolUse("Read", {}));
+    expectSilent(r);
+    expect(r.ms).toBeLessThan(1200);
+    expect(await readdir(`${lock}.queue`).catch(() => [])).toEqual([]);
+    await rm(lock);
+    expect(await status()).toMatchObject({ otherCalls: 1 });
   });
 
   it.each<[string, () => Promise<void>, RegExp]>([
@@ -507,10 +811,13 @@ describe("the hook fails open", () => {
       /Cannot read the fleet policy/,
     ],
     [
-      "the event log is damaged",
+      "the last event of the log was edited",
       async () => {
         await mkdir(join(FLEET, ".awp", "store"), { recursive: true });
-        await writeFile(join(FLEET, ".awp", "store", "events.jsonl"), '{"seq":1,"cut off');
+        await writeFile(
+          join(FLEET, ".awp", "store", "events.jsonl"),
+          '{"seq":1,"timestamp":"2026-01-01T00:00:00.000Z","type":"X","actorDid":"a","payload":{},"prevHash":"0","eventHash":"edited"}\n'
+        );
       },
       /last line is not an intact event/,
     ],

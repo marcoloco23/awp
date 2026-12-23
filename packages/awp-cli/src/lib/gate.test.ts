@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSocietyStore, type EventRecord, type SocietyStore } from "@agent-workspace/store";
 import {
@@ -9,7 +9,15 @@ import {
   type GateClassification,
 } from "@agent-workspace/utils/gate";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { gatePaths, gitInfo, localDay, logGateError, tally, tallyLogPath } from "./gate-fast.js";
+import {
+  gatePaths,
+  gitInfo,
+  localDay,
+  logGateError,
+  releaseOwnLocksSync,
+  tally,
+  tallyLogPath,
+} from "./gate-fast.js";
 import {
   addGateHook,
   buildGateReport,
@@ -19,8 +27,11 @@ import {
   GATE_EVENT,
   GATE_HOOK_MARK,
   gateHookHandler,
+  gateHookTarget,
   hasGateHook,
   parseSince,
+  readObservations,
+  settingsText,
   readTally,
   removeGateHook,
 } from "./gate.js";
@@ -45,14 +56,29 @@ describe("settings entry", () => {
   it("is a background command hook that names node and the entry by absolute path", () => {
     expect(handler).toEqual({
       type: "command",
-      command: `'/opt/node/bin/node' '/opt/awp/dist/gate-hook.js' ${GATE_HOOK_MARK}`,
+      command: `[ -x '/opt/node/bin/node' ] && [ -f '/opt/awp/dist/gate-hook.js' ] && '/opt/node/bin/node' '/opt/awp/dist/gate-hook.js' >/dev/null 2>&1 || : ${GATE_HOOK_MARK}`,
       timeout: 5,
       async: true,
     });
     expect(gateHookHandler("/n", "/e", { sync: true })).not.toHaveProperty("async");
-    expect(gateHookHandler("/it's here/node", "/e").command).toBe(
-      `'/it'\\''s here/node' '/e' ${GATE_HOOK_MARK}`
+    expect(gateHookHandler("/it's here/node", "/e").command).toContain(
+      `[ -x '/it'\\''s here/node' ] && [ -f '/e' ] && '/it'\\''s here/node' '/e' `
     );
+    expect(gateHookTarget({ hooks: { PreToolUse: [{ matcher: "*", hooks: [handler] }] } })).toEqual(
+      { node: "/opt/node/bin/node", entry: "/opt/awp/dist/gate-hook.js" }
+    );
+    const odd = gateHookHandler("/it's here/node", '/a "b" $c/gate-hook.js');
+    expect(gateHookTarget({ hooks: { PreToolUse: [{ hooks: [odd] }] } })).toEqual({
+      node: "/it's here/node",
+      entry: '/a "b" $c/gate-hook.js',
+    });
+    // The entry format of 0.12 before the guard
+    const old = { type: "command", command: `'/n/node' '/e/gate-hook.js' ${GATE_HOOK_MARK}` };
+    expect(gateHookTarget({ hooks: { PreToolUse: [{ hooks: [old] }] } })).toEqual({
+      node: "/n/node",
+      entry: "/e/gate-hook.js",
+    });
+    expect(gateHookTarget({})).toBeUndefined();
   });
 
   it("adds the hook to empty settings", () => {
@@ -223,6 +249,28 @@ describe("tally of calls that are not recorded", () => {
     expect((await readTally(dir))["2026-03-02"]).toEqual({ Read: 1, mcp__x__y_z_next: 1 });
   });
 
+  it("gives up on the fold lock within the time it is given, and leaves no ticket in the queue", async () => {
+    tally(dir, "Read", at("2026-03-01"));
+    // A lock file of a live process on this machine (this one) is never stale
+    const lock = `${gatePaths(dir).tally}.lock`;
+    await writeFile(
+      lock,
+      JSON.stringify({
+        pid: process.pid,
+        host: hostname(),
+        token: "held-elsewhere",
+        createdAt: new Date().toISOString(),
+      })
+    );
+    const started = Date.now();
+    await expect(foldTally(dir, at("2026-03-02"), { timeout: 150 })).rejects.toThrow(
+      /^File lock timeout/
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(await readdir(`${lock}.queue`).catch(() => [])).toEqual([]);
+    expect(await readdir(gatePaths(dir).tallyDir)).toEqual(["2026-03-01.log"]);
+  });
+
   it("forgets days older than ninety days and caps the length of a name", async () => {
     tally(dir, "Read", at("2026-01-01"));
     tally(dir, "x".repeat(500), at("2026-06-01"));
@@ -309,6 +357,8 @@ describe("report", () => {
     expect(parseSince("36h", NOW).toISOString()).toBe("2026-03-09T00:00:00.000Z");
     expect(parseSince("90m", NOW).toISOString()).toBe("2026-03-10T10:30:00.000Z");
     expect(parseSince("2026-03-01", NOW).toISOString()).toBe("2026-03-01T00:00:00.000Z");
+    expect(parseSince("1w", NOW).toISOString()).toBe("2026-03-03T12:00:00.000Z");
+    expect(parseSince("2w", NOW).toISOString()).toBe("2026-02-24T12:00:00.000Z");
     expect(() => parseSince("last week", NOW)).toThrow(/Cannot read --since/);
   });
 
@@ -337,15 +387,19 @@ describe("report", () => {
     // The period starts at the first observation in the window: 4 days before NOW
     expect(report).toMatchObject({
       days: 4,
+      fullDay: true,
       observations: 5,
-      asks: 4,
+      calls: 5,
+      askParts: 4,
+      askCalls: 4,
       asksPerDay: 1,
+      askPartsPerDay: 1,
       sessions: 2,
       dropped: 3,
       errors: 1,
     });
     expect(report.otherCalls).toEqual({ total: 55, byTool: { Read: 45, Bash: 10 } });
-    expect(report.byDay.map((d) => [d.observations, d.asks])).toEqual([
+    expect(report.byDay.map((d) => [d.observations, d.askParts])).toEqual([
       [2, 2],
       [1, 1],
       [1, 0],
@@ -388,13 +442,153 @@ describe("report", () => {
     ]);
   });
 
-  it("reports an empty period as one day with nothing", () => {
+  it("reports an empty period without a rate", () => {
     expect(buildGateReport([], {}, parseSince("7d", NOW), NOW)).toMatchObject({
-      days: 1,
+      days: 0,
+      fullDay: false,
       observations: 0,
-      asks: 0,
-      asksPerDay: 0,
+      calls: 0,
+      askCalls: 0,
+      asksPerDay: null,
+      askPartsPerDay: null,
       groups: [],
     });
+  });
+
+  it("counts a tool call with several risky parts once in the headline, and its parts next to it", () => {
+    const events = [
+      // One command line with three risky parts, two of which would ask
+      observed("2026-03-06T12:00:00Z", { toolUseId: "t1", target: "a" }),
+      observed("2026-03-06T12:00:00Z", { toolUseId: "t1", target: "b" }),
+      observed("2026-03-06T12:00:00Z", { toolUseId: "t1", verdict: "allow", effect: "read" }),
+      // A call whose parts are all allowed
+      observed("2026-03-07T12:00:00Z", { toolUseId: "t2", verdict: "allow", effect: "read" }),
+      // The same tool call id in another session is another call
+      observed("2026-03-08T12:00:00Z", { toolUseId: "t1", sessionId: "s2" }),
+      // Without an id every part is its own call
+      observed("2026-03-08T13:00:00Z", {}),
+      observed("2026-03-08T13:00:00Z", {}),
+    ];
+    const report = buildGateReport(events, {}, parseSince("7d", NOW), NOW);
+    expect(report).toMatchObject({
+      days: 4,
+      observations: 7,
+      calls: 5,
+      askParts: 5,
+      askCalls: 4,
+      asksPerDay: 1,
+      askPartsPerDay: 1.3,
+    });
+    expect(report.byDay).toEqual([
+      { day: "2026-03-06", observations: 3, calls: 1, askParts: 2, askCalls: 1 },
+      { day: "2026-03-07", observations: 1, calls: 1, askParts: 0, askCalls: 0 },
+      { day: "2026-03-08", observations: 3, calls: 3, askParts: 3, askCalls: 3 },
+    ]);
+  });
+
+  it("gives no rate per day for less than one full day of data", () => {
+    const events = [
+      observed("2026-03-10T06:00:00Z", { toolUseId: "t1" }),
+      observed("2026-03-10T09:00:00Z", { toolUseId: "t2" }),
+    ];
+    const report = buildGateReport(events, {}, parseSince("7d", NOW), NOW);
+    expect(report).toMatchObject({
+      days: 0.25,
+      fullDay: false,
+      askCalls: 2,
+      asksPerDay: null,
+      askPartsPerDay: null,
+    });
+  });
+
+  it("counts lost observations by cause, calls with too many parts and repairs of the log", () => {
+    const report = buildGateReport(
+      [],
+      {
+        "2026-03-09": { "!lost:policy": 3, "!lost:log": 1, "!error": 4, "!overflow": 2 },
+        "2026-03-10": { "!lost:policy": 1, "!repaired": 1, Read: 2 },
+      },
+      parseSince("7d", NOW),
+      NOW
+    );
+    expect(report.lost).toEqual({ total: 5, byCause: { policy: 4, log: 1 } });
+    expect(report).toMatchObject({ errors: 4, overflowCalls: 2, logRepairs: 1 });
+    expect(report.otherCalls).toEqual({ total: 2, byTool: { Read: 2 } });
+  });
+});
+
+describe("locks of a hook that has to exit", () => {
+  it("removes the lock and the queue tickets of this process, and nobody else's", async () => {
+    const holder = (pid: number): string =>
+      JSON.stringify({ pid, host: hostname(), token: "t", createdAt: new Date().toISOString() });
+    const store = join(dir, ".awp", "store.sync.lock");
+    const fold = `${gatePaths(dir).tally}.lock`;
+    await mkdir(`${store}.queue`, { recursive: true });
+    await mkdir(`${fold}.queue`, { recursive: true });
+    await writeFile(store, holder(process.pid));
+    const other = holder(1);
+    await writeFile(fold, other);
+    const mine = `1.2.${process.pid}.m.a`;
+    const theirs = "1.2.1.m.b";
+    await writeFile(join(`${store}.queue`, mine), "");
+    await writeFile(join(`${fold}.queue`, mine), "");
+    await writeFile(join(`${fold}.queue`, theirs), "");
+
+    releaseOwnLocksSync(dir);
+    expect(await readdir(join(dir, ".awp"))).toEqual([]);
+    expect(await readFile(fold, "utf-8")).toBe(other);
+    expect(await readdir(`${fold}.queue`)).toEqual([theirs]);
+    // Nothing there: nothing happens
+    releaseOwnLocksSync(join(dir, "nowhere"));
+  });
+});
+
+describe("reading the ledger", () => {
+  const line = (seq: number, type = GATE_EVENT): string =>
+    JSON.stringify({ seq, timestamp: "2026-03-10T10:00:00.000Z", type, payload: { n: seq } });
+  const write = async (text: string): Promise<void> => {
+    await mkdir(join(dir, ".awp", "store"), { recursive: true });
+    await writeFile(join(dir, ".awp", "store", "events.jsonl"), text);
+  };
+
+  it("returns the observations and nothing else, and an empty list without a log", async () => {
+    expect(await readObservations(dir)).toEqual({ events: [], tornLastLine: false });
+    await write(`${line(1)}\n${line(2, "OTHER")}\n${line(3)}\n`);
+    const { events, tornLastLine } = await readObservations(dir);
+    expect(events.map((e) => e.seq)).toEqual([1, 3]);
+    expect(tornLastLine).toBe(false);
+  });
+
+  it("skips a cut-off last line and says so", async () => {
+    await write(`${line(1)}\n${line(2)}\n{"seq":3,"timest`);
+    const { events, tornLastLine } = await readObservations(dir);
+    expect(events.map((e) => e.seq)).toEqual([1, 2]);
+    expect(tornLastLine).toBe(true);
+  });
+
+  it("refuses a log with a damaged line that is not the last", async () => {
+    await write(`${line(1)}\n{"seq":2,"timest\n${line(3)}\n`);
+    await expect(readObservations(dir)).rejects.toThrow(/events\.jsonl.*line 2/);
+  });
+});
+
+describe("text of a settings file", () => {
+  it("keeps the indentation and the end of the file it replaces", () => {
+    const value = { a: { b: 1 } };
+    expect(settingsText(value, undefined)).toBe('{\n  "a": {\n    "b": 1\n  }\n}\n');
+    expect(settingsText(value, '{\n    "x": 1\n}')).toBe('{\n    "a": {\n        "b": 1\n    }\n}');
+    expect(settingsText(value, '{\n\t"x": 1\n}\n')).toBe('{\n\t"a": {\n\t\t"b": 1\n\t}\n}\n');
+    expect(settingsText(value, '{"x":1}\n')).toBe('{\n  "a": {\n    "b": 1\n  }\n}\n');
+  });
+
+  it("refuses a file with a whole number too large to be kept exactly", () => {
+    expect(() => settingsText({}, '{ "id": 12345678901234567890 }')).toThrow(
+      /12345678901234567890/
+    );
+    expect(() => settingsText({}, '{ "id": -9007199254740993 }')).toThrow(/too large/);
+    // Digits in a string, and numbers that survive, are fine
+    expect(
+      settingsText({}, '{ "id": "12345678901234567890", "n": 9007199254740991, "f": 1.5 }')
+    ).toBe("{}");
   });
 });
