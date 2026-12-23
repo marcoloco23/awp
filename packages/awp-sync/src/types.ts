@@ -46,9 +46,19 @@ export interface ArtifactSyncWatermark {
   lastSyncedAt: string;
 }
 
-/** Reputation signal sync watermark */
+/**
+ * Reputation signal sync watermarks. Pulls and pushes each have their own: a signal
+ * logged before a pull must still be pushed after it.
+ */
 export interface SignalSyncWatermark {
-  /** ISO 8601 timestamp of newest signal synced */
+  /** ISO 8601: signals of the remote up to this time are pulled */
+  pulledThrough?: string;
+  /** ISO 8601: local signals up to this time are pushed */
+  pushedThrough?: string;
+  /**
+   * The single watermark of 0.11 and earlier. Read as the start of both directions when
+   * they are not set yet; written as the earlier of the two for older versions.
+   */
   lastSyncedTimestamp: string;
   /** Total signals synced to date */
   signalCount: number;

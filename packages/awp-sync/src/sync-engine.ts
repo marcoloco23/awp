@@ -19,6 +19,7 @@ import type {
   SignalSyncResult,
   SyncResult,
   SyncDiffEntry,
+  SyncState,
   SyncOptions,
 } from "./types.js";
 
@@ -221,13 +222,13 @@ export class SyncEngine {
       await transport.connect(remote);
 
       const syncState = await loadSyncState(this.workspace, remoteName);
-      const sinceTimestamp = since || syncState.signals.lastSyncedTimestamp;
+      const sinceTimestamp = since || watermark(syncState, "pulledThrough");
 
       const batch = await transport.readSignalsSince(sinceTimestamp);
       const result = signalResult(batch, await importSignals(this.workspace, batch), "remote");
 
       // Update signal sync state
-      if (isComplete(batch, result)) syncState.signals.lastSyncedTimestamp = batch.exportedAt;
+      advanceWatermark(syncState, "pulledThrough", isComplete(result) ? batch.exportedAt : undefined);
       syncState.signals.signalCount += result.imported;
       syncState.lastSync = new Date().toISOString();
       await saveSyncState(this.workspace, remoteName, syncState);
@@ -263,7 +264,7 @@ export class SyncEngine {
     }
 
     const syncState = await loadSyncState(this.workspace, remoteName);
-    const batch = await exportSignals(this.workspace, syncState.signals.lastSyncedTimestamp);
+    const batch = await exportSignals(this.workspace, watermark(syncState, "pushedThrough"));
 
     if (batch.signals.length === 0) return signalResult(batch, undefined, "local");
 
@@ -271,7 +272,7 @@ export class SyncEngine {
     const result = signalResult(batch, await importSignals(remote.url, batch), "local");
 
     // Update signal sync state
-    if (isComplete(batch, result)) syncState.signals.lastSyncedTimestamp = batch.exportedAt;
+    advanceWatermark(syncState, "pushedThrough", isComplete(result) ? batch.exportedAt : undefined);
     syncState.signals.signalCount += result.imported;
     syncState.lastSync = new Date().toISOString();
     await saveSyncState(this.workspace, remoteName, syncState);
@@ -363,9 +364,28 @@ function signalResult(
 }
 
 /**
- * Whether the watermark may move past this batch: every profile on the sending side
+ * Whether the watermark may move past this batch: every reputation file on either side
  * was read, and every subject's signals were placed on the receiving side
  */
-function isComplete(batch: ExportedSignalBatch, result: SignalSyncResult): boolean {
-  return (batch.unreadable ?? []).length === 0 && result.heldBack.length === 0;
+function isComplete(result: SignalSyncResult): boolean {
+  return result.unreadable.length === 0 && result.heldBack.length === 0;
+}
+
+type SignalDirection = "pulledThrough" | "pushedThrough";
+
+/** Where a direction's sync starts: its own watermark, else the single one of 0.11 */
+function watermark(state: SyncState, direction: SignalDirection): string {
+  return state.signals[direction] ?? state.signals.lastSyncedTimestamp;
+}
+
+/**
+ * Move a direction's watermark to `to` (left where it is when undefined), set both
+ * directions, and keep the 0.11 field at the earlier of them for older versions.
+ */
+function advanceWatermark(state: SyncState, direction: SignalDirection, to: string | undefined): void {
+  const pulled = direction === "pulledThrough" && to ? to : watermark(state, "pulledThrough");
+  const pushed = direction === "pushedThrough" && to ? to : watermark(state, "pushedThrough");
+  state.signals.pulledThrough = pulled;
+  state.signals.pushedThrough = pushed;
+  state.signals.lastSyncedTimestamp = new Date(pulled) < new Date(pushed) ? pulled : pushed;
 }
