@@ -674,6 +674,11 @@ describe("scoped grants", () => {
     await expect(approve(id, T0, { scope: "session", minutes: 0 })).rejects.toThrow(
       "needs --minutes"
     );
+    // Whole minutes only, as the dashboard asks: 0.5 would be a grant of no minutes
+    for (const minutes of [0.5, 1.5, Number.NaN, "15" as unknown as number])
+      await expect(approve(id, T0, { scope: "session", minutes })).rejects.toThrow(
+        "a whole number of --minutes"
+      );
     await expect(approve(id, T0, { scope: "forever", minutes: 5 })).rejects.toThrow(
       "Unknown scope"
     );
