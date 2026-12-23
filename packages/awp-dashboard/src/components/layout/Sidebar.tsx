@@ -16,11 +16,13 @@ import {
   Activity,
   Network,
   ShieldCheck,
+  ShieldHalf,
 } from "lucide-react";
 
 const navItems = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
   { href: "/approvals", label: "Human oversight", icon: ShieldCheck },
+  { href: "/gate", label: "Gate", icon: ShieldHalf },
   { href: "/org", label: "Organizations", icon: Network },
   { href: "/projects", label: "Projects", icon: FolderKanban },
   { href: "/reputation", label: "Reputation", icon: Shield },

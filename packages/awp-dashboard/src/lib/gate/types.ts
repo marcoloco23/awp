@@ -31,8 +31,14 @@ export interface GateObs {
   moreParts?: number;
   /** `repo`, else `projectDir`, else `?`: the project as `awp gate report` names it */
   project: string;
-  /** Identifies the tool call: session and tool call id; a part without an id is a call of its own */
-  call: string;
+  /** Identifies the tool call (by session and tool call id); a part without an id is a call of its own */
+  call: number;
+  /** `<class>/<kind>`, `<class>/<effect>`, `<class>/<kind>/<effect>` and class, kind and target: keys the
+   * reader makes once, as shared strings, so grouping 200k observations does not build a key per row */
+  ck: string;
+  ce: string;
+  cke: string;
+  ckt: string;
   /** Local day of the call, `YYYY-MM-DD` */
   day: string;
 }
@@ -73,7 +79,8 @@ export interface GateLedgerInfo {
   lastRead: { mode: "full" | "incremental" | "none"; bytes: number; ms: number };
 }
 
-export type GateRangeKey = "24h" | "7d" | "30d" | "custom";
+/** `all` is the whole log: the session view and its export use it */
+export type GateRangeKey = "24h" | "7d" | "30d" | "custom" | "all";
 
 /** The filters of tables and charts, as they appear in the URL */
 export interface GateFilters {

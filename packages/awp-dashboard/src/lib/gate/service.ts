@@ -264,9 +264,9 @@ export async function whatIfData(
   const baseline = whatIf(p.window, fromPolicy.rules, { minutes: 0, scope: "session" }, days);
   const result = whatIf(p.window, choice.rules ?? fromPolicy.rules, choice.grant, days);
   const askers = p.window.filter((o) => o.verdict === "require_approval");
-  const counts: Record<string, { parts: number; calls: Set<string> }> = {};
+  const counts: Record<string, { parts: number; calls: Set<number> }> = {};
   for (const o of p.window)
-    for (const key of [`${o.class}/${o.kind}`, `${o.class}/${o.effect}`]) {
+    for (const key of [o.ck, o.ce]) {
       const c = (counts[key] ??= { parts: 0, calls: new Set() });
       c.parts++;
       c.calls.add(o.call);

@@ -124,18 +124,23 @@ export function buildGateReport(
   const days = periodDays(window, since, now);
   const fullDay = days >= 1;
 
-  const groups = new Map<
-    string,
-    GateReportGroup & { targets: Map<string, number>; sessionIds: Set<string> }
-  >();
-  const byDay = new Map<string, GateReportDay & { seen: Set<string>; asked: Set<string> }>();
+  type Group = GateReportGroup & { targets: Map<string, number>; sessionIds: Set<string> };
+  /** By class/kind/effect, then by project: keys the reader made once */
+  const groups = new Map<string, Map<string, Group>>();
+  /** In order of first appearance, as the CLI's map iterates them */
+  const groupOrder: Group[] = [];
+  const byDay = new Map<string, GateReportDay & { seen: Set<number>; asked: Set<number> }>();
   const sessions = new Set<string>();
-  const calls = new Set<string>();
-  const askCalls = new Set<string>();
+  const calls = new Set<number>();
+  const askCalls = new Set<number>();
   let askParts = 0;
   for (const o of window) {
-    const key = `${o.class}\u0000${o.kind}\u0000${o.effect}\u0000${o.project}`;
-    let group = groups.get(key);
+    let byProject = groups.get(o.cke);
+    if (!byProject) {
+      byProject = new Map();
+      groups.set(o.cke, byProject);
+    }
+    let group = byProject.get(o.project);
     if (!group) {
       group = {
         class: o.class,
@@ -149,7 +154,8 @@ export function buildGateReport(
         targets: new Map(),
         sessionIds: new Set(),
       };
-      groups.set(key, group);
+      byProject.set(o.project, group);
+      groupOrder.push(group);
     }
     group.count++;
     group.verdicts[o.verdict] = (group.verdicts[o.verdict] ?? 0) + 1;
@@ -196,7 +202,7 @@ export function buildGateReport(
     byDay: [...byDay.values()]
       .map(({ seen, asked, ...d }) => ({ ...d, calls: seen.size, askCalls: asked.size }))
       .sort((a, b) => a.day.localeCompare(b.day)),
-    groups: [...groups.values()]
+    groups: groupOrder
       .map(({ targets, sessionIds, ...group }) => ({
         ...group,
         topTargets: [...targets.entries()]

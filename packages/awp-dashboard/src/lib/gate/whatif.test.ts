@@ -6,11 +6,11 @@ const MIN = 60_000;
 let n = 0;
 function obs(minute: number, over: Partial<WhatIfObs> = {}): WhatIfObs {
   n++;
-  return {
+  const o = {
     t: minute * MIN,
     sessionId: "s1",
     project: "app",
-    call: `call-${n}`,
+    call: n,
     class: "push-merge-main",
     kind: "git-push-main",
     effect: "write",
@@ -18,6 +18,7 @@ function obs(minute: number, over: Partial<WhatIfObs> = {}): WhatIfObs {
     verdict: "require_approval",
     ...over,
   };
+  return { ...o, ck: `${o.class}/${o.kind}`, ce: `${o.class}/${o.effect}`, ckt: `${o.class}\u0000${o.kind}\u0000${o.target ?? ""}` };
 }
 
 const pushes: WhatIfRules = { classKinds: ["push-merge-main/git-push-main"], classEffects: [] };
@@ -28,8 +29,8 @@ describe("whatIf", () => {
     const rules: WhatIfRules = { classKinds: [], classEffects: ["cloud-prod/write"] };
     const result = whatIf(
       [
-        obs(0, { call: "c1", class: "cloud-prod", kind: "terraform", effect: "write", target: "terraform apply" }),
-        obs(0, { call: "c1", class: "cloud-prod", kind: "aws", effect: "write", target: "ecs update-service" }),
+        obs(0, { call: 1000, class: "cloud-prod", kind: "terraform", effect: "write", target: "terraform apply" }),
+        obs(0, { call: 1000, class: "cloud-prod", kind: "aws", effect: "write", target: "ecs update-service" }),
         obs(1, { class: "cloud-prod", kind: "aws", effect: "read", target: "s3 ls" }),
         obs(2, { class: "cloud-prod", kind: "aws", effect: "write", verdict: "deny" }),
       ],

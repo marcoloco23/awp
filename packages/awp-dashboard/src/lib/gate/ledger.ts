@@ -23,6 +23,11 @@ import type { GateChain, GateLedgerInfo, GateObs } from "./types";
 export const GATE_EVENT = "GATE_SHADOW_OBSERVED";
 
 const CHUNK = 4 * 1024 * 1024;
+/**
+ * Bytes verified between two yields: about 5 ms of hashing, so a request that
+ * arrives while a long log is verified waits at most that long per step
+ */
+const VERIFY_CHUNK = 256 * 1024;
 const FIRST_LINE_MAX = 64 * 1024;
 
 /** Path of the event log of a workspace */
@@ -59,6 +64,8 @@ export class GateLedgerReader {
   private version = 0;
   private lastRead: GateLedgerInfo["lastRead"] = { mode: "none", bytes: 0, ms: 0 };
   private strings = new Map<string, string>();
+  private callIds = new Map<string, number>();
+  private nextCall = 0;
   /** The chain is verified in a second pass behind the reading, so a long log shows its figures first */
   private verifyOffset = 0;
   private verifyGen = 0;
@@ -105,6 +112,8 @@ export class GateLedgerReader {
     this.torn = false;
     this.damaged = null;
     this.strings = new Map();
+    this.callIds = new Map();
+    this.nextCall = 0;
     this.observations = [];
   }
 
@@ -186,12 +195,12 @@ export class GateLedgerReader {
   private async verifyLoop(gen: number): Promise<void> {
     const handle = await open(this.file, "r");
     try {
-      const buffer = Buffer.alloc(CHUNK);
+      const buffer = Buffer.alloc(VERIFY_CHUNK);
       let carry: Buffer = Buffer.alloc(0);
       let position = this.verifyOffset;
       while (gen === this.verifyGen && this.chain.valid && position < this.offset) {
         const end = this.offset;
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(CHUNK, end - position), position);
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(VERIFY_CHUNK, end - position), position);
         if (bytesRead === 0) break;
         position += bytesRead;
         const data = carry.length > 0 ? Buffer.concat([carry, buffer.subarray(0, bytesRead)]) : buffer.subarray(0, bytesRead);
@@ -208,7 +217,8 @@ export class GateLedgerReader {
         }
         if (gen !== this.verifyGen) return;
         this.verifyOffset = position - carry.length;
-        await new Promise((resolve) => setImmediate(resolve));
+        // A timer, not setImmediate: requests in flight get their I/O and work done first
+        await new Promise((resolve) => setTimeout(resolve, 1));
       }
     } finally {
       await handle.close();
@@ -327,6 +337,16 @@ export class GateLedgerReader {
     const toolUseId = opt(p.toolUseId);
     const policy = (p.policy ?? {}) as Record<string, unknown>;
     const t = Date.parse(event.timestamp);
+    let call: number;
+    if (toolUseId !== undefined) {
+      const key = `${sessionId}\u0000${toolUseId}`;
+      call = this.callIds.get(key) ?? this.nextCall++;
+      this.callIds.set(key, call);
+    } else call = this.nextCall++;
+    const cls = s(str(p.class));
+    const kind = s(str(p.kind));
+    const effect = s(str(p.effect));
+    const target = typeof p.target === "string" ? s(p.target) : undefined;
     return {
       seq: event.seq,
       t,
@@ -338,11 +358,11 @@ export class GateLedgerReader {
       gitBranch: o(opt(p.gitBranch)),
       tool: s(str(p.tool)),
       toolUseId,
-      class: s(str(p.class)),
-      kind: s(str(p.kind)),
-      effect: s(str(p.effect)),
+      class: cls,
+      kind,
+      effect,
       // Kept when it is a string, also an empty one: the report counts it as a target
-      target: typeof p.target === "string" ? s(p.target) : undefined,
+      target,
       summary: s(typeof p.summary === "string" ? p.summary : ""),
       verdict: s(str(p.verdict)),
       rule: s(str(p.rule, "")),
@@ -352,7 +372,11 @@ export class GateLedgerReader {
       policyHash: o(opt(policy.hash)),
       moreParts: typeof p.moreParts === "number" ? p.moreParts : undefined,
       project: s(str(p.repo, str(p.projectDir))),
-      call: toolUseId !== undefined ? `${sessionId}\u0000${toolUseId}` : `\u0000#${this.lineNo}`,
+      call,
+      ck: s(`${cls}/${kind}`),
+      ce: s(`${cls}/${effect}`),
+      cke: s(`${cls}/${kind}/${effect}`),
+      ckt: s(`${cls}\u0000${kind}\u0000${target ?? ""}`),
       day: s(localDay(new Date(t))),
     };
   }

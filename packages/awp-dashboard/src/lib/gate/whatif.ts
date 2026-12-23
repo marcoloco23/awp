@@ -32,7 +32,7 @@ export interface WhatIfGrant {
 
 export type WhatIfObs = Pick<
   GateObs,
-  "t" | "sessionId" | "project" | "call" | "class" | "kind" | "effect" | "target" | "verdict"
+  "t" | "sessionId" | "project" | "call" | "class" | "kind" | "effect" | "target" | "verdict" | "ck" | "ce" | "ckt"
 >;
 
 export interface WhatIfResult {
@@ -51,15 +51,6 @@ export interface WhatIfResult {
   byClassKind: Record<string, number>;
 }
 
-/** Whether a part needs a person under the rules */
-export function partAsks(o: Pick<WhatIfObs, "class" | "kind" | "effect" | "verdict">, rules: WhatIfRules): boolean {
-  if (o.verdict === "deny") return false;
-  return (
-    rules.classKinds.includes(`${o.class}/${o.kind}`) ||
-    rules.classEffects.includes(`${o.class}/${o.effect}`)
-  );
-}
-
 /**
  * Recompute the asks of the observations (one period, in log order) under
  * `rules` and `grant`. `days` is the length of the period as the report counts
@@ -73,11 +64,10 @@ export function whatIf(
 ): WhatIfResult {
   const kinds = new Set(rules.classKinds);
   const effects = new Set(rules.classEffects);
-  const asks = (o: WhatIfObs) =>
-    o.verdict !== "deny" && (kinds.has(`${o.class}/${o.kind}`) || effects.has(`${o.class}/${o.effect}`));
+  const asks = (o: WhatIfObs) => o.verdict !== "deny" && (kinds.has(o.ck) || effects.has(o.ce));
 
   // Calls in time order; the parts of a call share its time
-  const calls = new Map<string, { t: number; order: number; parts: WhatIfObs[] }>();
+  const calls = new Map<number, { t: number; order: number; parts: WhatIfObs[] }>();
   observations.forEach((o, order) => {
     const call = calls.get(o.call);
     if (call) {
@@ -88,7 +78,10 @@ export function whatIf(
   const ordered = [...calls.values()].sort((a, b) => a.t - b.t || a.order - b.order);
 
   const grantMs = Math.max(0, grant.minutes) * 60_000;
-  const grants = new Map<string, number>();
+  /** Grant expiry by scope (session or project), then by class, kind and target */
+  const grants = new Map<string, Map<string, number>>();
+  const scopeOf = (o: WhatIfObs) => (grant.scope === "session" ? o.sessionId : o.project);
+  const expiry = (o: WhatIfObs) => grants.get(scopeOf(o))?.get(o.ckt) ?? -Infinity;
   const askTimes: number[] = [];
   const byClass: Record<string, number> = {};
   const byClassKind: Record<string, number> = {};
@@ -97,9 +90,7 @@ export function whatIf(
   for (const call of ordered) {
     const asking = call.parts.filter(asks);
     if (asking.length === 0) continue;
-    const keyOf = (o: WhatIfObs) =>
-      `${grant.scope === "session" ? o.sessionId : o.project}\u0000${o.class}\u0000${o.kind}\u0000${o.target ?? ""}`;
-    const open = grantMs > 0 ? asking.filter((o) => (grants.get(keyOf(o)) ?? -Infinity) < o.t) : asking;
+    const open = grantMs > 0 ? asking.filter((o) => expiry(o) < o.t) : asking;
     if (open.length === 0) {
       coveredByGrant++;
       continue;
@@ -107,10 +98,19 @@ export function whatIf(
     askTimes.push(call.t);
     askParts += open.length;
     for (const cls of new Set(open.map((o) => o.class))) byClass[cls] = (byClass[cls] ?? 0) + 1;
-    for (const ck of new Set(open.map((o) => `${o.class}/${o.kind}`)))
+    for (const ck of new Set(open.map((o) => o.ck)))
       byClassKind[ck] = (byClassKind[ck] ?? 0) + 1;
     // Approving the call approves each of its parts that asks
-    if (grantMs > 0) for (const o of asking) grants.set(keyOf(o), call.t + grantMs);
+    if (grantMs > 0)
+      for (const o of asking) {
+        const scope = scopeOf(o);
+        let inScope = grants.get(scope);
+        if (!inScope) {
+          inScope = new Map();
+          grants.set(scope, inScope);
+        }
+        inScope.set(o.ckt, call.t + grantMs);
+      }
   }
 
   const gaps = askTimes.slice(1).map((t, i) => t - askTimes[i]).sort((a, b) => a - b);

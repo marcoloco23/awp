@@ -11,6 +11,7 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `classifyToolCall`, `gatePolicyAction`, `redactText` and `DEFAULT_FLEET_POLICY` in `@agent-workspace/utils`, also importable as `@agent-workspace/utils/gate` without loading the rest of the package.
 - `appendWorkspaceEvents` in `@agent-workspace/store`: appends to the event log of a Markdown workspace under the workspace lock without loading the workspace, at a cost that does not grow with the log.
 - `@agent-workspace/agent/policy-engine` as an import path for the policy engine alone.
+- A Gate section in the dashboard (`/gate`): how often the gate would have asked per day, activity by class and verdict, breakdowns by class, project, session and target with CSV and JSON export, a what-if panel for rules and grant lengths, the ledger's chain check and an approvals queue for enforce mode. It reads the fleet workspace (`AWP_FLEET_DIR`) and never writes the policy.
 
 ## 0.11.0 — unreleased
 

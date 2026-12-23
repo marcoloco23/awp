@@ -40,12 +40,14 @@ npm run dev --workspace=packages/awp-dashboard
 |----------|-------------|---------|
 | `AWP_STORE_URL` | Live approval store connection (SQLite or PostgreSQL) | Workspace files |
 | `AWP_WORKSPACE` | Path to the AWP workspace to display | Current directory |
+| `AWP_FLEET_DIR` | Fleet workspace the Gate section reads | `~/.awp/fleet` |
 
 ## Pages
 
 | Route | Description |
 |-------|-------------|
 | `/` | Overview dashboard with identity, projects, tasks |
+| `/gate` | What the shadow gate saw, its health and the ledger's integrity; also `/gate/breakdowns`, `/gate/what-if`, `/gate/approvals` |
 | `/projects` | Project list |
 | `/projects/[slug]` | Project detail with tasks |
 | `/reputation` | Agent reputation list |

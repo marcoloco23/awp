@@ -9,8 +9,9 @@
  *
  * The fleet directory must not exist yet (or be empty). It needs a built CLI
  * (`npm run build`): the workspace is created with `awp gate init` and the
- * projects are registered with `awp gate install`. Nothing outside the given
- * directory is written; `AWP_FLEET_DIR` is set to it for every CLI call.
+ * projects are registered with `awp gate install`. The projects are created in
+ * `<fleet-dir>-projects` next to it; nothing else is written. `AWP_FLEET_DIR` is
+ * set to the given directory for every CLI call.
  */
 
 import { execFileSync } from "node:child_process";

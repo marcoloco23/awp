@@ -200,7 +200,7 @@ it("keeps the compact fields the report needs", async () => {
   await fresh(reader);
   const [a, b] = reader.observations;
   expect(a.project).toBe("/work/app");
-  expect(a.call).toMatch(/^\u0000#/);
+  expect(a.call).not.toBe(b.call);
   expect(a.target).toBe("");
-  expect(b).toMatchObject({ project: "app", call: `s1\u0000${b.toolUseId}`, moreParts: 3, approver: "user:owner", policyHash: "abc" });
+  expect(b).toMatchObject({ project: "app", ck: "push-merge-main/git-push-main", ce: "push-merge-main/write", moreParts: 3, approver: "user:owner", policyHash: "abc" });
 });

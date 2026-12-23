@@ -8,11 +8,12 @@ import type { GateBreakdownRow, GateObs, GateSeriesBucket } from "./types";
 
 export type BreakdownDimension = "kind" | "repo" | "session" | "target";
 
+/** Row keys: strings the reader made once per distinct value */
 const ROW_KEY: Record<BreakdownDimension, (o: GateObs) => string> = {
-  kind: (o) => `${o.class}\u0000${o.kind}\u0000${o.effect}`,
+  kind: (o) => o.cke,
   repo: (o) => o.project,
   session: (o) => o.sessionId,
-  target: (o) => `${o.class}\u0000${o.kind}\u0000${o.target ?? ""}`,
+  target: (o) => o.ckt,
 };
 
 const ROW_COLS: Record<BreakdownDimension, (o: GateObs) => Record<string, string>> = {
@@ -36,7 +37,7 @@ const ROW_LABEL: Record<BreakdownDimension, (o: GateObs) => string> = {
 export function breakdown(observations: readonly GateObs[], dimension: BreakdownDimension): GateBreakdownRow[] {
   const rows = new Map<
     string,
-    GateBreakdownRow & { callSet: Set<string>; askSet: Set<string>; sessionSet: Set<string>; firstT: number; lastT: number }
+    GateBreakdownRow & { callSet: Set<number>; askSet: Set<number>; sessionSet: Set<string>; firstT: number; lastT: number }
   >();
   for (const o of observations) {
     const key = ROW_KEY[dimension](o);
@@ -126,7 +127,7 @@ export function series(
   const buckets = new Map<string, GateSeriesBucket>();
   for (const bucket of bucketsOf(since, until, granularity))
     buckets.set(bucket, { bucket, byClass: {}, calls: 0, askCalls: 0, allowCalls: 0, denyCalls: 0 });
-  const calls = new Map<string, { bucket: string; classes: Set<string>; ask: boolean; deny: boolean }>();
+  const calls = new Map<number, { bucket: string; classes: Set<string>; ask: boolean; deny: boolean }>();
   for (const o of observations) {
     let call = calls.get(o.call);
     if (!call) {

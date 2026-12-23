@@ -5,7 +5,7 @@ import { breakdown, bucketsOf, pageOf, series, sortObservations, toCsv } from ".
 import type { GateObs } from "./types";
 
 let n = 0;
-function obs(at: Date, over: Partial<GateObs> = {}): GateObs {
+function raw(at: Date, over: Partial<GateObs>): GateObs {
   n++;
   return {
     seq: n,
@@ -26,9 +26,25 @@ function obs(at: Date, over: Partial<GateObs> = {}): GateObs {
     rule: "capability_approval",
     reason: "Push to the main branch",
     project: "app",
-    call: `s1\u0000t${n}`,
+    call: n,
     day: localDay(at),
+    ck: "",
+    ce: "",
+    cke: "",
+    ckt: "",
     ...over,
+  };
+}
+
+/** An observation with the keys the reader makes */
+function obs(at: Date, over: Partial<GateObs> = {}): GateObs {
+  const o = raw(at, over);
+  return {
+    ...o,
+    ck: `${o.class}/${o.kind}`,
+    ce: `${o.class}/${o.effect}`,
+    cke: `${o.class}/${o.kind}/${o.effect}`,
+    ckt: `${o.class}\u0000${o.kind}\u0000${o.target ?? ""}`,
   };
 }
 
@@ -36,8 +52,8 @@ const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 15);
 
 describe("breakdowns and series", () => {
   const list = [
-    obs(at(1, 9), { call: "c1" }),
-    obs(at(1, 9), { call: "c1", class: "cloud-prod", kind: "terraform", target: "terraform apply" }),
+    obs(at(1, 9), { call: 1000 }),
+    obs(at(1, 9), { call: 1000, class: "cloud-prod", kind: "terraform", target: "terraform apply" }),
     obs(at(1, 11), { verdict: "allow", kind: "git-push-force", target: "origin/feat" }),
     obs(at(2, 10), { sessionId: "s2", project: "infra", class: "cloud-prod", kind: "aws", effect: "read", verdict: "allow", target: "s3 ls" }),
     obs(at(2, 12), { sessionId: "s2", project: "infra", class: "cloud-prod", kind: "aws", verdict: "deny", target: "ecs update-service" }),

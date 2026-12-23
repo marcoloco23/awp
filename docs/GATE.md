@@ -130,3 +130,7 @@ If a hook is stopped in the middle of a write, the last line of the event log is
 - MCP tools other than: Slack and email sends, pull request merges and file writes to `main`, and tools named like a purchase. MCP tools that deploy, change a database or charge money are counted as other calls.
 - Sessions in projects where the hook is not installed, or where its entry is gone (see `awp gate status`).
 - Size: the event log grows by one line per risky part and is never pruned.
+
+## Dashboard
+
+The dashboard (`packages/awp-dashboard`) has a Gate section at `/gate` that reads the fleet workspace (`AWP_FLEET_DIR`, else `~/.awp/fleet`) and never creates it: the headline is the same asks per day as `awp gate report`, with activity over time, breakdowns by class, project, session and target (CSV and JSON export), the hook's health, a check of the event log's hash chain, and a what-if panel that recomputes the asks for other rules and grant lengths and shows a policy to copy without writing it. Its approvals queue stays empty in shadow mode. Next binds to all interfaces unless told otherwise, so start it with `-H 127.0.0.1`.

@@ -6,7 +6,7 @@
 
 import type { GateFilters, GateObs, GateRangeKey } from "./types";
 
-const RANGES: Record<Exclude<GateRangeKey, "custom">, number> = {
+const RANGES: Record<Exclude<GateRangeKey, "custom" | "all">, number> = {
   "24h": 86_400_000,
   "7d": 7 * 86_400_000,
   "30d": 30 * 86_400_000,
@@ -17,6 +17,7 @@ export const RANGE_LABELS: Record<GateRangeKey, string> = {
   "7d": "7 days",
   "30d": "30 days",
   custom: "Custom",
+  all: "All time",
 };
 
 /** The filter keys that narrow observations, in display order */
@@ -39,7 +40,7 @@ export function parseFilters(params: Params | Record<string, string | string[] |
   };
   const range = get("range");
   const filters: GateFilters = {
-    range: range === "24h" || range === "30d" || range === "custom" ? range : "7d",
+    range: range === "24h" || range === "30d" || range === "custom" || range === "all" ? range : "7d",
   };
   if (filters.range === "custom") {
     filters.from = clean(get("from"));
@@ -85,6 +86,7 @@ function localTime(value: string | undefined, endOfDay: boolean): number | null 
  * future is now.
  */
 export function resolveRange(filters: GateFilters, now: Date): { since: Date; until: Date } {
+  if (filters.range === "all") return { since: new Date(0), until: now };
   if (filters.range !== "custom") return { since: new Date(now.getTime() - RANGES[filters.range]), until: now };
   const until = Math.min(localTime(filters.to, true) ?? now.getTime(), now.getTime());
   let since = localTime(filters.from, false) ?? until - RANGES["7d"];
