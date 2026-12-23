@@ -1,5 +1,5 @@
 import { Suspense, type ReactNode } from "react";
-import { Eye } from "lucide-react";
+import { Eye, KeyRound } from "lucide-react";
 import { FleetMissing } from "@/components/gate/FleetMissing";
 import { GateNav } from "@/components/gate/GateNav";
 import { gateContext } from "@/lib/gate/service";
@@ -14,9 +14,14 @@ export default function GateLayout({ children }: { children: ReactNode }) {
       <header className="space-y-1">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">Gate</h1>
-          {ctx.exists && (
+          {ctx.exists && ctx.mode === "shadow" && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--info)]/30 bg-[var(--info-dim)] px-2.5 py-0.5 text-xs text-[var(--info)]">
               <Eye size={12} aria-hidden /> Shadow mode · records, never blocks
+            </span>
+          )}
+          {ctx.exists && ctx.mode === "signed" && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--warning)]/30 bg-[var(--warning-dim)] px-2.5 py-0.5 text-xs text-[var(--warning)]">
+              <KeyRound size={12} aria-hidden /> Approver key · decisions are signed with the passphrase
             </span>
           )}
         </div>

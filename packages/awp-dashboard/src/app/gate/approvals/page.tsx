@@ -1,6 +1,7 @@
+import { headers } from "next/headers";
 import { GateQueue } from "@/components/gate/GateQueue";
-import { gateApprovals } from "@/lib/gate/approvals";
-import { gateContext } from "@/lib/gate/service";
+import { gateApprovals, waitAlertMinutes } from "@/lib/gate/approvals";
+import { gateContext, gateSigning } from "@/lib/gate/service";
 import { interruptedCommitNotice } from "@/lib/governance";
 
 export const dynamic = "force-dynamic";
@@ -9,8 +10,13 @@ export const metadata = { title: "Gate approvals" };
 export default async function GateApprovalsPage() {
   const ctx = gateContext();
   if (!ctx.exists) return null;
-  const items = await gateApprovals(ctx.fleet).list();
+  const approvals = gateApprovals(ctx.fleet);
+  const items = await approvals.list();
   const notice = await interruptedCommitNotice({ root: ctx.fleet, ignoreEnvStore: true });
+  const signed =
+    approvals.mode === "signed"
+      ? { grants: approvals.grants(), signing: gateSigning(ctx.fleet, (await headers()).get("host") ?? "") }
+      : {};
   return (
     <>
       {notice && (
@@ -21,7 +27,13 @@ export default async function GateApprovalsPage() {
           {notice}
         </div>
       )}
-      <GateQueue mode={ctx.mode} initialItems={items} now={new Date().toISOString()} />
+      <GateQueue
+        mode={ctx.mode}
+        initialItems={items}
+        now={new Date().toISOString()}
+        waitAlertMinutes={waitAlertMinutes()}
+        {...signed}
+      />
     </>
   );
 }
