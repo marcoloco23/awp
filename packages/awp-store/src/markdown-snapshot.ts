@@ -1134,7 +1134,11 @@ async function readMetaMapStrict(path: string, label: string): Promise<Record<st
  * The event log is never rewritten: `commit()` appends the events the session logged,
  * before it writes any file, and notes the files in `.awp/store/commit.json` until
  * they are written. Opening a session finishes such a commit when its events are in
- * the log, and drops it when they are not, so the files never get ahead of the log.
+ * the log, and drops it when they are not, so the files never get ahead of the log;
+ * it throws when it cannot, and says why (see `finishInterruptedCommit`).
+ * The record and the log are flushed to disk before the files are written, which
+ * makes the order hold for a killed process; the files and the record's removal are
+ * not flushed, so after a power loss a file can be behind the log.
  * On a `SqliteStore` with an intact last event the log is not loaded either until the
  * session reads it (`events.list`, `events.verifyChain`), so a session that only logs,
  * such as an approval decision, costs the same however long the log is; the summary in
