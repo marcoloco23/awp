@@ -8,23 +8,9 @@
  * until the fleet policy, or a project, names a class to enforce.
  */
 
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { PartialGovernancePolicy } from "@agent-workspace/core";
 import {
   appendWorkspaceEvents,
@@ -35,12 +21,7 @@ import {
   type SocietyStore,
 } from "@agent-workspace/store";
 import { atomicWriteFile, withStoreLock } from "@agent-workspace/utils";
-import {
-  classifyToolCall,
-  GATE_KINDS,
-  redactText,
-  type GateClassification,
-} from "@agent-workspace/utils/gate";
+import { redactText, type GateClassification } from "@agent-workspace/utils/gate";
 import {
   approvalPaths,
   ApproverKeyError,
@@ -50,7 +31,6 @@ import {
   issueGrant,
   listGrants,
   loadTrustAnchor,
-  policySignatureProblem,
   readGrant,
   retireGrant,
   signPolicy,
@@ -62,11 +42,7 @@ import {
   type UnlockedKey,
 } from "@agent-workspace/utils/gate-approval";
 import { callDigest } from "@agent-workspace/utils/gate-digest";
-import {
-  classifyTamper,
-  GATE_TAMPER_CLASS,
-  GATE_TAMPER_KINDS,
-} from "@agent-workspace/utils/gate-tamper";
+import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
 import {
   cleanName,
   gatePaths,
@@ -78,235 +54,41 @@ import {
   TALLY_REPAIRED,
 } from "./gate-fast.js";
 import {
+  askedFile,
+  cleanCall,
+  GATE_EVENTS,
+  modeOf,
+  pendingIndexFile,
+  TALLY_FAIL_CLOSED,
+  TALLY_FAIL_OPEN,
+  type GateMode,
+  type GateStrategy,
+  grantIdOf,
+  isObject,
+  onErrorOf,
+  parseGateSettings,
+  projectGateFile,
+  checkModeKey,
+  rememberAsk,
+  stripPart,
+  tallyFailure,
+  triageGateCall,
+  type GateCall,
+  type GatePart,
+  type GateSettings,
+  type GateTriage,
+  type PendingEntry,
+} from "./gate-enforce-fast.js";
+import {
   describePolicy,
   evaluateGate,
   GATE_EVENT,
   gateActor,
   loadFleetPolicy,
   type FleetPolicy,
-  type GateVerdict,
 } from "./gate.js";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Settings: the `gate` section of the fleet policy
-// ─────────────────────────────────────────────────────────────────────────────
-
-export type GateMode = "shadow" | "enforce";
-export type GateOnError = "allow" | "deny";
-export type GateStrategy = "queue" | "ask";
-
-/** Every class a mode can be set for, with its kinds */
-export const GATE_MODE_KINDS: Record<string, readonly string[]> = {
-  ...GATE_KINDS,
-  [GATE_TAMPER_CLASS]: GATE_TAMPER_KINDS,
-};
-
-/** Longest wait for a decision inside one hook run */
-export const GATE_WAIT_MAX_SECONDS = 45;
-
-/** Event types of the enforcing gate in the fleet workspace's event log */
-export const GATE_EVENTS = {
-  /** One enforced part of a call and what the gate did with it */
-  enforced: "GATE_ENFORCED",
-  requested: "GATE_APPROVAL_REQUESTED",
-  decided: "GATE_APPROVAL_DECIDED",
-  consumed: "GATE_APPROVAL_CONSUMED",
-  expired: "GATE_APPROVAL_EXPIRED",
-  /** A decision in the store that carries no valid signature and was not honoured */
-  ignored: "GATE_DECISION_IGNORED",
-  grantIssued: "GATE_GRANT_ISSUED",
-  grantUsed: "GATE_GRANT_USED",
-  grantRevoked: "GATE_GRANT_REVOKED",
-  /** An enforced call that was let through because the gate could not decide */
-  failOpen: "GATE_FAIL_OPEN",
-  /** An enforced call that was stopped because the gate could not decide */
-  failClosed: "GATE_FAIL_CLOSED",
-  modeSet: "GATE_MODE_SET",
-  keyPinned: "GATE_KEY_PINNED",
-  policySigned: "GATE_POLICY_SIGNED",
-  askDeferred: "GATE_ASK_DEFERRED",
-  askAllowed: "GATE_ASK_ALLOWED",
-} as const;
-
-/** Tally lines of the enforcing gate (see `gate-fast.ts`) */
-export const TALLY_FAIL_OPEN = "!failopen";
-export const TALLY_FAIL_CLOSED = "!failclosed";
-
-/** The `gate` section of the fleet policy, with defaults filled in */
-export interface GateSettings {
-  /** `<class>` or `<class>/<kind>` to its mode; what is not named is in shadow */
-  modes: Record<string, GateMode>;
-  /** `<class>` to what happens when the gate cannot decide; see `onErrorOf` for the defaults */
-  onError: Record<string, GateOnError>;
-  strategy: GateStrategy;
-  waitSeconds: number;
-  pendingTtlMinutes: number;
-  approvedTtlMinutes: number;
-  notify: { command?: string; afterMinutes: number };
-}
-
-export const GATE_DEFAULTS = {
-  strategy: "queue" as GateStrategy,
-  waitSeconds: 0,
-  pendingTtlMinutes: 24 * 60,
-  approvedTtlMinutes: 60,
-  notifyAfterMinutes: 10,
-};
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
-/** Check a `<class>` or `<class>/<kind>` name; returns it, or throws with the names there are */
-export function checkModeKey(key: string): string {
-  const [cls, kind, extra] = key.split("/");
-  const kinds = GATE_MODE_KINDS[cls];
-  if (!kinds || extra !== undefined)
-    throw new Error(
-      `Unknown class "${key}". Classes: ${Object.keys(GATE_MODE_KINDS).join(", ")}; a kind is written <class>/<kind>.`
-    );
-  if (kind !== undefined && !kinds.includes(kind))
-    throw new Error(`Unknown kind "${kind}" of ${cls}. Kinds: ${kinds.join(", ")}.`);
-  return key;
-}
-
-function minutes(value: unknown, fallback: number, name: string, max: number): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > max)
-    throw new Error(`gate.${name} must be a number of minutes between 0 and ${max}`);
-  return value;
-}
-
-/** Read the `gate` section of a policy. Throws on a value it does not know: a typo must not mean "shadow". */
-export function parseGateSettings(policy: unknown): GateSettings {
-  const gate = isObject(policy) ? policy.gate : undefined;
-  if (gate !== undefined && !isObject(gate)) throw new Error("gate must be an object");
-  const g = gate ?? {};
-  const modes: Record<string, GateMode> = {};
-  if (g.modes !== undefined) {
-    if (!isObject(g.modes)) throw new Error("gate.modes must be an object");
-    for (const [key, mode] of Object.entries(g.modes)) {
-      checkModeKey(key);
-      if (mode !== "shadow" && mode !== "enforce")
-        throw new Error(`gate.modes["${key}"] must be "shadow" or "enforce"`);
-      modes[key] = mode;
-    }
-  }
-  const onError: Record<string, GateOnError> = {};
-  if (g.onError !== undefined) {
-    if (!isObject(g.onError)) throw new Error("gate.onError must be an object");
-    for (const [cls, value] of Object.entries(g.onError)) {
-      if (!GATE_MODE_KINDS[cls]) throw new Error(`gate.onError names an unknown class "${cls}"`);
-      if (value !== "allow" && value !== "deny")
-        throw new Error(`gate.onError["${cls}"] must be "allow" or "deny"`);
-      onError[cls] = value;
-    }
-  }
-  if (g.strategy !== undefined && g.strategy !== "queue" && g.strategy !== "ask")
-    throw new Error('gate.strategy must be "queue" or "ask"');
-  const wait = g.waitSeconds ?? GATE_DEFAULTS.waitSeconds;
-  if (typeof wait !== "number" || wait < 0 || wait > GATE_WAIT_MAX_SECONDS)
-    throw new Error(`gate.waitSeconds must be between 0 and ${GATE_WAIT_MAX_SECONDS}`);
-  const notify = g.notify ?? {};
-  if (!isObject(notify)) throw new Error("gate.notify must be an object");
-  if (notify.command !== undefined && typeof notify.command !== "string")
-    throw new Error("gate.notify.command must be a string");
-  return {
-    modes,
-    onError,
-    strategy: (g.strategy as GateStrategy | undefined) ?? GATE_DEFAULTS.strategy,
-    waitSeconds: wait,
-    pendingTtlMinutes: minutes(
-      g.pendingTtlMinutes,
-      GATE_DEFAULTS.pendingTtlMinutes,
-      "pendingTtlMinutes",
-      30 * 24 * 60
-    ),
-    approvedTtlMinutes: minutes(
-      g.approvedTtlMinutes,
-      GATE_DEFAULTS.approvedTtlMinutes,
-      "approvedTtlMinutes",
-      GRANT_MAX_MINUTES
-    ),
-    notify: {
-      ...(typeof notify.command === "string" && notify.command.trim() !== ""
-        ? { command: notify.command }
-        : {}),
-      afterMinutes: minutes(
-        notify.afterMinutes,
-        GATE_DEFAULTS.notifyAfterMinutes,
-        "notify.afterMinutes",
-        7 * 24 * 60
-      ),
-    },
-  };
-}
-
-/** What a project adds to the fleet policy: classes it enforces on its own */
-export interface ProjectGate {
-  file: string;
-  modes: Record<string, GateMode>;
-}
-
-/** Path of a project's gate file */
-export const projectGateFile = (projectDir: string): string =>
-  join(projectDir, ".awp", "gate.json");
-
-/**
- * The gate file of the project that contains `dir` (`.awp/gate.json`, looked
- * for in `dir` and its parents). A project can only add `enforce`: a `shadow`
- * entry in it changes nothing. Throws when the file is there and cannot be read.
- */
-export function loadProjectGate(dir: string): ProjectGate | undefined {
-  for (let at = resolve(dir), depth = 0; depth < 40; at = dirname(at), depth++) {
-    const file = projectGateFile(at);
-    if (existsSync(file)) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(readFileSync(file, "utf-8"));
-      } catch {
-        throw new Error(`Cannot read the project gate file ${file}: not valid JSON`);
-      }
-      const modes = parseGateSettings({ gate: { modes: isObject(parsed) ? parsed.modes : {} } });
-      return { file, modes: modes.modes };
-    }
-    if (dirname(at) === at) break;
-  }
-  return undefined;
-}
-
-/** True when any class or kind is enforced, by the fleet or the project */
-export function anyEnforced(settings: GateSettings, project?: ProjectGate): boolean {
-  return [...Object.values(settings.modes), ...Object.values(project?.modes ?? {})].includes(
-    "enforce"
-  );
-}
-
-/**
- * The mode of a class and kind. A kind's own entry in the fleet policy wins
- * over its class's. A project's `enforce` wins over the fleet's `shadow`,
- * never the other way round. `gate-tamper` is enforced as soon as anything is:
- * a gate that can be switched off from inside is not enforcing.
- */
-export function modeOf(
-  settings: GateSettings,
-  cls: string,
-  kind: string,
-  project?: ProjectGate
-): GateMode {
-  if (cls === GATE_TAMPER_CLASS) return anyEnforced(settings, project) ? "enforce" : "shadow";
-  const fleet = settings.modes[`${cls}/${kind}`] ?? settings.modes[cls] ?? "shadow";
-  const own = project?.modes[`${cls}/${kind}`] ?? project?.modes[cls] ?? "shadow";
-  return fleet === "enforce" || own === "enforce" ? "enforce" : "shadow";
-}
-
-/**
- * What happens to an enforced call of a class when the gate cannot decide.
- * The defaults: `gate-tamper` is denied, every other class is let through and
- * the pass is recorded as a fail-open.
- */
-export function onErrorOf(settings: GateSettings | undefined, cls: string): GateOnError {
-  return settings?.onError[cls] ?? (cls === GATE_TAMPER_CLASS ? "deny" : "allow");
-}
+export * from "./gate-enforce-fast.js";
 
 /** The policy without its `gate` section, as the policy engine reads it */
 function enginePolicy(policy: PartialGovernancePolicy): PartialGovernancePolicy {
@@ -317,31 +99,6 @@ function enginePolicy(policy: PartialGovernancePolicy): PartialGovernancePolicy 
 // ─────────────────────────────────────────────────────────────────────────────
 // The call and the decision
 // ─────────────────────────────────────────────────────────────────────────────
-
-/** A tool call as any harness adapter hands it over */
-export interface GateCall {
-  harness: string;
-  sessionId: string;
-  tool: string;
-  input: unknown;
-  cwd: string;
-  toolUseId?: string;
-  /** The harness's permission mode, when it has one (`default`, `dontAsk`, `bypassPermissions`, ...) */
-  permissionMode?: string;
-  /** Set when the call comes from a subagent */
-  agentId?: string;
-}
-
-/** One risky part of a call with its mode and the engine's verdict */
-export interface GatePart {
-  class: string;
-  kind: string;
-  effect: string;
-  target?: string;
-  summary: string;
-  mode: GateMode;
-  verdict?: GateVerdict;
-}
 
 /** What the adapter has to do with the call */
 export interface GateDecision {
@@ -382,6 +139,8 @@ export interface DecideOptions {
   home?: string;
   /** Directory of the built CLI, protected like the fleet workspace */
   cliDir?: string;
+  /** The first look at the call, when the caller has already taken it */
+  triage?: GateTriage;
   /** Milliseconds left for this decision; the wait for the workspace lock stays inside it */
   remaining?: () => number;
   /** Called when the events of the call are in the log */
@@ -395,7 +154,6 @@ export interface DecideOptions {
 }
 
 const ID_MAX = 64;
-const PARTS_MAX = 50;
 /** Longest wait for the fleet workspace lock on the path of an enforced call */
 export const ENFORCE_LOCK_BUDGET_MS = 2500;
 
@@ -439,46 +197,6 @@ const argsOf = (record: ApprovalRecord): GateApprovalArgs =>
 
 const newId = (prefix: string): string => `${prefix}-${randomBytes(4).toString("hex")}`;
 
-/** Protected places of the tamper rules for one call */
-function tamperContext(fleet: string, call: GateCall, options: DecideOptions) {
-  const home = options.home ?? homedir();
-  const project = (() => {
-    try {
-      return loadProjectGate(call.cwd)?.file;
-    } catch {
-      return undefined;
-    }
-  })();
-  return {
-    cwd: call.cwd,
-    home,
-    roots: [
-      { path: fleet, label: "fleet" },
-      ...(options.cliDir ? [{ path: options.cliDir, label: "cli" }] : []),
-    ],
-    files: [projectGateFile(call.cwd), ...(project ? [project] : [])],
-    realpath: (path: string): string => {
-      // The nearest existing parent with links resolved, plus the rest
-      let rest = "";
-      for (let at = path; ; ) {
-        try {
-          return realpathSync(at) + rest;
-        } catch {
-          const parent = dirname(at);
-          if (parent === at) return path;
-          rest = `/${basename(at)}${rest}`;
-          at = parent;
-        }
-      }
-    },
-    vars: {
-      AWP_FLEET_DIR: fleet,
-      CLAUDE_PROJECT_DIR: (options.env ?? process.env).CLAUDE_PROJECT_DIR ?? call.cwd,
-    },
-    ignoreCase: process.platform === "darwin" || process.platform === "win32",
-  };
-}
-
 function partLine(part: GatePart): string {
   return `${part.summary} (${part.class}/${part.kind}${part.target ? `, ${part.target}` : ""})`;
 }
@@ -512,12 +230,6 @@ function callContext(call: GateCall, git: { repo?: string; branch?: string }) {
   };
 }
 
-/** Count a fail-open or fail-closed where no lock is needed, so it shows even when the log cannot be written */
-function tallyFailure(fleet: string, open: boolean, parts: GatePart[], now: Date): void {
-  for (const part of parts.filter((p) => p.mode === "enforce"))
-    tally(fleet, `${open ? TALLY_FAIL_OPEN : TALLY_FAIL_CLOSED}:${part.class}`, now);
-}
-
 /**
  * Decide one tool call. Never throws: when the gate cannot decide, the call is
  * let through or stopped by the `onError` setting of its enforced classes, and
@@ -533,58 +245,24 @@ export async function decideGateCall(
   options: DecideOptions = {}
 ): Promise<GateDecision> {
   const now = options.now ?? new Date();
-  const env = options.env ?? process.env;
-  const call: GateCall = {
-    ...rawCall,
-    sessionId: cleanName(rawCall.sessionId, ID_MAX),
-    ...(rawCall.toolUseId !== undefined ? { toolUseId: cleanName(rawCall.toolUseId, ID_MAX) } : {}),
-    ...(rawCall.agentId !== undefined ? { agentId: cleanName(rawCall.agentId, ID_MAX) } : {}),
-  };
-  const git = gitInfo(call.cwd);
-  const context = callContext(call, git);
+  const call = cleanCall(rawCall);
+  const triage = options.triage ?? triageGateCall(fleet, call, options);
+  if (triage.kind === "shadow") return { action: "pass", via: "not-enforced", parts: [] };
   const actorDid = gateActor(call);
-  const anchor = loadTrustAnchor(fleet, env);
-  const keyExists = anchor !== undefined || existsSync(approvalPaths(fleet).key);
 
-  const classify = (): GateClassification[] =>
-    classifyToolCall(
-      {
-        harness: "claude-code",
-        tool: call.tool,
-        input: call.input,
-        cwd: call.cwd,
-        ...(git.branch !== undefined ? { gitBranch: git.branch } : {}),
-      },
-      { resolveBranch: (dir) => gitInfo(dir).branch }
-    );
-
-  // ── Policy ────────────────────────────────────────────────────────────────
-  let fleetPolicy: FleetPolicy;
-  let settings: GateSettings;
-  let project: ProjectGate | undefined;
-  try {
-    fleetPolicy = await loadFleetPolicy(fleet);
-    settings = parseGateSettings(fleetPolicy.policy);
-    project = loadProjectGate(call.cwd);
-    if (keyExists) {
-      const problem = policySignatureProblem(fleet, fleetPolicy.policy, anchor);
-      if (problem) throw new Error(problem);
-    }
-  } catch (err) {
-    // Without an approver key the gate was never switched to enforce: shadow, as before
-    if (!keyExists) return { action: "pass", via: "not-enforced", parts: [] };
-    // With a key, a policy that cannot be trusted stops every risky call: letting
-    // them through would make damaging the policy file the way past the gate
-    const found = [...classify(), ...classifyTamper(call, tamperContext(fleet, call, options))];
-    if (found.length === 0) return { action: "pass", via: "not-enforced", parts: [] };
-    const parts: GatePart[] = found.slice(0, PARTS_MAX).map((c) => ({ ...c, mode: "enforce" }));
-    const error = redactText((err as Error).message, 200);
+  if (triage.kind === "rejected") {
+    const { parts, error } = triage;
     tallyFailure(fleet, false, parts, now);
     logGateLine(fleet, "policy", error, now);
     await record(fleet, actorDid, now, options, [
       {
         type: GATE_EVENTS.failClosed,
-        payload: { ...context, cause: "policy", error, parts: parts.map(stripPart) },
+        payload: {
+          ...callContext(call, gitInfo(call.cwd)),
+          cause: "policy",
+          error,
+          parts: parts.map(stripPart),
+        },
       },
     ]);
     return {
@@ -599,19 +277,11 @@ export async function decideGateCall(
     };
   }
 
-  // ── Classification ────────────────────────────────────────────────────────
-  if (!anyEnforced(settings, project)) return { action: "pass", via: "not-enforced", parts: [] };
-  const risky = classify();
-  const tamper = classifyTamper(call, tamperContext(fleet, call, options));
-  const all = [...tamper, ...risky];
-  const found = all.slice(0, PARTS_MAX);
-  const parts: GatePart[] = found.map((c) => ({
-    ...c,
-    mode: modeOf(settings, c.class, c.kind, project),
-  }));
+  const { settings, parts, anchor, git } = triage;
+  const fleetPolicy = describePolicy(triage.policy as PartialGovernancePolicy);
+  const context = callContext(call, git);
   const enforced = parts.filter((p) => p.mode === "enforce");
-  if (enforced.length === 0) return { action: "pass", via: "not-enforced", parts };
-  if (all.length > found.length) tally(fleet, TALLY_OVERFLOW, now);
+  if (triage.more > 0) tally(fleet, TALLY_OVERFLOW, now);
   options.onEnforced?.(
     parts,
     enforced.some((p) => onErrorOf(settings, p.class) === "deny")
@@ -733,7 +403,11 @@ export async function decideGateCall(
               repairTornTail: true,
               onRepair: (savedTo) => {
                 tally(fleet, TALLY_REPAIRED, now);
-                logGateLine(fleet, "log", `the last line of the event log was cut off; saved to ${savedTo}`);
+                logGateLine(
+                  fleet,
+                  "log",
+                  `the last line of the event log was cut off; saved to ${savedTo}`
+                );
               },
             }
           );
@@ -967,20 +641,6 @@ export async function decideGateCall(
   }
 }
 
-const stripPart = (part: {
-  class: string;
-  kind: string;
-  effect: string;
-  target?: string;
-  summary: string;
-}) => ({
-  class: part.class,
-  kind: part.kind,
-  effect: part.effect,
-  ...(part.target !== undefined ? { target: part.target } : {}),
-  summary: part.summary,
-});
-
 /** Append events outside a decision's own lock; a failure is logged and never thrown */
 async function record(
   fleet: string,
@@ -1011,10 +671,6 @@ async function record(
 function grantFor(fleet: string, record: ApprovalRecord): Grant | undefined {
   return readGrant(fleet, grantIdOf(record.id));
 }
-
-/** Id of the grant of a `once` approval: one per request */
-export const grantIdOf = (approvalId: string): string =>
-  `grant-${approvalId.replace(/^approval:gate-/, "").replace(/[^\w.-]/g, "_")}`;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Expiry
@@ -1087,19 +743,6 @@ export async function sweepExpired(
 // Notification without a daemon
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** One pending request in `gate/pending.json`, the small file every hook run reads */
-export interface PendingEntry {
-  id: string;
-  createdAt: string;
-  class: string;
-  kind: string;
-  target?: string;
-  repo?: string;
-}
-
-const pendingIndexFile = (fleet: string): string => join(gatePaths(fleet).dir, "pending.json");
-const notifyDir = (fleet: string): string => join(gatePaths(fleet).dir, "notify");
-
 /** Rewrite `gate/pending.json` from the store. The caller holds the workspace lock. */
 export async function writePendingIndex(fleet: string, store: SocietyStore): Promise<void> {
   const pending: PendingEntry[] = (await store.approvals.list({ status: "pending" }))
@@ -1118,110 +761,9 @@ export async function writePendingIndex(fleet: string, store: SocietyStore): Pro
   await atomicWriteFile(pendingIndexFile(fleet), JSON.stringify(pending) + "\n");
 }
 
-/** The pending requests as the last writer left them; empty when there is no file */
-export function readPendingIndex(fleet: string): PendingEntry[] {
-  try {
-    const parsed = JSON.parse(readFileSync(pendingIndexFile(fleet), "utf-8")) as unknown;
-    return Array.isArray(parsed) ? (parsed as PendingEntry[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Create a file only if it is not there; true when this call created it */
-function claim(file: string): boolean {
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    closeSync(openSync(file, "wx"));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Start the configured notify command for requests that have been pending
- * longer than `notify.afterMinutes`: once per request, at most one start per
- * minute for all of them together, detached, and never waited for. Costs one
- * small file read when nothing is due. Returns the ids notified. Never throws.
- */
-export function notifyIfDue(
-  fleet: string,
-  settings: Pick<GateSettings, "notify">,
-  now: Date = new Date(),
-  env: NodeJS.ProcessEnv = process.env
-): string[] {
-  try {
-    const command = settings.notify.command;
-    if (!command) return [];
-    const dir = notifyDir(fleet);
-    const due = readPendingIndex(fleet).filter(
-      (p) =>
-        now.getTime() - Date.parse(p.createdAt) >= settings.notify.afterMinutes * 60_000 &&
-        !existsSync(join(dir, `sent-${cleanName(p.id, 80)}`))
-    );
-    if (due.length === 0) return [];
-    const minute = Math.floor(now.getTime() / 60_000);
-    // One start per minute: whoever creates the minute's file notifies
-    if (existsSync(join(dir, `minute-${minute - 1}`)) || !claim(join(dir, `minute-${minute}`)))
-      return [];
-    const mine = due.filter((p) => claim(join(dir, `sent-${cleanName(p.id, 80)}`)));
-    try {
-      for (const name of readdirSync(dir)) {
-        const old = /^minute-(\d+)$/.exec(name);
-        if (old && Number(old[1]) < minute - 1) unlinkSync(join(dir, name));
-      }
-    } catch {
-      // Old claim files stay
-    }
-    if (mine.length === 0) return [];
-    const first = mine[0];
-    const child = spawn(command, {
-      shell: true,
-      detached: true,
-      stdio: "ignore",
-      env: {
-        ...env,
-        AWP_GATE_APPROVAL_ID: first.id.replace(/^approval:/, ""),
-        AWP_GATE_CLASS: `${first.class}/${first.kind}`,
-        AWP_GATE_TARGET: first.target ?? "",
-        AWP_GATE_REPO: first.repo ?? "",
-        AWP_GATE_AGE_MINUTES: String(
-          Math.floor((now.getTime() - Date.parse(first.createdAt)) / 60_000)
-        ),
-        AWP_GATE_PENDING_COUNT: String(mine.length),
-        AWP_GATE_APPROVAL_IDS: mine.map((p) => p.id.replace(/^approval:/, "")).join(" "),
-      },
-    });
-    child.on("error", () => undefined);
-    child.unref();
-    return mine.map((p) => p.id);
-  } catch {
-    return [];
-  }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // The harness's own prompt (`ask`)
 // ─────────────────────────────────────────────────────────────────────────────
-
-const askedFile = (fleet: string, toolUseId: string): string =>
-  join(gatePaths(fleet).dir, "asked", `${cleanName(toolUseId, ID_MAX)}.json`);
-
-function rememberAsk(fleet: string, toolUseId: string, approvalId: string, now: Date): void {
-  try {
-    const file = askedFile(fleet, toolUseId);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ approvalId, at: now.toISOString() }) + "\n");
-  } catch {
-    // The outcome of the prompt is then not recorded
-  }
-}
-
-/** True when the gate handed this tool call to the harness's prompt and has not heard back */
-export function wasAsked(fleet: string, toolUseId: string): boolean {
-  return existsSync(askedFile(fleet, toolUseId));
-}
 
 /**
  * The harness reports that a call ran which the gate had handed to its prompt:
@@ -1247,7 +789,10 @@ export async function recordAskAllowed(
   }
   const approvalId = asked.approvalId;
   if (typeof approvalId !== "string") return undefined;
-  const actorDid = gateActor({ harness: call.harness, sessionId: cleanName(call.sessionId, ID_MAX) });
+  const actorDid = gateActor({
+    harness: call.harness,
+    sessionId: cleanName(call.sessionId, ID_MAX),
+  });
   await withStoreLock(fleet, async () => {
     const closed = await withWorkspaceStore(
       fleet,
@@ -1339,7 +884,8 @@ async function withApprovals<T>(
       },
       { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
     );
-    if (events.length > 0) await appendWorkspaceEvents(fleet, events, undefined, { repairTornTail: true });
+    if (events.length > 0)
+      await appendWorkspaceEvents(fleet, events, undefined, { repairTornTail: true });
     return result;
   });
 }
@@ -1389,7 +935,8 @@ function findApproval(records: ApprovalRecord[], id: string): ApprovalRecord {
   const wanted = id.trim();
   const gate = records.filter(isGateApproval);
   const exact = gate.filter((r) => r.id === wanted || shortId(r.id) === wanted);
-  const matches = exact.length > 0 ? exact : gate.filter((r) => wanted.length >= 4 && r.id.endsWith(wanted));
+  const matches =
+    exact.length > 0 ? exact : gate.filter((r) => wanted.length >= 4 && r.id.endsWith(wanted));
   if (matches.length === 0) throw new GateDecisionError(`No gate approval "${id}".`);
   if (matches.length > 1)
     throw new GateDecisionError(`"${id}" matches ${matches.length} approvals; give the whole id.`);
@@ -1760,7 +1307,8 @@ export async function setFleetMode(
     const { policy } = await loadFleetPolicy(fleet);
     const before = parseGateSettings(policy);
     const [cls, kind] = key.split("/");
-    const previous = kind === undefined ? (before.modes[cls] ?? "shadow") : modeOf(before, cls, kind);
+    const previous =
+      kind === undefined ? (before.modes[cls] ?? "shadow") : modeOf(before, cls, kind);
     const raw = policy as PartialGovernancePolicy & { gate?: Record<string, unknown> };
     const modes = { ...((raw.gate?.modes as Record<string, GateMode> | undefined) ?? {}) };
     modes[key] = mode;
@@ -2011,47 +1559,4 @@ export function readGateEvents(fleet: string): EventRecord[] {
     }
   }
   return out;
-}
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers of the hook adapter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/** Directory of the built CLI that contains the module at `moduleUrl` (`.../dist`) */
-export function cliDirOf(moduleUrl: string): string {
-  // The hook modules are in `dist/lib`; the CLI is everything under `dist`
-  return resolve(dirname(fileURLToPath(moduleUrl)), "..");
-}
-
-/** The gate settings of the fleet policy, or undefined when the policy cannot be read */
-export function settingsOrUndefined(fleet: string): GateSettings | undefined {
-  try {
-    return parseGateSettings(JSON.parse(readFileSync(gatePaths(fleet).policy, "utf-8")));
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Wait until something answers a pending request: its grant appears, or the
- * set of grants changes. True when it did within `ms`. Polls two small
- * directory reads four times a second and takes no lock.
- */
-export async function waitForDecision(fleet: string, approvalId: string, ms: number): Promise<boolean> {
-  const grants = approvalPaths(fleet).grants;
-  const snapshot = (): string => {
-    try {
-      return readdirSync(grants).sort().join("\n");
-    } catch {
-      return "";
-    }
-  };
-  const before = snapshot();
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    await new Promise((r) => setTimeout(r, 250));
-    if (readGrant(fleet, grantIdOf(approvalId)) !== undefined || snapshot() !== before) return true;
-  }
-  return false;
 }

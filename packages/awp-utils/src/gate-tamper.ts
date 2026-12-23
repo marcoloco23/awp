@@ -478,11 +478,16 @@ function isReader(cmd: ShellCommand): boolean {
   }
   if (program === "awp") return cmd.argv.includes("gate") && !gateCommand(cmd);
   if (!READERS.has(program) || cmd.interpreter !== undefined) return false;
-  if (program === "sed") return !flags.some((f) => /^-[A-Za-z]*i/.test(f) || f.startsWith("--in-place"));
+  if (program === "sed")
+    return !flags.some((f) => /^-[A-Za-z]*i/.test(f) || f.startsWith("--in-place"));
   if (program === "awk" || program === "gawk")
-    return !cmd.argv.some((w, i) => (w === "-i" && cmd.argv[i + 1] === "inplace") || w === "-iinplace");
-  if (program === "sort") return !flags.some((f) => /^-[A-Za-z]*o/.test(f) || f.startsWith("--output"));
-  if (program === "yq") return !flags.some((f) => /^-[A-Za-z]*i/.test(f) || f.startsWith("--inplace"));
+    return !cmd.argv.some(
+      (w, i) => (w === "-i" && cmd.argv[i + 1] === "inplace") || w === "-iinplace"
+    );
+  if (program === "sort")
+    return !flags.some((f) => /^-[A-Za-z]*o/.test(f) || f.startsWith("--output"));
+  if (program === "yq")
+    return !flags.some((f) => /^-[A-Za-z]*i/.test(f) || f.startsWith("--inplace"));
   if (program === "find" || program === "fd")
     return !cmd.argv.some((w) =>
       /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls|x|X|-exec|-exec-batch)$/.test(w)
@@ -527,7 +532,8 @@ function redirectTargets(command: string): string[] {
 /** Variables assigned anywhere in the command line: `D=~/.awp/fleet; rm -rf $D` */
 function assignments(command: string): Record<string, string> {
   const vars: Record<string, string> = {};
-  const pattern = /(?:^|[\s;&|({])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|<>()]*)/g;
+  const pattern =
+    /(?:^|[\s;&|({])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|<>()]*)/g;
   for (const match of command.matchAll(pattern)) {
     const raw = match[2];
     vars[match[1]] = /^["']/.test(raw) ? raw.slice(1, -1) : raw;
@@ -538,7 +544,8 @@ function assignments(command: string): Record<string, string> {
 /** The command line without quoted text and heredoc bodies */
 function unquoted(command: string): string {
   const heredoc = command.search(/<<-?\s*['"\\]?\w/);
-  const head = heredoc === -1 ? command : command.slice(0, command.indexOf("\n", heredoc) + 1 || undefined);
+  const head =
+    heredoc === -1 ? command : command.slice(0, command.indexOf("\n", heredoc) + 1 || undefined);
   return head.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');
 }
 
@@ -583,7 +590,9 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
     for (const name of Object.keys(cmd.env)) {
       if (GATE_ENV.test(name)) hit("gate-env", name, `set ${name}`);
     }
-    if (["export", "declare", "typeset", "readonly", "unset", "setenv", "local"].includes(program)) {
+    if (
+      ["export", "declare", "typeset", "readonly", "unset", "setenv", "local"].includes(program)
+    ) {
       for (const word of cmd.argv.slice(1)) {
         const name = word.split("=")[0];
         if (GATE_ENV.test(name)) hit("gate-env", name, `${program} ${name}`);
@@ -622,7 +631,10 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
       const sub = GATE_COMMAND_TEXT.exec(cmd.inline);
       if (sub) hit("gate-command", sub[1].split(/\W/)[0], `${program} inline code: gate`);
       if (/disableAllHooks/i.test(cmd.inline)) hit("hooks-off", "claude", `${program} inline code`);
-      if (GATE_ENV_ASSIGN.test(` ${cmd.inline}`) || /\b(?:AWP_FLEET_DIR|AWP_GATE_\w+)\b/.test(cmd.inline))
+      if (
+        GATE_ENV_ASSIGN.test(` ${cmd.inline}`) ||
+        /\b(?:AWP_FLEET_DIR|AWP_GATE_\w+)\b/.test(cmd.inline)
+      )
         hit("gate-env", "AWP_FLEET_DIR", `${program} inline code`);
     }
 
@@ -644,9 +656,13 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
         (/[\s'"();]/.test(word) ? check.text(word) : null);
       if (!named) continue;
       if (reader) continue;
-      if (COPIERS.has(program) && !(program === "rsync" && cmd.argv.some((w) => w.startsWith("--delete")))) {
+      if (
+        COPIERS.has(program) &&
+        !(program === "rsync" && cmd.argv.some((w) => w.startsWith("--delete")))
+      ) {
         // The place copied to is written; a protected file that is only copied from is read
-        const written = index === last || index === targetDir + 1 || cmd.argv[index].startsWith("-");
+        const written =
+          index === last || index === targetDir + 1 || cmd.argv[index].startsWith("-");
         if (!written) continue;
       }
       hit(named.kind, named.target, `${program} ${named.target}`);

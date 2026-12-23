@@ -178,7 +178,9 @@ export async function gateSignCommand(options: PassphraseOption): Promise<void> 
   await run(async () => {
     const passphrase = await readPassphrase("Passphrase: ", options.passphraseStdin === true);
     const signed = await signFleetPolicy(fleet, passphrase);
-    console.log(`Signed gate/policy.json (${signed.policySha256.slice(0, 16)}) with key ${signed.keyId}.`);
+    console.log(
+      `Signed gate/policy.json (${signed.policySha256.slice(0, 16)}) with key ${signed.keyId}.`
+    );
   });
 }
 
@@ -276,7 +278,8 @@ function age(minutes: number): string {
 
 export function approvalLine(a: GateApprovalView): string {
   const where = [a.args.repo ?? a.args.projectDir, a.args.gitBranch].filter(Boolean).join("@");
-  const parts = a.args.parts && a.args.parts.length > 1 ? ` (+${a.args.parts.length - 1} more)` : "";
+  const parts =
+    a.args.parts && a.args.parts.length > 1 ? ` (+${a.args.parts.length - 1} more)` : "";
   return `${a.shortId}  ${a.status.padEnd(8)} ${age(a.ageMinutes).padStart(10)}  ${a.args.class}/${a.args.kind}  ${a.args.target ?? "-"}  ${where}  ${a.args.summary}${parts}`;
 }
 
@@ -315,7 +318,9 @@ export async function gateApprovalsCommand(options: {
         );
     }
     if (shown.some((a) => a.status === "pending"))
-      console.log('\nDecide with: awp gate approve <id> [--scope session|repo --minutes N]   or   awp gate deny <id>');
+      console.log(
+        "\nDecide with: awp gate approve <id> [--scope session|repo --minutes N]   or   awp gate deny <id>"
+      );
   });
 }
 

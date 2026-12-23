@@ -80,7 +80,7 @@ describe("callDigest", () => {
 
   it("does not change with harmless re-quoting, spacing or a Bash call's other fields", () => {
     const d = callDigest(base);
-    expect(digestOf('git  push "origin" \'main\'')).toBe(d);
+    expect(digestOf("git  push \"origin\" 'main'")).toBe(d);
     expect(
       callDigest({
         ...base,

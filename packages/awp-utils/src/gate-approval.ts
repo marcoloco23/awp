@@ -407,8 +407,8 @@ export function policySignatureProblem(
   if (!signed || typeof signed.signature !== "string") return "the policy is not signed";
   const { keyId, signature, ...body } = signed;
   if (keyId !== anchor.key.keyId) return "the policy is signed with another key";
-  if (!verifySignature(anchor.key, body, signature))
-    return "the policy signature does not verify";
-  if (body.policySha256 !== policySha256(policy)) return "the policy was changed after it was signed";
+  if (!verifySignature(anchor.key, body, signature)) return "the policy signature does not verify";
+  if (body.policySha256 !== policySha256(policy))
+    return "the policy was changed after it was signed";
   return undefined;
 }

@@ -815,7 +815,8 @@ export function setGatePostHooks(
     const rest = withoutGateHook(groups);
     const list = wanted ? [...rest, wanted] : rest;
     const { [event]: _removed, ...otherEvents } = (base.hooks ?? {}) as Json;
-    const hooks = list.length > 0 ? { ...(base.hooks as Json | undefined), [event]: list } : otherEvents;
+    const hooks =
+      list.length > 0 ? { ...(base.hooks as Json | undefined), [event]: list } : otherEvents;
     const { hooks: _hooks, ...otherSettings } = base;
     next = Object.keys(hooks).length > 0 ? { ...base, hooks } : otherSettings;
   }

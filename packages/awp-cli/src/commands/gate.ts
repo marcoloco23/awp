@@ -235,7 +235,9 @@ export async function gateInstallCommand(
     console.log(`The gate hook is already installed in ${file}.`);
   } else {
     await writeSettings(from, content);
-    console.log(`Installed the ${options.enforce ? "enforcing gate hook" : "gate hook"} in ${file}.`);
+    console.log(
+      `Installed the ${options.enforce ? "enforcing gate hook" : "gate hook"} in ${file}.`
+    );
     if (options.enforce)
       console.log(
         'It stops calls only in classes that are set to enforce ("awp gate mode"); everything else is recorded as before.'
@@ -287,8 +289,8 @@ export async function gateUninstallCommand(
 async function projectState(project: string): Promise<{
   hook: "installed" | "installed but not running" | "not installed" | "missing";
   problem?: string;
-  /** How the hook runs: only `enforce` can stop a call */
-  kind?: "enforce" | "sync" | "async";
+  /** Set for the hook that can stop a call */
+  kind?: "enforce";
   /** Classes this project enforces on its own (`.awp/gate.json`) */
   ownModes?: Record<string, string>;
 }> {
@@ -309,7 +311,8 @@ async function projectState(project: string): Promise<{
   } catch {
     // An unreadable project gate file: the hook reports it on the next call
   }
-  const extra = { ...(kind ? { kind } : {}), ...(ownModes ? { ownModes } : {}) };
+  // A shadow install is reported exactly as before; only the enforcing hook is named
+  const extra = { ...(kind === "enforce" ? { kind } : {}), ...(ownModes ? { ownModes } : {}) };
   return gone !== undefined
     ? { hook: "installed but not running", problem: `${gone} does not exist`, ...extra }
     : { hook: "installed", ...extra };
@@ -429,7 +432,7 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
   console.log(`Policy: ${policy.error ?? `${policy.id} (${policy.hash})`}`);
   const projects = status.projects as { dir: string; hook: string; problem?: string }[];
   console.log(`Projects: ${projects.length === 0 ? "none" : projects.length}`);
-  for (const p of projects as (typeof projects[number] & {
+  for (const p of projects as ((typeof projects)[number] & {
     kind?: string;
     ownModes?: Record<string, string>;
   })[]) {
@@ -437,7 +440,11 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
     console.log(
       `  ${p.dir} (${p.hook}${p.problem ? `: ${p.problem}` : ""}${p.kind === "enforce" ? ", enforcing hook" : ""}${own.length > 0 ? `, enforces on its own: ${own.join(", ")}` : ""})`
     );
-    if (p.hook === "installed" && p.kind !== "enforce" && (status.mode === "enforce" || own.length > 0))
+    if (
+      p.hook === "installed" &&
+      p.kind !== "enforce" &&
+      (status.mode === "enforce" || own.length > 0)
+    )
       console.log(
         `    NOT ENFORCED HERE: this project has the shadow hook, which never stops a call. Run: awp gate install --enforce ${p.dir}`
       );
@@ -480,7 +487,9 @@ function printEnforcementStatus(status: Record<string, unknown>): void {
       `  ${c.class.padEnd(16)} ${c.mode.padEnd(8)} when the gate cannot decide: ${c.onError === "allow" ? "ALLOW (fail open)" : "deny"}${kinds ? `   (${kinds})` : ""}`
     );
   }
-  console.log(`  A call that needs approval is: ${status.strategy === "ask" ? "handed to the session's own permission prompt (ask)" : "blocked until a person approves (queue)"}`);
+  console.log(
+    `  A call that needs approval is: ${status.strategy === "ask" ? "handed to the session's own permission prompt (ask)" : "blocked until a person approves (queue)"}`
+  );
   console.log(
     key
       ? `  Approver key: ${key.keyId}, trusted from ${key.file}${key.source === "fleet" ? " (a file sessions could replace; see the threat model in docs/GATE.md)" : " (system file)"}`
@@ -530,12 +539,14 @@ function printEnforceEvidence(replay: GateReplay, enforcement: EnforcementSummar
     );
   }
   const decisions = Object.entries(enforcement.decisions);
-  if (decisions.length === 0 && enforcement.failOpen.total === 0 && enforcement.failClosed.total === 0)
+  if (
+    decisions.length === 0 &&
+    enforcement.failOpen.total === 0 &&
+    enforcement.failClosed.total === 0
+  )
     return;
   console.log("");
-  console.log(
-    `Enforced parts: ${decisions.map(([d, n]) => `${d} ${n}`).join(", ") || "none"}`
-  );
+  console.log(`Enforced parts: ${decisions.map(([d, n]) => `${d} ${n}`).join(", ") || "none"}`);
   console.log(
     `FAIL-OPEN (enforced calls let through because the gate could not decide): ${enforcement.failOpen.total}   stopped for the same reason: ${enforcement.failClosed.total}`
   );

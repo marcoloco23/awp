@@ -271,10 +271,17 @@ export async function gateEnforceMain(): Promise<never> {
       process.exit(0);
     }
     const tool = text(input?.tool_name);
-    if (input === null || typeof input !== "object" || input.hook_event_name !== "PreToolUse" || !tool)
+    if (
+      input === null ||
+      typeof input !== "object" ||
+      input.hook_event_name !== "PreToolUse" ||
+      !tool
+    )
       process.exit(0);
-    const enforce = await import("./gate-enforce.js");
-    const call = {
+    // The first look loads neither the store nor the policy engine: a call in
+    // no enforced class costs what it costs the shadow hook
+    const fast = await import("./gate-enforce-fast.js");
+    const call = fast.cleanCall({
       harness: "claude-code",
       sessionId: text(input.session_id) ?? "unknown",
       tool: cleanName(tool, TOOL_NAME_MAX),
@@ -285,9 +292,19 @@ export async function gateEnforceMain(): Promise<never> {
         ? { permissionMode: text(input.permission_mode) }
         : {}),
       ...(text(input.agent_id) !== undefined ? { agentId: text(input.agent_id) } : {}),
-    };
+    });
+    const cliDir = fast.cliDirOf(import.meta.url);
+    const triage = fast.triageGateCall(fleet, call, { cliDir });
+    const settings = triage.kind === "enforced" ? triage.settings : fast.settingsOrUndefined(fleet);
+    if (settings) fast.notifyIfDue(fleet, settings);
+    if (triage.kind === "shadow") {
+      await handleGateHookInput(raw);
+      process.exit(0);
+    }
+    const enforce = await import("./gate-enforce.js");
     const options = {
-      cliDir: enforce.cliDirOf(import.meta.url),
+      cliDir,
+      triage,
       remaining: () => budgetMs - (Date.now() - begun),
       onEnforced: (parts: { class: string; mode: string }[], closed: boolean) => {
         onTimeout = {
@@ -297,17 +314,19 @@ export async function gateEnforceMain(): Promise<never> {
       },
     };
     let decision = await enforce.decideGateCall(fleet, call, options);
-    const settings = enforce.settingsOrUndefined(fleet);
-    if (settings) enforce.notifyIfDue(fleet, settings);
-    if (decision.via === "not-enforced") {
-      await handleGateHookInput(raw);
-      process.exit(0);
-    }
-    if (decision.action === "block" && decision.approvalId && settings && settings.waitSeconds > 0) {
+    if (
+      decision.action === "block" &&
+      decision.approvalId &&
+      settings &&
+      settings.waitSeconds > 0
+    ) {
       // A quick answer lets the call through without a retry
       budgetMs += settings.waitSeconds * 1000;
-      if (await enforce.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
-        decision = await enforce.decideGateCall(fleet, call, options);
+      if (await fast.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
+        decision = await enforce.decideGateCall(fleet, call, {
+          ...options,
+          triage: fast.triageGateCall(fleet, call, { cliDir }),
+        });
     }
     answer(claudeCodeOutput(decision));
   } catch (err) {
@@ -341,9 +360,11 @@ export async function gatePostMain(): Promise<never> {
       (event === "PostToolUse" || event === "PostToolUseFailure") &&
       isFleetWorkspace(fleet)
     ) {
-      const enforce = await import("./gate-enforce.js");
-      if (enforce.wasAsked(fleet, cleanName(toolUseId, ID_MAX)))
-        await enforce.recordAskAllowed(fleet, {
+      const fast = await import("./gate-enforce-fast.js");
+      if (fast.wasAsked(fleet, cleanName(toolUseId, ID_MAX)))
+        await (
+          await import("./gate-enforce.js")
+        ).recordAskAllowed(fleet, {
           harness: "claude-code",
           sessionId: text(input.session_id) ?? "unknown",
           tool: cleanName(text(input.tool_name) ?? "unknown", TOOL_NAME_MAX),
