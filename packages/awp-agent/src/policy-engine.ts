@@ -434,7 +434,7 @@ export class ApprovalExpiredError extends Error {
 }
 
 /** Has a record with this `expiresAt` run out at `nowMs`? An expiry that is not a valid date has. */
-function isPastExpiry(expiresAt: string | undefined, nowMs: number): boolean {
+export function isPastExpiry(expiresAt: string | undefined, nowMs: number): boolean {
   return expiresAt !== undefined && !(new Date(expiresAt).getTime() > nowMs);
 }
 

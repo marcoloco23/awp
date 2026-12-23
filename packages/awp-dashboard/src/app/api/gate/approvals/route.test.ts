@@ -231,6 +231,12 @@ it("shows a pending request past its expiry as expired", () => {
   expect(item.expired).toBe(true);
 });
 
+it("shows a pending request whose expiry is not a valid date as expired, as the engine treats it", () => {
+  const item = toGateItem(gateRecord("approval:bad", { expiresAt: "not a date" }));
+  expect(item.expired).toBe(true);
+  expect(toGateItem(gateRecord("approval:none")).expired).toBe(false);
+});
+
 it("answers 404 without a fleet workspace, and creates none", async () => {
   process.env.AWP_FLEET_DIR = join(root, "absent");
   expect((await decide({ approvalId: "x", status: "approved" })).status).toBe(404);
