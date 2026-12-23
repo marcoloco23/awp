@@ -6,7 +6,8 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "@agent-workspace/store";
 import { GATE_KINDS } from "@agent-workspace/utils/gate";
-import { gateMode, type GateMode } from "./approvals";
+import { deniedTtlMinutes, gateMode, type GateMode } from "./approvals";
+import { passphraseTransportProblem } from "@/lib/request-guard";
 import { fleetDir, isFleetWorkspace, readLastError, readPolicyFile, readProjects, readTally, type GateProjectState } from "./fleet";
 import { matchesFilters, resolveRange } from "./filters";
 import { loadLedger } from "./ledger";
@@ -40,6 +41,18 @@ export interface GateContext {
 export function gateContext(): GateContext {
   const fleet = fleetDir();
   return { fleet, exists: isFleetWorkspace(fleet), mode: gateMode(fleet) };
+}
+
+/** What the signed approvals queue needs besides the requests */
+export interface GateSigning {
+  /** Why this connection must not carry the passphrase; null when it may */
+  refusal: string | null;
+  /** How long a denial holds */
+  deniedTtlMinutes: number;
+}
+
+export function gateSigning(fleet: string, host: string): GateSigning {
+  return { refusal: passphraseTransportProblem(host), deniedTtlMinutes: deniedTtlMinutes(fleet) };
 }
 
 /** The values each filter can take in the period, for the filter menus */
