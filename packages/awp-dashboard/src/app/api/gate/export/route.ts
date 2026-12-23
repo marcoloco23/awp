@@ -1,5 +1,5 @@
 import { parseFilters } from "@/lib/gate/filters";
-import { exportData, gateContext, type ExportView } from "@/lib/gate/service";
+import { exportStream, gateContext, type ExportView } from "@/lib/gate/service";
 
 export const dynamic = "force-dynamic";
 
@@ -8,8 +8,9 @@ const VIEWS = new Set<ExportView>(["observations", "kind", "repo", "session", "t
 /**
  * GET /api/gate/export?view=observations|kind|repo|session|target&format=csv|json&<filters>
  *
- * The filtered rows of a view as a file download. Only an explicit click in
- * the page requests it; nothing is sent anywhere else.
+ * The filtered rows of a view as a file download, streamed a few hundred rows
+ * at a time. Only an explicit click in the page requests it; nothing is sent
+ * anywhere else.
  */
 export async function GET(request: Request) {
   try {
@@ -20,7 +21,7 @@ export async function GET(request: Request) {
     const view = (params.get("view") ?? "observations") as ExportView;
     if (!VIEWS.has(view)) return Response.json({ error: "Unknown view" }, { status: 400 });
     const format = params.get("format") === "json" ? "json" : "csv";
-    const body = await exportData(parseFilters(params), view, format);
+    const body = await exportStream(parseFilters(params), view, format);
     const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
     return new Response(body, {
       headers: {

@@ -31,6 +31,18 @@ function Headline({ data }: { data: GateOverviewData }) {
       </h2>
       {r.calls === 0 ? (
         <p className="mt-2 text-2xl font-semibold text-[var(--text-primary)]">No risky tool calls in this period.</p>
+      ) : r.asksPerDay !== null && r.days <= 1 ? (
+        <>
+          <p className="mt-2 text-2xl sm:text-3xl font-semibold text-[var(--text-primary)]">
+            It would have asked you <span className="font-mono text-[var(--warning)]">{fmtNum(r.askCalls)}</span>{" "}
+            time{r.askCalls === 1 ? "" : "s"}{" "}
+            {data.range.key === "24h" ? "in the last 24 hours" : `in these ${Math.round(r.days * 24 * 10) / 10} hours`}
+          </p>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            A rate per day needs more than one day: over a single day it is only this count. Choose 7 days for the
+            daily average. {counts}.
+          </p>
+        </>
       ) : r.asksPerDay === null ? (
         <>
           <p className="mt-2 text-2xl sm:text-3xl font-semibold text-[var(--text-primary)]">

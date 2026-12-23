@@ -19,7 +19,7 @@ import {
   pageOf,
   series,
   sortObservations,
-  toCsv,
+  csvLine,
   type BreakdownDimension,
   type Granularity,
   type ObservationSort,
@@ -301,20 +301,48 @@ export async function whatIfData(
 export type ExportView = "observations" | BreakdownDimension;
 
 /** The filtered rows of a view as CSV or JSON text */
-export async function exportData(
+/** Rows per piece of an export stream */
+const EXPORT_BATCH = 500;
+
+/**
+ * The filtered rows of a view as a stream of CSV or JSON text, in pieces of
+ * a few hundred rows, so a large export is not built as one string.
+ */
+export async function exportStream(
   filters: GateFilters,
   view: ExportView,
   format: "csv" | "json",
   now = new Date()
-): Promise<string> {
+): Promise<ReadableStream<Uint8Array>> {
   const ctx = gateContext();
   const p = await period(ctx.fleet, filters, now);
   const matching = filtered(p.window, filters);
-  const rows =
+  const source: readonly (GateObs | GateBreakdownRow)[] =
+    view === "observations" ? sortObservations(matching, "time", "asc") : breakdown(matching, view);
+  const toRow = (item: GateObs | GateBreakdownRow) =>
+    view === "observations" ? exportRow(item as GateObs) : exportBreakdownRow(item as GateBreakdownRow);
+  const columns =
     view === "observations"
-      ? sortObservations(matching, "time", "asc").map(exportRow)
-      : breakdown(matching, view).map(exportBreakdownRow);
-  if (format === "json") return JSON.stringify(rows, null, 2) + "\n";
-  const columns = view === "observations" ? [...OBSERVATION_COLUMNS] : rows.length > 0 ? Object.keys(rows[0]) : ["label"];
-  return toCsv(rows, columns);
+      ? [...OBSERVATION_COLUMNS]
+      : source.length > 0
+        ? Object.keys(toRow(source[0]))
+        : ["label"];
+  const encoder = new TextEncoder();
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const parts: string[] = [];
+      if (index === 0) parts.push(format === "json" ? "[" : `${columns.join(",")}\n`);
+      const end = Math.min(source.length, index + EXPORT_BATCH);
+      for (let i = index; i < end; i++) {
+        const row = toRow(source[i]);
+        parts.push(format === "json" ? `${i === 0 ? "" : ","}\n${JSON.stringify(row)}` : `${csvLine(row, columns)}\n`);
+      }
+      const done = end >= source.length;
+      if (done && format === "json") parts.push(source.length === 0 ? "]\n" : "\n]\n");
+      index = end;
+      controller.enqueue(encoder.encode(parts.join("")));
+      if (done) controller.close();
+    },
+  });
 }

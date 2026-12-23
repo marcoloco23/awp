@@ -239,16 +239,23 @@ export function exportRow(o: GateObs): Record<string, string | number> {
 
 /**
  * CSV with a header line. Cells are quoted when they need it; a cell that a
- * spreadsheet would run as a formula gets a leading apostrophe.
+ * spreadsheet would run as a formula (`= + - @`, also behind white space, or
+ * a leading tab or carriage return) gets a leading apostrophe.
  */
 export function toCsv(rows: readonly Record<string, string | number>[], columns: readonly string[]): string {
-  const cell = (value: string | number | undefined): string => {
-    if (value === undefined) return "";
-    let text = String(value);
-    if (typeof value === "string" && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-  };
-  return [columns.join(","), ...rows.map((r) => columns.map((c) => cell(r[c])).join(","))].join("\n") + "\n";
+  return [columns.join(","), ...rows.map((r) => csvLine(r, columns))].join("\n") + "\n";
+}
+
+function csvCell(value: string | number | undefined): string {
+  if (value === undefined) return "";
+  let text = String(value);
+  if (typeof value === "string" && /^(\s*[=+\-@]|[\t\r])/.test(text)) text = `'${text}`;
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** One CSV line of a row, without its line end */
+export function csvLine(row: Record<string, string | number>, columns: readonly string[]): string {
+  return columns.map((c) => csvCell(row[c])).join(",");
 }
 
 /** A breakdown row flattened for export */

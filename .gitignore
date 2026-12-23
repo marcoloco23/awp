@@ -45,3 +45,6 @@ societies/
 
 # Local fleet telemetry
 /artifacts/observatory/
+
+# Playwright MCP output
+.playwright-mcp/

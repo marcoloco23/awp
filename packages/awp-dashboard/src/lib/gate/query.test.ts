@@ -94,6 +94,15 @@ describe("breakdowns and series", () => {
     const csv = toCsv([{ a: "=cmd()", b: 'say "hi", then' }, { a: 3, b: "-x" }], ["a", "b"]);
     expect(csv).toBe(`a,b\n'=cmd(),"say ""hi"", then"\n3,'-x\n`);
   });
+
+  it.each(["  =cmd()", " +1", "\u00a0-x", " \t@SUM(A1)", "\n=1"])("guards a formula behind leading white space: %j", (value) => {
+    const line = toCsv([{ a: value }], ["a"]).split("\n").slice(1).join("\n");
+    expect(line.replace(/^"/, "").startsWith("'")).toBe(true);
+  });
+
+  it("leaves other text alone", () => {
+    expect(toCsv([{ a: "  plain" }, { a: "a=b" }], ["a"])).toBe("a\n  plain\na=b\n");
+  });
 });
 
 describe("filters in the URL", () => {

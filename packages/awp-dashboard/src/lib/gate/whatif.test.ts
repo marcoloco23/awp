@@ -25,6 +25,23 @@ const pushes: WhatIfRules = { classKinds: ["push-merge-main/git-push-main"], cla
 const none = { minutes: 0, scope: "session" as const };
 
 describe("whatIf", () => {
+  it("does not extend a grant when a call that asks for something else also uses it", () => {
+    // 60 min grants per session. Hand-computed:
+    //   0 min  push to main            asks; push granted until 60
+    //  30 min push to main + merge     asks (merge is new); merge granted until 90, push stays until 60
+    //  75 min push to main            asks again: its grant ended at 60
+    //  80 min merge                   covered by the grant of 30
+    const merge = { class: "push-merge-main", kind: "gh-pr-merge", target: "pr 42" };
+    const rules: WhatIfRules = { classKinds: ["push-merge-main/git-push-main", "push-merge-main/gh-pr-merge"], classEffects: [] };
+    const result = whatIf(
+      [obs(0), obs(30, { call: 2000 }), obs(30, { call: 2000, ...merge }), obs(75), obs(80, merge)],
+      rules,
+      { minutes: 60, scope: "session" },
+      1
+    );
+    expect(result).toMatchObject({ askCalls: 3, askParts: 3, coveredByGrant: 1 });
+  });
+
   it("counts a call once however many of its parts ask, and a deny never asks", () => {
     const rules: WhatIfRules = { classKinds: [], classEffects: ["cloud-prod/write"] };
     const result = whatIf(

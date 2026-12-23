@@ -145,6 +145,15 @@ describe("overview", () => {
     expect(text).toMatch(/980 of 2,963 risky tool calls · 1,058 of 3,000 risky parts/);
   });
 
+  it("gives the count for the last 24 hours and says why there is no rate", () => {
+    const data = overview({ days: 1, fullDay: true, asksPerDay: 140, askPartsPerDay: 151, askCalls: 140, askParts: 151 });
+    render(<GateOverview initial={{ ...data, range: { ...data.range, key: "24h" } }} />);
+    const text = screen.getByRole("region", { name: "If the gate were enforcing" }).textContent;
+    expect(text).toMatch(/asked you 140 times in the last 24 hours/);
+    expect(text).toMatch(/A rate per day needs more than one day/);
+    expect(text).not.toMatch(/times per day/);
+  });
+
   it("gives counts and no rate with less than a full day of data", () => {
     render(<GateOverview initial={overview({ days: 0.4, fullDay: false, asksPerDay: null, askPartsPerDay: null, askCalls: 4 })} />);
     expect(screen.getByRole("region", { name: "If the gate were enforcing" }).textContent).toMatch(

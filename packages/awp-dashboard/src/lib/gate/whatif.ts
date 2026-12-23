@@ -100,9 +100,9 @@ export function whatIf(
     for (const cls of new Set(open.map((o) => o.class))) byClass[cls] = (byClass[cls] ?? 0) + 1;
     for (const ck of new Set(open.map((o) => o.ck)))
       byClassKind[ck] = (byClassKind[ck] ?? 0) + 1;
-    // Approving the call approves each of its parts that asks
+    // Approving the call grants the parts it asked for; a part already covered keeps its grant's end
     if (grantMs > 0)
-      for (const o of asking) {
+      for (const o of open) {
         const scope = scopeOf(o);
         let inScope = grants.get(scope);
         if (!inScope) {
