@@ -44,7 +44,7 @@ import {
 } from "@agent-workspace/utils/gate-approval";
 import { callDigest, renderCall } from "@agent-workspace/utils/gate-digest";
 import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
-import { readChainIndex } from "./gate-chain.js";
+import { forgetChainKeys, grantSpentInLog, readChainIndex } from "./gate-chain.js";
 import {
   cleanName,
   gatePaths,
@@ -489,6 +489,8 @@ export async function decideGateCall(
               },
             }
           );
+          // The log's index knows of a use or an expiry before the lock is given up
+          readChainIndex(fleet, now);
           options.onRecorded?.();
           return decision;
         };
@@ -516,6 +518,9 @@ export async function decideGateCall(
 
         // What the event log says is used up or taken back, whatever the files say
         const chain = readChainIndex(fleet, now);
+        /** How the log says a grant was spent; the whole log is asked when the answer came from the cache */
+        const spentHow = (grantId: string): string | undefined =>
+          chain.spent[grantId]?.how ?? (chain.whole ? undefined : grantSpentInLog(fleet, grantId));
 
         // A grant for this class and target, for this session or this repository
         const grants = listGrants(fleet);
@@ -532,8 +537,8 @@ export async function decideGateCall(
               // A grant for a session holds in the repository it was given in
               grant.repoId === repoId &&
               (grant.scope === "repo" || grant.session === call.sessionId) &&
-              chain.spent[grant.grantId] === undefined &&
-              grantProblem(grant, anchor, now) === undefined
+              grantProblem(grant, anchor, now) === undefined &&
+              spentHow(grant.grantId) === undefined
           )
         );
         if (scoped.every((g) => g !== undefined)) {
@@ -574,10 +579,10 @@ export async function decideGateCall(
             let ignored = 0;
             for (const record of mine.filter((r) => r.status === "approved")) {
               const grant = grantFor(fleet, record);
-              const spent = grant ? chain.spent[grant.grantId] : undefined;
+              const spent = grant ? spentHow(grant.grantId) : undefined;
               const problem =
                 grantProblem(grant, anchor, now) ??
-                (spent ? `already ${spent.how} according to the event log` : undefined) ??
+                (spent ? `already ${spent} according to the event log` : undefined) ??
                 (grant?.scope !== "once" ||
                 grant.digest !== digest ||
                 grant.session !== call.sessionId ||
@@ -785,6 +790,7 @@ async function record(
       },
       { repairTornTail: true }
     );
+    readChainIndex(fleet, now);
     options.onRecorded?.();
   } catch (err) {
     logGateLine(fleet, "record", err, now);
@@ -1027,8 +1033,10 @@ async function withApprovals<T>(
       },
       { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
     );
-    if (events.length > 0)
+    if (events.length > 0) {
       await appendWorkspaceEvents(fleet, events, undefined, { repairTornTail: true });
+      chainSaw(fleet, events);
+    }
     return result;
   });
 }
@@ -1380,6 +1388,17 @@ export async function revokeGateGrant(
 
 async function appendOne(fleet: string, event: EventInput): Promise<void> {
   await appendWorkspaceEvents(fleet, [event], undefined, { repairTornTail: true });
+  chainSaw(fleet, [event]);
+}
+
+/**
+ * Bring the index of the event log up to events the gate has just appended,
+ * while the lock is still held: a used or revoked grant and a new policy
+ * version are known before anything can be put back.
+ */
+function chainSaw(fleet: string, events: readonly { timestamp?: string }[]): void {
+  const times = events.map((e) => Date.parse(e.timestamp ?? "")).filter(Number.isFinite);
+  readChainIndex(fleet, new Date(times.length > 0 ? Math.max(...times) : Date.now()));
 }
 
 /**
@@ -1448,8 +1467,8 @@ export async function initApproverKey(
   const key = createApproverKey(fleet, passphrase, { now, replaces });
   const unlocked = unlockApproverKey(fleet, passphrase);
   const { event } = signNext(fleet, unlocked, policy, now);
-  await withStoreLock(fleet, () =>
-    appendWorkspaceEvents(
+  await withStoreLock(fleet, async () => {
+    await appendWorkspaceEvents(
       fleet,
       [
         {
@@ -1462,8 +1481,10 @@ export async function initApproverKey(
       ],
       undefined,
       { repairTornTail: true }
-    )
-  );
+    );
+    // The key pinned now is the newest, also when the index remembers one the log has lost
+    forgetChainKeys(fleet, now);
+  });
   return key;
 }
 

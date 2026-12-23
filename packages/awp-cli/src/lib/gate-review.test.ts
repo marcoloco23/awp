@@ -17,7 +17,13 @@ import { withWorkspaceStore, type ApprovalRecord, type EventRecord } from "@agen
 import { DEFAULT_FLEET_POLICY } from "@agent-workspace/utils/gate";
 import { approvalPaths } from "@agent-workspace/utils/gate-approval";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chainIndexFile, readChainIndex } from "./gate-chain.js";
+import {
+  CHAIN_LIMITS,
+  chainIndexFile,
+  chainSeal,
+  readChainIndex,
+  type ChainIndex,
+} from "./gate-chain.js";
 import { gatePaths } from "./gate-fast.js";
 import { readTally } from "./gate.js";
 import {
@@ -498,6 +504,208 @@ describe("6. the event log is asked, not only the files", () => {
     const d = await decide(call(PUSH), at(1));
     expect(d.action).toBe("deny");
     expect(d.error).toMatch(/not the one the event log recorded last/);
+  });
+});
+
+describe("6b. the index of the event log is a cache that can only cost time", () => {
+  const log = (): string => join(fleet, ".awp", "store", "events.jsonl");
+  /** An approved one-time approval, used once; returns what it takes to put it back */
+  async function usedApproval(): Promise<{ putBack: (withLog: boolean) => Promise<void> }> {
+    await enforcePush();
+    const blocked = await decide(call(PUSH));
+    await approve(blocked.approvalId as string, at(1));
+    const snapshot = join(base, "snapshot");
+    await snapshotStore(snapshot);
+    const grantFile = join(
+      approvalPaths(fleet).grants,
+      `${grantIdOf(blocked.approvalId as string)}.json`
+    );
+    const grantCopy = await readFile(grantFile);
+    expect((await decide(call(PUSH), at(2))).via).toBe("approval");
+    return {
+      putBack: async (withLog) => {
+        if (withLog) {
+          await rm(join(fleet, ".awp"), { recursive: true, force: true });
+          execFileSync("cp", ["-R", snapshot, join(fleet, ".awp")]);
+        } else await restoreApprovals(snapshot);
+        await writeFile(grantFile, grantCopy);
+        expect((await approvals())[0].status).toBe("approved");
+      },
+    };
+  }
+
+  it("knows of a use at once: the log, the record and the grant put back right after it change nothing", async () => {
+    const { putBack } = await usedApproval();
+    await putBack(true);
+    expect((await decide(call(PUSH), at(3))).action).toBe("block");
+  });
+
+  it("is not believed when its list of used grants is emptied", async () => {
+    const { putBack } = await usedApproval();
+    await decide(call("aws s3 ls --profile prod"), at(2));
+    const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    await writeFile(chainIndexFile(fleet), JSON.stringify({ ...index, spent: {} }));
+    await putBack(false);
+    expect((await decide(call(PUSH), at(3))).action).toBe("block");
+  });
+
+  it("is not believed when its policy version is lowered", async () => {
+    await initApproverKey(fleet, PASS, { now: T0 });
+    const paths = [gatePaths(fleet).policy, approvalPaths(fleet).policySignature];
+    for (const file of paths) await copyFile(file, `${file}.old`);
+    await setFleetMode(fleet, "push-merge-main", "enforce", { passphrase: PASS, now: at(1) });
+    expect((await decide(call(PUSH), at(2))).action).toBe("block");
+    const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    await writeFile(chainIndexFile(fleet), JSON.stringify({ ...index, policyVersion: 1 }));
+    for (const file of paths) await copyFile(`${file}.old`, file);
+    expect((await decide(call(PUSH), at(3))).via).toBe("policy-rejected");
+  });
+
+  describe("with a log too long to read whole every time", () => {
+    const limits = { ...CHAIN_LIMITS };
+    beforeEach(() => {
+      CHAIN_LIMITS.wholeLogBytes = 0;
+    });
+    afterEach(() => {
+      Object.assign(CHAIN_LIMITS, limits);
+    });
+    /** Write the cache back with a seal that fits, as someone who has read the code would */
+    async function edit(change: (index: ChainIndex) => void): Promise<void> {
+      const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as ChainIndex;
+      change(index);
+      await writeFile(chainIndexFile(fleet), JSON.stringify({ ...index, seal: chainSeal(index) }));
+    }
+
+    it("reads only what was appended, and the whole log again after the set number of reads", async () => {
+      await enforcePush();
+      await decide(call(PUSH));
+      const first = readChainIndex(fleet, at(1));
+      expect(first.whole).toBeUndefined();
+      expect(first.reads).toBeGreaterThan(0);
+      CHAIN_LIMITS.everyReads = first.reads + 2;
+      expect(readChainIndex(fleet, at(1.01)).whole).toBeUndefined();
+      expect(readChainIndex(fleet, at(1.02))).toMatchObject({ whole: true, reads: 0 });
+      // and after the set time
+      expect(readChainIndex(fleet, at(1.03)).whole).toBeUndefined();
+      expect(readChainIndex(fleet, at(1.03 + CHAIN_LIMITS.everyMs / 60_000)).whole).toBe(true);
+    });
+
+    it("asks the whole log before it honours a grant, so an edit with a fitting seal frees nothing", async () => {
+      const { putBack } = await usedApproval();
+      await edit((index) => {
+        expect(Object.keys(index.spent)).toHaveLength(1);
+        index.spent = {};
+      });
+      expect(readChainIndex(fleet, at(2)).spent).toEqual({});
+      await putBack(false);
+      const again = await decide(call(PUSH), at(3));
+      expect(again.action).toBe("block");
+      expect(eventsOf(GATE_EVENTS.ignored).at(-1)?.payload.problem).toMatch(
+        /already used according to the event log/
+      );
+    });
+
+    it("does the same for a revoked grant", async () => {
+      await enforcePush();
+      const blocked = await decide(call(PUSH));
+      const { grant } = await approve(blocked.approvalId as string, at(1), {
+        scope: "repo",
+        minutes: 60,
+      });
+      await revokeGateGrant(fleet, grant?.grantId as string, { now: at(2) });
+      await rename(
+        join(approvalPaths(fleet).revoked, `${grant?.grantId}.json`),
+        join(approvalPaths(fleet).grants, `${grant?.grantId}.json`)
+      );
+      await edit((index) => {
+        index.spent = {};
+      });
+      expect((await decide(call(PUSH), at(3))).action).toBe("block");
+    });
+
+    it("believes a lowered policy version with a fitting seal only until the next whole read", async () => {
+      await initApproverKey(fleet, PASS, { now: T0 });
+      const paths = [gatePaths(fleet).policy, approvalPaths(fleet).policySignature];
+      for (const file of paths) await copyFile(file, `${file}.old`);
+      await setFleetMode(fleet, "push-merge-main", "enforce", { passphrase: PASS, now: at(1) });
+      expect((await decide(call(PUSH), at(2))).action).toBe("block");
+      for (const file of paths) await copyFile(`${file}.old`, file);
+      CHAIN_LIMITS.everyReads = 1000;
+      await edit((index) => {
+        index.policyVersion = 1;
+        index.reads = 0;
+        index.scannedAt = at(2).getTime();
+      });
+      // The window the documentation names
+      expect((await decide(call(PUSH), at(2))).via).toBe("not-enforced");
+      expect((await decide(call(PUSH), at(2 + CHAIN_LIMITS.everyMs / 60_000))).via).toBe(
+        "policy-rejected"
+      );
+    });
+
+    it("reads the whole log when the cache does not fit it: wrong seal, wrong place, wrong line, garbage", async () => {
+      const { putBack } = await usedApproval();
+      const good = await readFile(chainIndexFile(fleet), "utf-8");
+      const index = JSON.parse(good) as ChainIndex;
+      const used = Object.keys(index.spent);
+      expect(used).toHaveLength(1);
+      const variants: string[] = [
+        JSON.stringify({ ...index, spent: {} }), // seal no longer fits
+        "{ not json",
+        JSON.stringify({ v: 1, size: index.size, keyIds: [], policyVersion: 0, spent: {} }),
+        "",
+      ];
+      for (const [name, change] of [
+        ["position before the end, hash of another line", (i: ChainIndex) => (i.size -= 10)],
+        ["hash of no line", (i: ChainIndex) => (i.lastHash = "0".repeat(64))],
+        ["start past the end", (i: ChainIndex) => (i.lastStart = i.size + 5)],
+      ] as const) {
+        const copy = { ...index, spent: {} } as ChainIndex;
+        change(copy);
+        variants.push(JSON.stringify({ ...copy, seal: chainSeal(copy), name }));
+      }
+      for (const text of variants) {
+        await writeFile(chainIndexFile(fleet), text);
+        const read = readChainIndex(fleet, at(2));
+        expect(read.whole, text.slice(0, 60)).toBe(true);
+        expect(Object.keys(read.spent), text.slice(0, 60)).toEqual(used);
+      }
+      await rm(chainIndexFile(fleet));
+      await putBack(false);
+      expect((await decide(call(PUSH), at(3))).action).toBe("block");
+    });
+  });
+
+  it("says so when the log is shorter than what the gate had read, and forgets nothing", async () => {
+    const { putBack } = await usedApproval();
+    await putBack(true);
+    const read = readChainIndex(fleet, at(3));
+    expect(read.cutBack).toMatch(/bytes shorter than when the gate last read it/);
+    expect(Object.values(read.spent).map((e) => e.how)).toEqual(["used"]);
+    await decide(call(PUSH), at(3));
+    expect(await readFile(gatePaths(fleet).errorLog, "utf-8")).toMatch(
+      /event-log: the event log is/
+    );
+  });
+
+  it("stops risky calls when the log is put back to before the key was pinned and the key files are removed", async () => {
+    const before = join(base, "before");
+    await snapshotStore(before);
+    await enforcePush();
+    expect((await decide(call(PUSH), at(1))).action).toBe("block");
+    await rm(join(fleet, ".awp"), { recursive: true, force: true });
+    execFileSync("cp", ["-R", before, join(fleet, ".awp")]);
+    await rm(approvalPaths(fleet).key);
+    await rm(approvalPaths(fleet).trust);
+    const d = await decide(call(PUSH), at(2));
+    expect(d.action).toBe("deny");
+    expect(d.error).toMatch(/approver key the event log recorded is gone/);
   });
 });
 

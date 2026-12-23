@@ -43,7 +43,7 @@ import {
   GATE_TAMPER_KINDS,
 } from "@agent-workspace/utils/gate-tamper";
 import { readChainIndex, type ChainIndex } from "./gate-chain.js";
-import { cleanName, gatePaths, gitInfo, repoIdentity, tally } from "./gate-fast.js";
+import { cleanName, gatePaths, gitInfo, logGateLine, repoIdentity, tally } from "./gate-fast.js";
 import type { GateVerdict } from "./gate.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -619,10 +619,9 @@ export function triageGateCall(
 ): GateTriage {
   const env = options.env ?? process.env;
   const git = gitInfo(call.cwd);
-  const anchor = loadTrustAnchor(fleet, env);
-  const chain = readChainIndex(fleet, options.now);
+  let riskyParts: GateClassification[] | undefined;
   const risky = (): GateClassification[] =>
-    options.unchecked
+    (riskyParts ??= options.unchecked
       ? []
       : classifyToolCall(
           {
@@ -633,9 +632,18 @@ export function triageGateCall(
             ...(git.branch !== undefined ? { gitBranch: git.branch } : {}),
           },
           { resolveBranch: (dir) => gitInfo(dir).branch }
-        );
-  const tamper = () =>
-    options.unchecked ? [] : classifyTamper(call, tamperContext(fleet, call, options));
+        ));
+  let tamperParts: ReturnType<typeof classifyTamper> | undefined;
+  const tamper = (): ReturnType<typeof classifyTamper> =>
+    (tamperParts ??= options.unchecked
+      ? []
+      : classifyTamper(call, tamperContext(fleet, call, options)));
+  // A call in no class is nobody's business: neither the policy nor the event log is read for it
+  if (!options.unchecked && tamper().length === 0 && risky().length === 0)
+    return { kind: "shadow" };
+  const anchor = loadTrustAnchor(fleet, env);
+  const chain = readChainIndex(fleet, options.now);
+  if (chain.cutBack !== undefined) logGateLine(fleet, "event-log", chain.cutBack, options.now);
   /** The call that could not be looked at, as one part */
   const uncheckedPart = (): GatePart[] =>
     options.unchecked

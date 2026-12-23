@@ -5,21 +5,40 @@
  *
  * The files the gate works with (`approvals.json`, `gate/grants/`,
  * `gate/policy.json` with its signature) can be put back to an earlier state
- * with a copy or a rename. The event log is appended to and hash-chained, so
- * the hook asks it as well: a grant the log calls spent is refused whatever the
- * files say, and so is a signed policy older than the newest the log knows.
+ * with a copy or a rename. The event log is appended to, so the hook asks it
+ * as well: a grant the log calls spent is refused whatever the files say, and
+ * so is a signed policy older than the newest the log knows.
  *
- * The answer is kept in `gate/chain.json` with the size of the log it was read
- * from, so a hook run reads only what was appended since. The index only ever
- * grows: what it has seen stays, also when the log is cut or replaced.
+ * The log is the authority, and it is read whole as long as that is cheap
+ * (`CHAIN_LIMITS.wholeLogBytes`). `gate/chain.json` is a cache with two jobs
+ * and no say of its own:
  *
- * Both the log and the index are files of the user the sessions run as. Someone
- * who rewrites the whole log consistently, and removes the index, defeats this.
- * It closes the one-rename and one-copy ways back, not that one.
+ * - For a longer log it saves reading all of it every time. It records the
+ *   byte position it covers, a hash of the last line there, and a hash over
+ *   its own content. Before it is used, all three are checked against the log;
+ *   if one fails the log is read whole. Even a cache that passes is not
+ *   believed for long: the log is read whole every `everyReads` reads or
+ *   `everyMs`, and a grant is looked up in the whole log before it is honoured
+ *   (`grantSpentInLog`).
+ * - It remembers what the gate read before. When the log has become shorter
+ *   than the cache's position, or no longer holds the line the cache saw
+ *   there, the log was cut back or replaced: what the cache knew is kept on
+ *   top of what the log now says, and the fact is reported.
+ *
+ * So a cache that is missing, damaged, edited, stale or ahead of the log makes
+ * the hook slower or stricter, never more permissive. The exception is the
+ * window named above: a cache edited so that all three checks still pass, on a
+ * log too long to read whole, can hide a newer policy version or pinned key
+ * until the next whole read.
+ *
+ * Both the log and the cache are files of the user the sessions run as. Whoever
+ * puts an earlier copy of the log back AND removes or replaces the cache has
+ * undone what happened since; nothing here can prevent that.
  *
  * File system only, nothing heavy: this runs in the enforcing hook.
  */
 
+import { createHash } from "node:crypto";
 import {
   closeSync,
   fstatSync,
@@ -36,16 +55,41 @@ import { dirname, join } from "node:path";
 export type SpentHow = "used" | "revoked" | "expired";
 
 export interface ChainIndex {
-  v: 1;
-  /** Bytes of the log, in whole lines, that the index was read from */
+  v: 2;
+  /** Bytes of the log, in whole lines, that the index covers */
   size: number;
+  /** Where the last line it covers starts, and the SHA-256 of that line */
+  lastStart: number;
+  lastHash: string;
   /** Ids of the approver keys the log pinned, oldest first */
   keyIds: string[];
   /** Highest version of a policy signature the log recorded */
   policyVersion: number;
   /** Grants that are used up, taken back or run out, by id */
   spent: Record<string, { how: SpentHow; at: string }>;
+  /** When the log was last read whole (ms), and how often the cache was used since */
+  scannedAt: number;
+  reads: number;
+  /** SHA-256 over everything above */
+  seal: string;
+  /** Not stored: true when this answer comes from reading the whole log just now */
+  whole?: boolean;
+  /** Not stored: set when the log no longer holds what the cache had read from it */
+  cutBack?: string;
 }
+
+/**
+ * When the cache is not enough. Exported so that tests can set them; nothing
+ * else changes them.
+ */
+export const CHAIN_LIMITS = {
+  /** A log up to this size is read whole every time */
+  wholeLogBytes: 4 * 1024 * 1024,
+  /** A longer log is read whole after this many reads from the cache */
+  everyReads: 20,
+  /** and after this long */
+  everyMs: 5 * 60 * 1000,
+};
 
 /** Spent grants are remembered this long; no grant is valid for more than 24 hours */
 const SPENT_KEEP_MS = 49 * 60 * 60 * 1000;
@@ -53,35 +97,89 @@ const SPENT_KEEP_MS = 49 * 60 * 60 * 1000;
 export const chainIndexFile = (fleet: string): string => join(fleet, "gate", "chain.json");
 const eventLog = (fleet: string): string => join(fleet, ".awp", "store", "events.jsonl");
 
-const empty = (): ChainIndex => ({ v: 1, size: 0, keyIds: [], policyVersion: 0, spent: {} });
+const SPENDING: Record<string, SpentHow> = {
+  GATE_APPROVAL_CONSUMED: "used",
+  GATE_GRANT_REVOKED: "revoked",
+  GATE_APPROVAL_EXPIRED: "expired",
+};
+/** The event types the index is built from, as they stand in a line of the log */
+const NEEDLES = ["GATE_KEY_PINNED", "GATE_POLICY_SIGNED", ...Object.keys(SPENDING)].map((type) =>
+  Buffer.from(`"type":"${type}"`)
+);
 
-function readCached(fleet: string): ChainIndex {
+const empty = (): ChainIndex => ({
+  v: 2,
+  size: 0,
+  lastStart: 0,
+  lastHash: "",
+  keyIds: [],
+  policyVersion: 0,
+  spent: {},
+  scannedAt: 0,
+  reads: 0,
+  seal: "",
+});
+
+const sha = (data: Buffer | string): string => createHash("sha256").update(data).digest("hex");
+
+/** The hash over an index's content, in a fixed order of fields and grant ids */
+export function chainSeal(index: Omit<ChainIndex, "seal" | "whole" | "cutBack">): string {
+  return sha(
+    JSON.stringify([
+      index.v,
+      index.size,
+      index.lastStart,
+      index.lastHash,
+      index.keyIds,
+      index.policyVersion,
+      Object.keys(index.spent)
+        .sort()
+        .map((id) => [id, index.spent[id].how, index.spent[id].at]),
+      index.scannedAt,
+      index.reads,
+    ])
+  );
+}
+
+/** The cache when it is whole and its seal fits; undefined otherwise */
+function readCached(fleet: string): ChainIndex | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(chainIndexFile(fleet), "utf-8")) as Partial<ChainIndex>;
-    if (parsed === null || typeof parsed !== "object" || parsed.v !== 1) return empty();
-    return {
-      v: 1,
-      size: typeof parsed.size === "number" && parsed.size >= 0 ? parsed.size : 0,
-      keyIds: Array.isArray(parsed.keyIds)
-        ? parsed.keyIds.filter((k): k is string => typeof k === "string")
-        : [],
-      policyVersion:
-        typeof parsed.policyVersion === "number" && Number.isFinite(parsed.policyVersion)
-          ? parsed.policyVersion
-          : 0,
-      spent:
-        parsed.spent !== null && typeof parsed.spent === "object" && !Array.isArray(parsed.spent)
-          ? (parsed.spent as ChainIndex["spent"])
-          : {},
+    const p = JSON.parse(readFileSync(chainIndexFile(fleet), "utf-8")) as Partial<ChainIndex>;
+    const count = (n: unknown): n is number =>
+      typeof n === "number" && Number.isFinite(n) && n >= 0;
+    if (p === null || typeof p !== "object" || p.v !== 2) return undefined;
+    if (!count(p.size) || !count(p.lastStart) || typeof p.lastHash !== "string") return undefined;
+    if (!count(p.policyVersion) || !count(p.scannedAt) || !count(p.reads)) return undefined;
+    if (!Array.isArray(p.keyIds) || !p.keyIds.every((k) => typeof k === "string")) return undefined;
+    if (p.spent === null || typeof p.spent !== "object" || Array.isArray(p.spent)) return undefined;
+    for (const entry of Object.values(p.spent))
+      if (
+        entry === null ||
+        typeof entry !== "object" ||
+        typeof entry.at !== "string" ||
+        !["used", "revoked", "expired"].includes(entry.how)
+      )
+        return undefined;
+    const index: ChainIndex = {
+      v: 2,
+      size: p.size,
+      lastStart: p.lastStart,
+      lastHash: p.lastHash,
+      keyIds: p.keyIds,
+      policyVersion: p.policyVersion,
+      spent: p.spent,
+      scannedAt: p.scannedAt,
+      reads: p.reads,
+      seal: typeof p.seal === "string" ? p.seal : "",
     };
+    return index.seal === chainSeal(index) ? index : undefined;
   } catch {
-    return empty();
+    return undefined;
   }
 }
 
 /** Take one line of the log into the index */
 function take(index: ChainIndex, line: string): void {
-  if (!line.includes('"GATE_')) return;
   let event: { type?: unknown; timestamp?: unknown; payload?: Record<string, unknown> };
   try {
     event = JSON.parse(line) as typeof event;
@@ -89,77 +187,156 @@ function take(index: ChainIndex, line: string): void {
     return; // A damaged line: `awp gate status` reports it
   }
   const p = event.payload;
-  if (p === null || typeof p !== "object") return;
+  if (p === null || typeof p !== "object" || typeof event.type !== "string") return;
   const at = typeof event.timestamp === "string" ? event.timestamp : "";
-  const spend = (how: SpentHow): void => {
+  if (event.type === "GATE_KEY_PINNED") {
+    // The newest is last
+    if (typeof p.keyId === "string")
+      index.keyIds = [...index.keyIds.filter((k) => k !== p.keyId), p.keyId];
+  } else if (event.type === "GATE_POLICY_SIGNED") {
+    if (typeof p.version === "number" && p.version > index.policyVersion)
+      index.policyVersion = p.version;
+  } else if (event.type in SPENDING) {
     if (typeof p.grantId === "string" && index.spent[p.grantId] === undefined)
-      index.spent[p.grantId] = { how, at };
-  };
-  switch (event.type) {
-    case "GATE_KEY_PINNED":
-      if (typeof p.keyId === "string") {
-        // The newest is last
-        index.keyIds = [...index.keyIds.filter((k) => k !== p.keyId), p.keyId];
-      }
-      break;
-    case "GATE_POLICY_SIGNED":
-      if (typeof p.version === "number" && p.version > index.policyVersion)
-        index.policyVersion = p.version;
-      break;
-    case "GATE_APPROVAL_CONSUMED":
-      spend("used");
-      break;
-    case "GATE_GRANT_REVOKED":
-      spend("revoked");
-      break;
-    case "GATE_APPROVAL_EXPIRED":
-      spend("expired");
-      break;
+      index.spent[p.grantId] = { how: SPENDING[event.type], at };
   }
 }
 
+/** The lines of `buffer` that hold one of `needles`, in the order of the log */
+function matchingLines(buffer: Buffer, needles: readonly Buffer[]): string[] {
+  const found: [number, number][] = [];
+  for (const needle of needles) {
+    let from = 0;
+    for (;;) {
+      const hit = buffer.indexOf(needle, from);
+      if (hit === -1) break;
+      const start = buffer.lastIndexOf(0x0a, hit) + 1;
+      const end = buffer.indexOf(0x0a, hit);
+      if (end === -1) break; // A writer is in the middle of the last line
+      found.push([start, end]);
+      from = end + 1;
+    }
+  }
+  found.sort((a, b) => a[0] - b[0]);
+  return found
+    .filter((line, i) => i === 0 || line[0] !== found[i - 1][0])
+    .map(([start, end]) => buffer.toString("utf-8", start, end));
+}
+
+function readBytes(fd: number, from: number, to: number): Buffer {
+  const buffer = Buffer.alloc(Math.max(0, to - from));
+  let got = 0;
+  while (got < buffer.length) {
+    const n = readSync(fd, buffer, got, buffer.length - got, from + got);
+    if (n <= 0) break;
+    got += n;
+  }
+  return buffer.subarray(0, got);
+}
+
+/** Take the log's bytes from `from` on into `index` and move its position to the last whole line */
+function extend(index: ChainIndex, fd: number, from: number, size: number): void {
+  const buffer = readBytes(fd, from, size);
+  const end = buffer.lastIndexOf(0x0a) + 1;
+  if (end === 0) return;
+  const whole = buffer.subarray(0, end);
+  for (const line of matchingLines(whole, NEEDLES)) take(index, line);
+  const lastStart = whole.lastIndexOf(0x0a, end - 2) + 1;
+  index.size = from + end;
+  index.lastStart = from + lastStart;
+  index.lastHash = sha(whole.subarray(lastStart, end));
+}
+
+const same = (a: ChainIndex, b: ChainIndex): boolean =>
+  chainSeal({ ...a, reads: 0, scannedAt: 0 }) === chainSeal({ ...b, reads: 0, scannedAt: 0 });
+
+function store(fleet: string, index: ChainIndex): void {
+  try {
+    const file = chainIndexFile(fleet);
+    mkdirSync(dirname(file), { recursive: true });
+    const kept = { ...index, whole: undefined, cutBack: undefined, seal: chainSeal(index) };
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(kept) + "\n");
+    renameSync(tmp, file);
+  } catch {
+    // Read again next time
+  }
+}
+
+/** What this process read last, so that two reads a moment apart cost one */
+let memo:
+  | { fleet: string; size: number; mtimeMs: number; at: number; index: ChainIndex }
+  | undefined;
+
 /**
- * The index, brought up to the end of the log. Reads the lines appended since
- * the last call, or the whole log when it is shorter than what was read
- * before; what the index already holds is kept either way. Never throws: a log
- * that cannot be read gives the index as it was last written.
+ * The gate's state according to the event log. Never throws: a log that cannot
+ * be read gives what the cache last held, or nothing.
  */
 export function readChainIndex(fleet: string, now: Date = new Date()): ChainIndex {
-  const index = readCached(fleet);
+  const cached = readCached(fleet);
   let fd: number | undefined;
   try {
     fd = openSync(eventLog(fleet), "r");
-    const size = fstatSync(fd).size;
-    if (size === index.size) return index;
-    // A shorter log was cut or replaced: read all of it, and keep what is known
-    const from = size < index.size ? 0 : index.size;
-    const buffer = Buffer.alloc(size - from);
-    let got = 0;
-    while (got < buffer.length) {
-      const n = readSync(fd, buffer, got, buffer.length - got, from + got);
-      if (n <= 0) break;
-      got += n;
+    const stat = fstatSync(fd);
+    const size = stat.size;
+    if (
+      memo !== undefined &&
+      memo.fleet === fleet &&
+      memo.size === size &&
+      memo.mtimeMs === stat.mtimeMs &&
+      memo.at === now.getTime() &&
+      cached !== undefined &&
+      same(cached, memo.index)
+    )
+      return memo.index;
+
+    // Does the log still hold, where the cache says, the line the cache read there?
+    const fits =
+      cached !== undefined &&
+      cached.size <= size &&
+      cached.lastStart <= cached.size &&
+      (cached.size === 0
+        ? cached.lastHash === ""
+        : sha(readBytes(fd, cached.lastStart, cached.size)) === cached.lastHash);
+    const due =
+      cached !== undefined &&
+      (cached.reads + 1 >= CHAIN_LIMITS.everyReads ||
+        Math.abs(now.getTime() - cached.scannedAt) >= CHAIN_LIMITS.everyMs);
+
+    let index: ChainIndex;
+    if (cached !== undefined && fits && !due && size > CHAIN_LIMITS.wholeLogBytes) {
+      index = { ...cached, keyIds: [...cached.keyIds], spent: { ...cached.spent } };
+      if (size > cached.size) extend(index, fd, cached.size, size);
+      index.reads = cached.reads + 1;
+    } else {
+      index = empty();
+      extend(index, fd, 0, size);
+      index.scannedAt = now.getTime();
+      index.whole = true;
+      if (cached !== undefined) {
+        // What the gate read before stays known, whatever the log says now
+        if (!fits)
+          index.cutBack =
+            cached.size > size
+              ? `the event log is ${cached.size - size} bytes shorter than when the gate last read it`
+              : "the event log no longer holds the line the gate last read at that place";
+        for (const [id, entry] of Object.entries(cached.spent)) index.spent[id] ??= entry;
+        index.policyVersion = Math.max(index.policyVersion, cached.policyVersion);
+        const last = cached.keyIds[cached.keyIds.length - 1];
+        if (last !== undefined && !index.keyIds.includes(last)) index.keyIds.push(last);
+      }
     }
-    // Whole lines only: a writer may be in the middle of the last one
-    const end = buffer.lastIndexOf(0x0a, got - 1) + 1;
-    for (const line of buffer.subarray(0, end).toString("utf-8").split("\n")) take(index, line);
-    index.size = from + end;
     for (const [id, entry] of Object.entries(index.spent)) {
       const at = Date.parse(entry.at);
       if (Number.isFinite(at) && now.getTime() - at > SPENT_KEEP_MS) delete index.spent[id];
     }
-    try {
-      const file = chainIndexFile(fleet);
-      mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify(index) + "\n");
-      renameSync(tmp, file);
-    } catch {
-      // Read again next time
-    }
+    index.seal = chainSeal(index);
+    if (cached === undefined || !same(cached, index) || index.reads !== cached.reads || due)
+      store(fleet, index);
+    memo = { fleet, size, mtimeMs: stat.mtimeMs, at: now.getTime(), index };
     return index;
   } catch {
-    return index;
+    return cached ?? empty();
   } finally {
     if (fd !== undefined) {
       try {
@@ -169,4 +346,43 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
       }
     }
   }
+}
+
+/**
+ * How the whole log says a grant was spent, or undefined. For the moment a
+ * grant is about to be honoured on an answer that came from the cache.
+ */
+export function grantSpentInLog(fleet: string, grantId: string): SpentHow | undefined {
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(eventLog(fleet));
+  } catch {
+    return undefined;
+  }
+  for (const line of matchingLines(buffer, [Buffer.from(`"grantId":${JSON.stringify(grantId)}`)])) {
+    try {
+      const event = JSON.parse(line) as { type?: unknown; payload?: { grantId?: unknown } };
+      if (
+        typeof event.type === "string" &&
+        event.type in SPENDING &&
+        event.payload?.grantId === grantId
+      )
+        return SPENDING[event.type];
+    } catch {
+      // A damaged line
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Forget the approver keys the cache remembers beyond the log. For the moment a
+ * person sets the gate up with a new key: the key pinned then is the newest.
+ */
+export function forgetChainKeys(fleet: string, now: Date = new Date()): void {
+  const cached = readCached(fleet);
+  if (cached === undefined) return;
+  store(fleet, { ...cached, keyIds: [] });
+  memo = undefined;
+  readChainIndex(fleet, now);
 }
