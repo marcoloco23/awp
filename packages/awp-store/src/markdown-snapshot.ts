@@ -2005,6 +2005,7 @@ interface CommitFile {
  */
 async function writeFileDurably(path: string, content: string): Promise<void> {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  await mkdir(dirname(path), { recursive: true });
   try {
     const handle = await open(tmp, "w");
     try {
