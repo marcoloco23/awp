@@ -12,7 +12,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -34,8 +34,15 @@ const env = {
 Object.assign(process.env, env);
 const passphrase = ["latency", "run", String(process.pid)].join("-");
 
-mkdirSync(join(project, ".git"), { recursive: true });
-writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
+// A real repository: for a push that needs approval the hook asks git where it goes
+mkdirSync(project, { recursive: true });
+for (const args of [
+  ["init", "-q", "-b", "main"],
+  ["remote", "add", "origin", "https://github.com/acme/webapp.git"],
+])
+  spawnSync("git", ["-C", project, ...args], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+  });
 
 const cli = (args, stdin = "") => {
   const r = spawnSync("node", [join(dist, "index.js"), "gate", ...args], {

@@ -26,6 +26,7 @@ import {
   GATE_EVENTS,
   grantIdOf,
   initApproverKey,
+  keyResets,
   listGateApprovals,
   notifyIfDue,
   PARTS_MAX,
@@ -444,6 +445,31 @@ describe("6. the event log is asked, not only the files", () => {
     expect((await decide(call("ls"), at(1))).via).toBe("not-enforced");
   });
 
+  it("does not let a mode be changed without the passphrase by deleting the key file", async () => {
+    await enforcePush();
+    await rm(approvalPaths(fleet).key);
+    await expect(setFleetMode(fleet, "push-merge-main", "shadow", { env })).rejects.toThrow(
+      /approver key file .* is missing/
+    );
+    await expect(setProjectMode(fleet, project, "cloud-prod", "shadow", { env })).rejects.toThrow(
+      /approver key file .* is missing/
+    );
+    expect((await decide(call(PUSH), at(1))).action).toBe("block");
+  });
+
+  it("shows a key that was created without the passphrase of the one before it", async () => {
+    await enforcePush();
+    expect(keyResets(readGateEvents(fleet))).toEqual([]);
+    await initApproverKey(fleet, ["a", "newer", "longer", "phrase"].join(" "), {
+      rotateFrom: PASS,
+      now: at(1),
+    });
+    expect(keyResets(readGateEvents(fleet))).toEqual([]);
+    await rm(approvalPaths(fleet).key);
+    await initApproverKey(fleet, ["somebody", "elses", "phrase"].join(" "), { now: at(2) });
+    expect(keyResets(readGateEvents(fleet))).toMatchObject([{ at: at(2).toISOString() }]);
+  });
+
   it("stops risky calls when the trusted key in the fleet is swapped for another", async () => {
     await enforcePush();
     const other = join(base, "other-fleet");
@@ -495,6 +521,10 @@ describe("7. grants and digest are bound to the repository and to where a push g
         "github.com/acme/webapp push=+refs/heads/*:refs/heads/*"
       );
       expect(pushDestination(project, "nowhere")).toBe("unresolved");
+      // The ssh spelling of the same repository is the same destination
+      git("remote", "set-url", "origin", "git@github.com:acme/webapp.git");
+      git("config", "--unset", "remote.origin.push");
+      expect(pushDestination(project, "origin")).toBe("github.com/acme/webapp");
     });
 
     it("asks again when the push URL changes after the approval", async () => {

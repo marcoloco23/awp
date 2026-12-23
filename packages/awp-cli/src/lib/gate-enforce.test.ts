@@ -464,7 +464,7 @@ describe("signatures", () => {
     expect(d.action).toBe("block");
     expect(d.approvalId).not.toBe(blocked.approvalId);
     expect(d.reason).toContain(
-      "A decision without the approver's signature was found and ignored."
+      "A decision that does not count (no valid signature, or already used or withdrawn) was found and ignored."
     );
     expect(eventsOf(GATE_EVENTS.ignored).map((e) => e.payload)).toMatchObject([
       { approvalId: blocked.approvalId, problem: "not a grant" },

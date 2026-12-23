@@ -722,7 +722,7 @@ export async function decideGateCall(
         }
         const note =
           outcome.ignored > 0
-            ? "A decision without the approver's signature was found and ignored."
+            ? "A decision that does not count (no valid signature, or already used or withdrawn) was found and ignored."
             : undefined;
         if (strategy === "ask") {
           if (call.toolUseId !== undefined) rememberAsk(fleet, call.toolUseId, approvalId, now);
@@ -1381,6 +1381,20 @@ async function appendOne(fleet: string, event: EventInput): Promise<void> {
 }
 
 /**
+ * True when the fleet has a private approver key. Throws when it has none
+ * although a key is trusted or was pinned: the gate was set up, and a change
+ * without the passphrase must not become possible by deleting one file.
+ */
+function requireKeyIfSetUp(fleet: string, env?: NodeJS.ProcessEnv): boolean {
+  if (existsSync(approvalPaths(fleet).key)) return true;
+  if (loadTrustAnchor(fleet, env) !== undefined || readChainIndex(fleet).keyIds.length > 0)
+    throw new ApproverKeyError(
+      "The approver key file (gate/approver-key.json) is missing, and this fleet was set up with one. Restore it from a backup; nothing was changed."
+    );
+  return false;
+}
+
+/**
  * Sign the policy with the next version: one above the highest the event log
  * and the signature on disk know. Returns the signature and the event that
  * records it; the caller appends the event.
@@ -1474,7 +1488,7 @@ export async function setFleetMode(
   fleet: string,
   key: string,
   mode: GateMode,
-  options: { passphrase?: string; now?: Date } = {}
+  options: { passphrase?: string; now?: Date; env?: NodeJS.ProcessEnv } = {}
 ): Promise<{ previous: GateMode; settings: GateSettings }> {
   const now = options.now ?? new Date();
   checkModeKey(key);
@@ -1483,7 +1497,7 @@ export async function setFleetMode(
       `${GATE_TAMPER_CLASS} has no mode of its own: it is enforced as soon as any other class is.`
     );
   const paths = gatePaths(fleet);
-  const hasKey = existsSync(approvalPaths(fleet).key);
+  const hasKey = requireKeyIfSetUp(fleet, options.env);
   if (!hasKey && mode === "enforce")
     throw new ApproverKeyError(
       'Enforcing needs an approver key: without one nobody could approve. Run "awp gate key init" first.'
@@ -1533,13 +1547,13 @@ export async function setProjectMode(
   projectDir: string,
   key: string,
   mode: GateMode,
-  options: { passphrase?: string; now?: Date } = {}
+  options: { passphrase?: string; now?: Date; env?: NodeJS.ProcessEnv } = {}
 ): Promise<{ projectDir: string; stillEnforcedBy?: string }> {
   const now = options.now ?? new Date();
   checkModeKey(key);
   if (key.split("/")[0] === GATE_TAMPER_CLASS)
     throw new Error(`${GATE_TAMPER_CLASS} has no mode of its own.`);
-  const hasKey = existsSync(approvalPaths(fleet).key);
+  const hasKey = requireKeyIfSetUp(fleet, options.env);
   if (!hasKey && mode === "enforce")
     throw new ApproverKeyError(
       'Enforcing needs an approver key: without one nobody could approve. Run "awp gate key init" first.'
@@ -1824,6 +1838,26 @@ export function readObservationsLenient(fleet: string): LenientLedger {
     }
     if (event.type === GATE_EVENT && event.payload !== null && typeof event.payload === "object")
       out.events.push(event);
+  }
+  return out;
+}
+
+/**
+ * Approver keys that were created without the passphrase of the key before
+ * them: a `GATE_KEY_PINNED` that does not name its predecessor in `replaces`.
+ * A person who did not set the gate up again should read this as an alarm.
+ */
+export function keyResets(
+  events: readonly EventRecord[]
+): { at: string; keyId: string; previous: string }[] {
+  const out: { at: string; keyId: string; previous: string }[] = [];
+  let previous: string | undefined;
+  for (const e of events) {
+    if (e.type !== GATE_EVENTS.keyPinned || typeof e.payload.keyId !== "string") continue;
+    const replaces = Array.isArray(e.payload.replaces) ? e.payload.replaces : [];
+    if (previous !== undefined && previous !== e.payload.keyId && !replaces.includes(previous))
+      out.push({ at: e.timestamp, keyId: e.payload.keyId, previous });
+    previous = e.payload.keyId;
   }
   return out;
 }

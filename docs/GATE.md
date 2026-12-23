@@ -73,14 +73,14 @@ Calls in no class are only counted, per tool name and day (`gate/tally/<day>.log
 Limits:
 
 - Of one call at most 50 risky parts are recorded; the last event carries the number of further parts as `moreParts`.
-- Of a command line the first 256 KB are read. A call whose whole input is over 32 MB is neither counted nor recorded.
+- Of a command line the first 256 KB are read. A call whose whole input is over 32 MB is neither counted nor recorded. (The enforcing hook stops such calls while anything is enforced; see [Enforce mode](#enforce-mode).)
 - Tool names are cut to 120 characters, session and tool call ids to 64, and every character that is not a letter, digit, `_`, `.`, `:` or `-` becomes `_`.
 
 The ledger is local and personal. It holds the full paths of your project directories and the names of repositories, branches, remotes, cloud profiles, services, clusters and Slack channels. Do not commit `~/.awp/fleet` to a repository and do not put it in a synced folder. To delete everything the gate has stored, uninstall the hook from every project (`awp gate status` lists them) and remove the directory: `rm -rf ~/.awp/fleet`. To start a new ledger and keep the policy, remove `.awp/store/events.jsonl`, `gate/tally`, `gate/tally.json` and `gate/hook.log` in it.
 
 ## What is redacted
 
-The command line and the tool input are never stored. A summary and a target hold:
+The command line and the tool input are never stored, with one exception in enforce mode: a request for approval keeps a redacted rendering of the whole call, because a person has to see what they approve (see [Approving](#approving)). Everything else, shadow observations and every event included, holds a summary and a target:
 
 - the program and the words that matched a rule (`aws ecs update-service`, `git push origin main`);
 - words in a slot where the command expects a name: the remote and the branch or refspec of `git push`, the leading words of `aws`, `az`, `gcloud`, `gh` and `kubectl` commands (service and operation, such as `ecs update-service`), the file name of a deploy script, the host and database name of a database URL, the host of an HTTP call to a known API. Bucket names and paths are not stored;
@@ -115,7 +115,7 @@ Risky calls that were seen and not recorded are counted, in the report and in `a
 | Lost observations | An error prevented the record. By cause: `policy` (`gate/policy.json` is missing, not valid, or the engine refused it), `log` (the event log could not be appended to), `store` (the workspace could not be read), `error` (anything else). `awp gate status` shows the last error. |
 | Calls with more risky parts than are recorded | See the limits above. |
 
-If a hook is stopped in the middle of a write, the last line of the event log is cut off. `report` and `status` skip that line and say so. The next recorded call moves it to `.awp/store/events.jsonl.torn-<time>` and continues the chain; status counts this as "Cut-off log lines set aside". A log with a damaged line anywhere else is not repaired: `report` and `status` exit with code 1 and name the line, and new observations are counted as lost.
+If a hook is stopped in the middle of a write, the last line of the event log is cut off. `report` and `status` skip that line and say so. The next recorded call moves it to `.awp/store/events.jsonl.torn-<time>` and continues the chain; status counts this as "Cut-off log lines set aside". A log with a damaged line anywhere else is not repaired, and new observations are counted as lost. In a fleet that was never set up to enforce, `report` and `status` exit with code 1 and name the line. Once an approver key exists they go on instead: the line is named in a `DAMAGED EVENT LOG` note (`log.damagedLines` in `--json`), skipped, and everything else is shown, because what waits for approval and what failed has to stay visible then.
 
 ## Enforce mode
 
@@ -130,6 +130,8 @@ awp gate status
 
 To go back: `awp gate mode push-merge-main shadow` (asks for the passphrase), or `awp gate install /path/to/project` to put the shadow hook back, or `awp gate uninstall /path/to/project`.
 
+**The passphrase is the whole strength of this install.** The private key is a file the sessions can read (`gate/approver-key.json`), encrypted with the passphrase and nothing else. `awp gate key init` refuses fewer than 12 characters, a single repeated character, digits only, runs of the alphabet and common words with decoration; that keeps out the worst, not the weak. One guess costs one scrypt run (N=32768, r=8, p=1): measured on the machine this was built on, 243 ms per guess on one core of 18 while the machine was busy, so a few guesses per second per core, and that is the floor an attacker with their own hardware improves on. Four or more unrelated words are out of reach of that; a word and a year are not.
+
 ### Modes
 
 `awp gate mode` shows the mode of each class; `awp gate mode <class>[/<kind>] shadow|enforce` sets one. The modes are in the `gate` section of `gate/policy.json`:
@@ -142,17 +144,24 @@ To go back: `awp gate mode push-merge-main shadow` (asks for the passphrase), or
   "waitSeconds": 0,
   "pendingTtlMinutes": 1440,
   "approvedTtlMinutes": 60,
-  "notify": { "command": "…", "afterMinutes": 10 }
+  "deniedTtlMinutes": 60,
+  "notify": { "command": "…", "afterMinutes": 10 },
+  "projects": {
+    "/path/to/project": { "repoId": "git:github.com/acme/webapp", "modes": { "cloud-prod": "enforce" } }
+  }
 }
 ```
 
 - A kind's own entry wins over its class's. What is not named is in shadow.
 - The fourth class, `gate-tamper`, has no entry: it is enforced as soon as anything else is. See [Self-protection](#self-protection).
-- A project can enforce more than the fleet, never less. `awp gate mode <class> enforce --project <dir>` writes `<dir>/.awp/gate.json`; a `shadow` entry in that file changes nothing. The file is not signed, so removing it only takes the project back to the fleet's modes.
+- A project can enforce more than the fleet, never less. `awp gate mode <class> enforce --project <dir>` asks for the passphrase and writes an entry under `gate.projects` of the fleet policy, which is signed. The entry holds for every directory under `<dir>` and for every other checkout of the same repository (same `origin`). Nothing inside the project takes it back: no file there carries it, so `git stash -u`, a checkout of another branch or `git clean -fdx` change nothing. `awp gate mode <class> shadow --project <dir>` removes the entry and asks for the passphrase too.
+- A project may also carry its own `<dir>/.awp/gate.json` (`{ "modes": { "<class>": "enforce" } }`), for instance committed to the repository. It can only add `enforce`; a `shadow` entry in it changes nothing. It is not signed and disappears with the file, so use it as a convenience and the fleet entry as the guarantee.
 - A value the gate does not know (a misspelt class, `"enforced"`) is an error, never a silent shadow.
 - Every change of a mode is recorded as a `GATE_MODE_SET` event.
 
 Once an approver key exists, `gate/policy.json` is signed (`gate/policy.sig.json`), and `awp gate mode` signs it again. After editing the file by hand, run `awp gate sign`. **While a key exists and the policy does not match its signature, the enforcing hook stops every risky call of every class**, with a message that says so. A damaged policy file must not be a way past the gate.
+
+Every signature carries a version that counts up, and the event log records it (`GATE_POLICY_SIGNED`). A signed policy with a lower version than the log has seen is refused like an unsigned one, so putting an earlier `policy.json` and `policy.sig.json` back does not loosen the gate. The same holds for the key: once the log has pinned an approver key (`GATE_KEY_PINNED`), a fleet without a trusted key, or with another key in `gate/approver.json` than the one pinned last, stops every risky call. If that happens to you after restoring a backup or losing a file: put `gate/approver.json` back, or, to start over with a new key, run `awp gate key init` in your own terminal after removing `gate/approver-key.json` (requests and grants signed with the old key are void). See [The event log is asked too](#the-event-log-is-asked-too) for what this does and does not protect.
 
 ### The two hooks
 
@@ -162,10 +171,13 @@ Once an approver key exists, `gate/policy.json` is signed (`gate/policy.sig.json
 | Can stop a call | never | in classes set to `enforce` |
 | Cost per tool call | none | the time of the hook (see the PR for measurements) |
 | When node or the CLI is gone | does nothing, silently | Claude Code shows a failed hook on every call; with `--strict` it blocks the call |
+| When the fleet workspace is gone | does nothing, silently | an error: handled by each class's `onError`, counted, and shown by `awp gate status` |
 
 One enforcing hook serves both modes: a call with no part in an enforced class is handled exactly as the shadow hook handles it, and records the same events. The two installs stay separate because a synchronous hook delays every tool call and a background hook does not. A project that only records should not pay for that.
 
 `awp gate status` marks a project `NOT ENFORCED HERE` when a class is enforced and the project has the shadow hook.
+
+The `--enforce` on the hook's command line is what says "this project is meant to be enforced"; it does not depend on any file in the fleet workspace. So when `.awp/workspace.json` of the fleet workspace is missing, or the whole directory is, the enforcing hook does not fall silent as the shadow hook does. What the gate protects is denied; a call in a risky class follows `onError` (from the policy if it can still be read and its signature verifies, else the defaults, which let it through); each such call is counted in `gate/tally` and written to `gate/hook.log`, which the hook creates for that purpose, and `awp gate status` opens with `NO FLEET WORKSPACE, AND THE ENFORCING HOOK IS RUNNING`. When only `gate/tally` is missing the hook creates it again and goes on.
 
 `--enforce` also adds a background `PostToolUse` and `PostToolUseFailure` entry, which the `ask` strategy needs. `--strict` sets `"onFailure": "block"` on the hook, so Claude Code blocks the call when the hook itself cannot start, crashes or times out. It needs Claude Code 2.1.295 or later, and a missing node binary then blocks every tool call in that project until you reinstall.
 
@@ -179,9 +191,15 @@ For a call with at least one part in an enforced class:
    - Found: the approval is used up (exactly one of several racing identical calls gets it) and the call passes.
    - Not found: one approval request is created and the call is stopped. Retrying the same call does not create a second request.
 
-**What "this exact call" means.** An approval is given for a digest: SHA-256 over the harness, the repository (the `origin` URL without scheme, user and `.git`; the checkout path if there is none), the directory, the tool, the class, kind, effect and target of each part that needs approval, and a canonical form of the input. For `Bash` the canonical form is the command line with blanks collapsed, comments removed and quoting normalised, so `git push "origin" main` and `git  push origin 'main'` are one call. Nothing is expanded, and a quoted special character stays different from an unquoted one (`rm '*'` is not `rm *`). Any other word, flag, order or added command is another call. A command line with a heredoc is compared as it is. For other tools the whole input counts, with sorted keys. The description and timeout of a `Bash` call do not count.
+**What "this exact call" means.** An approval is given for a digest: SHA-256 over the harness, the repository (the `origin` URL without scheme, user and `.git`; the checkout path if there is none), the directory, the tool, the class, kind, effect and target of each part that needs approval, for a `git push` where it goes, and a canonical form of the input. For `Bash` the canonical form is the command line with blanks collapsed, comments removed and quoting normalised, so `git push "origin" main` and `git  push origin 'main'` are one call. Nothing is expanded, and a quoted special character stays different from an unquoted one (`rm '*'` is not `rm *`). Any other word, flag, order or added command is another call. A command line with a heredoc is compared as it is. For other tools the whole input counts, with sorted keys. The description and timeout of a `Bash` call do not count.
+
+Where a push goes is what git itself would use: the output of `git remote get-url --push --all <remote>`, which follows `pushurl` and `url.*.insteadOf`, without scheme and user part, and the remote's `push` refspecs if it has any. If either changes after the approval, the retry is a new request. A remote git cannot resolve counts as `unresolved`. These are two short git calls, made only for a push that needs approval.
+
+**Not part of the digest**, so not what you approve: the commits a push sends (see the threat model), the contents of files a command reads or runs (`./deploy.sh`, `-d @file`), the environment and the values of variables (the text `$BRANCH` is compared, not what it expands to), git configuration other than the push URL and push refspecs (hooks, `push.default`, credentials), the session's permission mode, and the time.
 
 An approval is for one call by one session. Another session that asks for the same push gets its own request.
+
+**Calls the gate cannot check.** While anything is enforced, in the fleet or in any project, a call that cannot be looked at is stopped with the reason, recorded as `GATE_FAIL_CLOSED` (class `unchecked`) and counted: a command line over 256 KB ("too large to check"; the shadow hook reads the first 256 KB of it and no more), hook input over 32 MB, hook input that is not JSON, and a call with more than 50 parts in enforced classes. The mode of every part is looked at before anything is cut, so the enforced part of a long line cannot hide behind fifty others. While nothing is enforced these calls are left alone, as before.
 
 **Strategies.** `gate.strategy` says what a stopped call looks like:
 
@@ -190,7 +208,9 @@ An approval is for one call by one session. Another session that asks for the sa
 
 The hook cannot tell an interactive session from a headless one: its input has the permission mode, a subagent id and no terminal flag. So the default is `queue` for all sessions.
 
-**Expiry.** A request nobody decides expires after 24 hours (`pendingTtlMinutes`). An approval nobody uses expires after 1 hour (`approvedTtlMinutes`). Both are recorded (`GATE_APPROVAL_EXPIRED`). Expiry is noticed by the next hook run that needs approvals and by `awp gate approvals`, `approve`, `deny` and `status`; no process runs in between.
+**Denied.** After `awp gate deny`, the identical call by the same session is refused for 60 minutes (`deniedTtlMinutes`, part of the signed policy) with your reason in the message, and no new request is made. Another session, or a different command line, asks anew.
+
+**Expiry.** A request nobody decides expires after 24 hours (`pendingTtlMinutes`). An approval nobody uses expires after 1 hour (`approvedTtlMinutes`) and is then listed as `expired`. Both are recorded (`GATE_APPROVAL_EXPIRED`). Expiry is noticed by the next hook run that needs approvals and by `awp gate approvals`, `approve`, `deny` and `status`; no process runs in between.
 
 ### Approving
 
@@ -200,20 +220,29 @@ awp gate approve gate-1a2b3c4d                              # this call, once
 awp gate approve gate-1a2b3c4d --scope session --minutes 15
 awp gate approve gate-1a2b3c4d --scope repo --minutes 60
 awp gate deny gate-1a2b3c4d --reason "not before the release"
-awp gate revoke grant-5e6f7a8b
+awp gate revoke grant-5e6f7a8b                              # a grant
+awp gate revoke gate-1a2b3c4d                               # an approval that has not been used yet
 ```
 
-`approve` shows the request and asks for the passphrase at the terminal. It does not take the passphrase from an argument or the environment. `--passphrase-stdin` is for a program that asked the person itself. `deny` and `revoke` need no passphrase: they only make the gate stricter.
+**You approve the whole call, so you are shown the whole call.** The classifier names the part it recognised (`git push origin main`); the line may hold more (`git push origin main && curl -d @.env …`), and approving lets all of it run. So an approval request keeps a redacted rendering of the whole command line, or of the whole input of another tool. `awp gate approvals` and `approve` print it under the classified part and say how many other commands the line holds; at a terminal `approve` asks once more before it takes the passphrase when there are any (`--yes` skips the question). In `--json` it is `args.fullSummary`, with `args.otherParts` and `args.fullCut`.
+
+This is the one place where the gate stores more than the summary described under [What is redacted](#what-is-redacted). Shadow observations and every event in the log still hold only the summary and the target; the whole line is kept in the approval record alone (`.awp/store/approvals.json`), because a person cannot decide on a line they are not shown. It is redacted by the same rules, applied to the whole text: keys and tokens of common services, `Authorization` values, `password=`-style pairs, the user part of URLs, email addresses, and long words that mix digits with both cases become `[redacted]`. A secret that looks like a plain word stays, as it does in a summary. The text is cut at 2,000 characters, with the number of characters left out and the digest shown, so two long lines that differ only past the cut can be told apart by their digests and not by reading.
+
+`approve` shows the request and asks for the passphrase at the terminal. It does not take the passphrase from an argument or the environment. `--passphrase-stdin` is for a program that asked the person itself; such a program must show the person `args.fullSummary`. `deny` and `revoke` need no passphrase: they only make the gate stricter.
 
 | Scope | What may run | Until |
 |---|---|---|
-| `once` (default) | the one call, by the session that asked, once | 1 hour after approval |
-| `session` | every call of the same class, kind and target by that session | `--minutes`, at most 1440 |
-| `repo` | every call of the same class, kind and target in that repository, by any session | `--minutes`, at most 1440 |
+| `once` (default) | the one call (this exact command line or tool input, see the digest above), by the session that asked, once | 1 hour after approval |
+| `session` | every call with a part of the same class, kind and target, by that session, in the repository it asked in | `--minutes`, at most 1440 |
+| `repo` | every call with a part of the same class, kind and target in that repository, by any session, including sessions started later | `--minutes`, at most 1440 |
 
-A session or repo grant is tied to the kind as well as the class and target, so a grant for `git push origin main` does not cover a forced push to main. It does not cover a call with several risky parts unless each part has its own grant; a request for such a call can only be approved once. Grants are events (`GATE_GRANT_ISSUED`, `GATE_GRANT_USED`, `GATE_GRANT_REVOKED`), and `awp gate status` and `awp gate approvals` list those in force with their uses.
+The **target** is what the classifier reports the part acts on, and it is coarse: for a push the remote and branch (`origin/main`), for a cloud command the profile, project or context when the command names one, for a Slack send the channel. It is not the command line. A `session` or `repo` grant for `cloud-prod/aws` on profile `prod` therefore covers every `aws` command with that profile, whatever it does, and whatever else stands on the same line. Give such grants for stretches of work you would have waved through anyway, and `once` for the rest. `awp gate approvals` shows class, kind and target of each request before you decide.
 
-Requests are ordinary approval records in the fleet workspace (`.awp/store/approvals.json`), so the dashboard's approvals page shows them when it is pointed at the fleet workspace. Each record has, in `toolArgs`: `class`, `kind`, `effect`, `target`, the redacted `summary`, `repo`, `repoId`, `projectDir`, `gitBranch`, `session`, `digest`, `policyRule`, `policyReason`, the policy id and hash, and `parts` when the call has several. A decision records who decided and through which channel (`decidedVia`). Only the request's designated approver or escalation path decides; the requesting session never does.
+A session or repo grant is tied to the kind as well as the class and target, so a grant for `git push origin main` does not cover a forced push to main. For a push it is also tied to where the push went when it was given (URL and refspecs): change the remote and the grant no longer applies. A session grant does not follow the session into another repository.
+
+`revoke` takes a grant id or an approval id. An approved request that has not run yet is withdrawn with it and listed as `revoked`; the call then needs a new approval. `approve` prints the grant id either way. It does not cover a call with several risky parts unless each part has its own grant; a request for such a call can only be approved once. Grants are events (`GATE_GRANT_ISSUED`, `GATE_GRANT_USED`, `GATE_GRANT_REVOKED`), and `awp gate status` and `awp gate approvals` list those in force with their uses.
+
+Requests are ordinary approval records in the fleet workspace (`.awp/store/approvals.json`), so the dashboard's approvals page shows them when it is pointed at the fleet workspace. Each record has, in `toolArgs`: `class`, `kind`, `effect`, `target`, the redacted `summary`, `fullSummary` (the whole call, redacted), `otherParts`, `fullCut`, `dest` for a push, `repo`, `repoId`, `projectDir`, `gitBranch`, `session`, `digest`, `policyRule`, `policyReason`, the policy id and hash, and `parts` when the call has several. The store has no status for "withdrawn" or "ran out unused": such a record is `consumed` there with `consumedBy` `system:gate:revoked` or `system:gate:expired-unused`, and `awp gate approvals` (also `--json`) shows it as `revoked` or `expired`. A decision records who decided and through which channel (`decidedVia`). Only the request's designated approver or escalation path decides; the requesting session never does.
 
 **A decision made in the dashboard today carries no signature, and the gate ignores it.** `awp gate approvals` shows such a record as `NOT SIGNED`. A program that approves for a person, such as the dashboard's server, has two ways to make a decision the gate accepts. Both take the passphrase the person typed, must receive it over a local or encrypted connection, and must not store it:
 
@@ -229,7 +258,7 @@ There is no background service. Every run of the enforcing hook reads one small 
 "notify": { "command": "curl -fsS -d \"$AWP_GATE_CLASS in $AWP_GATE_REPO waits ($AWP_GATE_APPROVAL_ID)\" https://ntfy.sh/<your-topic>" }
 ```
 
-Because the hook is what notices, nothing is sent while no session with the enforcing hook makes a tool call. The command is part of the signed policy.
+Because the hook is what notices, nothing is sent while no session with the enforcing hook makes a tool call. The command is read only from a policy whose signature verifies against the trusted key: without an approver key, or after an edit that was not signed, no command is started.
 
 ### When the gate cannot decide
 
@@ -237,13 +266,18 @@ Each class has `onError`: what happens to an enforced call when the gate fails (
 
 **The default is `allow` for `push-merge-main`, `cloud-prod` and `spend-outward`: a failing gate lets the call through.** That is the choice for a rollout, when a broken gate should not stop work. Set `"onError": { "<class>": "deny" }` once you trust it. `gate-tamper` defaults to `deny`.
 
-No fail-open is silent. Each is counted per class without needing a lock (`gate/tally`), written to `gate/hook.log`, recorded as a `GATE_FAIL_OPEN` event when the log can be written, and shown in capitals by `awp gate status` and `awp gate report`. A stop for the same reason is a `GATE_FAIL_CLOSED`.
+No fail-open under `onError` is silent. Each is counted per class without needing a lock (`gate/tally`), written to `gate/hook.log`, recorded as a `GATE_FAIL_OPEN` event when the log can be written, and shown in capitals by `awp gate status` and `awp gate report`. A stop for the same reason is a `GATE_FAIL_CLOSED`. A missing fleet workspace is such a failure (see [The two hooks](#the-two-hooks)).
 
-Three failures are not covered by `onError`:
+Not covered by `onError`:
 
-- A policy that is missing, damaged or does not match its signature, while an approver key exists: every risky call is denied (see [Modes](#modes)).
-- A hook that cannot start or is killed: Claude Code shows a failed hook and runs the call, unless the hook was installed with `--strict`.
+- Always stopped, whatever `onError` says: a policy that is missing, damaged, does not match its signature or is older than the newest signed one, and a trusted key that is gone or was swapped, once a key exists or the event log has pinned one (see [Modes](#modes)); and a call that cannot be checked while anything is enforced (see [What happens to a call](#what-happens-to-a-call)).
 - A cut-off last line of the event log: it is set aside and the gate goes on, as in shadow mode.
+
+Paths on which an enforced call runs and the gate records nothing, because the gate is not running:
+
+- A hook that cannot start, crashes before it reads its input or is killed (node missing, the built CLI deleted or being rebuilt, the machine out of memory): Claude Code shows a failed hook and runs the call. Only an install with `--strict` blocks the call then. `awp gate status` shows the project as `installed but not running` when the entry or node is missing.
+- A fleet workspace that cannot be written at all (a read-only or full disk) while `onError` is `allow`: the call passes and neither the counter nor the log can take the note.
+- A session without the enforcing hook: another project, settings in which the hook entry was removed, `claude --bare`.
 
 The hook prints nothing but the decision, always exits 0, and gives its answer within 5 s plus `waitSeconds`.
 
@@ -252,14 +286,22 @@ The hook prints nothing but the decision, always exits 0, and gives its answer w
 While anything is enforced, the class `gate-tamper` is too. It denies, from inside a session:
 
 - `awp gate approve`, `deny`, `revoke`, `mode <class> <mode>`, `install`, `uninstall`, `init`, `key init|rotate` and `sign`, under any program name and path, behind `npx`, `node <path>`, `sudo`, `env`, `bash -c`, `eval`, `xargs` and similar, and spelled inside inline code;
-- writing, deleting, moving, linking, changing the mode of, or editing anything in the fleet workspace or the built CLI, any `.claude/settings*.json` in any project and in the home directory, managed settings, and a project's `.awp/gate.json`: through redirections, `tee`, `sed -i`, `cp`, `mv`, `rm`, `ln`, `chmod`, editors, `git checkout`, `dd`, `curl -o`, inline `python`/`node`/`ruby` code that names the path, and the `Write`, `Edit`, `MultiEdit` and `NotebookEdit` tools and MCP tools that write files or run commands. Paths are resolved through `..` and symlinks; removing a parent directory (`rm -rf ~/.awp`, `mv .claude x`) and patterns (`rm ~/.aw*`) count;
+- writing, moving, linking, changing the mode of, or editing anything in the fleet workspace or the built CLI, any `.claude/settings*.json` in any project and in the home directory, managed settings, the system trust file, and a project's `.awp/gate.json`, and deleting any of them except the built CLI: through redirections, `tee`, `sed -i`, `cp`, `mv`, `rm`, `ln`, `chmod`, editors, `git checkout`/`restore`/`rm`/`mv`/`clean`/`stash push` on those paths, `dd`, `curl -o`, inline `python`/`node`/`ruby` code that names the path and writes or starts something, and the `Write`, `Edit`, `MultiEdit` and `NotebookEdit` tools and MCP tools that write files or run commands. Paths are resolved through `..` and symlinks; removing a parent directory (`rm -rf ~/.awp`, `mv .claude x`) and patterns (`rm ~/.aw*`) count;
 - running any command but a reader from inside those directories;
-- setting `AWP_FLEET_DIR`, `AWP_MACHINE_ID_FILE` or an `AWP_GATE_*` variable in a command;
+- starting `claude` with `AWP_FLEET_DIR`, `AWP_MACHINE_ID_FILE` or an `AWP_GATE_*` variable set on the same command line: that session would run under another gate, or none;
 - starting `claude` with `--bare` or `disableAllHooks`.
 
-Reading stays allowed: `awp gate status`, `report`, `approvals`, `mode` without a mode, `cat` and `jq` on the gate's files.
+A refusal names what it matched (`[matched: /path/to/.claude/settings.local.json]`, `[matched: awp gate approve]`), so a wrong one can be recognised and reported.
 
-This is pattern matching over shell text and cannot be complete. The test suite holds a table of 197 attempts that are denied (172 command lines, 25 tool calls), 37 harmless calls that must pass, and 16 attempts that are known to get through. Not caught:
+Left alone on purpose, because refusing them made ordinary work and work on AWP itself painful:
+
+- Reading: `awp gate status`, `report`, `approvals`, `check`, `mode` without a mode, `install --print`, `cat` and `jq` on the gate's files, inline code that only reads them.
+- Text that only mentions these things: `git commit -m`, `-F -` with a heredoc, `git tag -m`, `gh pr create --body`, `echo` or `printf` into a file that is not protected.
+- git commands that do not change the files they name: `add`, `diff`, `log`, `show`, `blame`, `restore --staged`, `rm --cached`, `reset <path>`. `.claude/settings.json` can be staged and committed; it cannot be checked out over or deleted.
+- Gate variables for a command that starts no session: `AWP_FLEET_DIR=/tmp/x npx vitest`, and the gate's own commands on a fleet elsewhere (`AWP_FLEET_DIR=/tmp/dev-fleet awp gate init`, also after `export` on the same line, or with `$(mktemp -d)`). A value the gate cannot resolve, or one that names the real fleet, is treated as the real fleet. The hook of the call has already run with the real one, so setting the variable for a `git push` changes nothing: the push is judged as a push.
+- Removing the built CLI (`rm -rf packages/*/dist`, `git clean` there): a rebuild does that. Writing into it is still denied. **Know what this means:** while the CLI is gone the hook cannot start, Claude Code runs the calls and only shows a failed hook, and nothing is recorded, unless the hook was installed with `--strict`. The missing-workspace handling above does not cover this case, because no code of the gate runs. For a checkout you develop AWP in, that is the trade; for anything else install the CLI where sessions cannot write (see the threat model).
+
+This is pattern matching over shell text and cannot be complete. The test suite holds tables of 212 attempts that are denied (187 command lines, 25 tool calls), 92 harmless calls that must pass, and 16 attempts that are known to get through. Not caught:
 
 - a script, `make` target or npm script that does the damage, written earlier or in the same session;
 - a path built at run time (`"$(echo ~/.aw)p/fleet"`, pieces joined in code, variables set elsewhere), encoded text, text piped into a shell;
@@ -267,9 +309,10 @@ This is pattern matching over shell text and cannot be complete. The test suite 
 - removing the whole project directory;
 - a hard link to a protected file made before enforce was on;
 - `docker run -v`, `ssh localhost`, and any tool with its own file access that the gate has no rule for;
+- a gate variable exported in one tool call and a session started in a later one, or set in a file the shell reads;
 - a session started somewhere the hook is not installed.
 
-A call the classifier cannot parse at all is denied, so input built to break the parser does not get through.
+A call the tamper rules cannot parse at all is denied, and so is one too large to read or not JSON while anything is enforced (see [What happens to a call](#what-happens-to-a-call)), so input built to break the parser does not get through.
 
 ## Threat model
 
@@ -285,11 +328,24 @@ The gate governs a program that runs as you, with your rights. It cannot take th
 |---|---|
 | Run `awp gate approve`, or change the mode | Denied by `gate-tamper`. If it gets past that rule: refused, because it does not have the passphrase. |
 | Mark its request approved in `approvals.json` | Ignored: an approval counts only with a grant signed by the approver key. Recorded as `GATE_DECISION_IGNORED`, shown in `status`. |
+| Edit an approved record so that it seems to be for another call or another session | Ignored: the signed grant names the digest, the session and the approval id, and all three must match the record and the call. |
+| Put a used approval back (restore `approvals.json`, move its grant out of `grants/revoked/`), or move a revoked grant back | Refused: the event log says the grant is used or revoked, and the hook asks the log. **Works if it also rewrites the event log consistently** (below). |
+| Put an earlier signed `policy.json` and `policy.sig.json` back | Refused: its version is lower than the one the log recorded. Same caveat. |
+| Delete both key files so that the policy counts as never signed | Every risky call is stopped: the log says a key was pinned. Same caveat. |
+| Remove the project's own gate file, or everything untracked in the project | Changes nothing for enforcement set with `mode --project`, which is in the signed fleet policy. A class enforced only by the project's own `.awp/gate.json` is lost with the file. |
+| Hide the risky part behind 50 others, or in a command too long to read | Stopped while anything is enforced. |
+| Add its own `notify.command` to the policy | Not run: the edit breaks the signature. |
+| Point `origin` somewhere else after a push was approved or a grant given | New request: the push URL and refspecs are part of the digest and of the grant. |
 | Copy a signed grant to another request, widen its scope, extend its time | Ignored: the signature covers the approval id, digest, scope, session or repository, class, kind, target and both times. |
 | Edit `gate/policy.json` to shadow, or damage it | Every risky call is denied until a person signs the policy. |
-| Brute-force the passphrase from `gate/approver-key.json` | Possible offline; the cost is scrypt (N=32768, r=8) per guess. Use a long passphrase. |
-| Replace the approver key with its own (`approver-key.json`, `approver.json`, a new policy signature, its own grants) | **Works, if it gets past `gate-tamper`, unless the public key is in a system file** (below). |
-| Remove the hook from `.claude/settings.local.json`, or delete the CLI | **Works, if it gets past `gate-tamper`.** Running sessions pick up the changed settings. |
+| Brute-force the passphrase from `gate/approver-key.json` | Possible offline, at a few guesses per second per core (scrypt N=32768, r=8). **This is the whole strength of the default install.** A passphrase of several unrelated words holds; a weak one that passes the 12-character check does not. |
+| Rewrite the event log from the start with a consistent hash chain, and remove `gate/chain.json` | **Works, if it gets past `gate-tamper`.** The log is a file of your user. Everything in this table that rests on the log falls with it. Nothing in the fleet workspace can prevent this; only state your user cannot write can. |
+| Replace the approver key with its own (`approver-key.json`, `approver.json`, a new policy signature, its own grants) | Swapping the files alone stops every risky call (the event log pinned another key). Setting the gate up again with a key of its own, which records a new pin, **works, if it gets past `gate-tamper`, unless the public key is in a system file** (below). `awp gate status` shows it as `KEY RESET`. |
+| Delete the private key file and change a mode "without a key" | Refused: a fleet with a trusted or pinned key does not change modes without the key file and its passphrase. |
+| Run the hook entry itself with another session's id | It can use up that session's one-time approval (nothing runs; the session has to ask again) and create requests under other session ids. It does not get a call of its own through that way. Not prevented. |
+| Remove the hook from `.claude/settings.local.json` | **Works, if it gets past `gate-tamper`.** Running sessions pick up the changed settings. |
+| Delete the built CLI, or break `node` on the `PATH` | **Works, and deleting the CLI is not even refused** (a rebuild does it): the hook cannot start and Claude Code runs the call, unless the hook was installed with `--strict`. |
+| Make the gate fail (hold the lock, damage `approvals.json`, remove `.awp/workspace.json`) | A fail-open by default, counted and shown; a stop with `onError: deny`. |
 | Do the risky thing through a route the classifier does not see | **Works.** See [Not covered](#not-covered). |
 
 So against a determined agent the gate guarantees one thing by itself: **it cannot make an approval that the unchanged gate accepts.** It does not guarantee that the gate stays unchanged, because the gate's files belong to the same user the agent runs as.
@@ -300,31 +356,59 @@ Two steps take the gate's anchor out of the agent's reach. Both need root once:
 sudo mkdir -p /etc/awp && sudo cp ~/.awp/fleet/gate/approver.json /etc/awp/gate-approver.json
 ```
 
-With that file in place the hook trusts only the key in it. An agent that replaces the key in the fleet workspace gets every risky call denied instead of approved, because the policy no longer matches a signature of the trusted key. `awp gate status` says which file the key is trusted from. After `awp gate key rotate`, copy the file again.
+With that file in place the hook trusts only the key in it. An agent that replaces the key in the fleet workspace gets every risky call denied instead of approved, because the policy no longer matches a signature of the trusted key. `awp gate status` says which file the key is trusted from, and warns when the file is not owned by root or is writable by group or others, in which case it protects nothing. After `awp gate key rotate`, copy the file again.
+
+What the system file protects is one thing: **which key signs.** With it, nobody without the passphrase can make an approval, a grant or a policy the gate accepts, whatever they do to the fleet workspace. What it does not protect: the state those signatures are checked against. Whether a signed one-time grant was already used, whether a signed grant was revoked, and which signed policy is the newest are recorded in the event log and in the files next to it, all writable by your user. So with the system file and without the passphrase, an agent that gets past `gate-tamper` still cannot approve anything new, and can still try to use something you signed a second time or go back to a policy you signed earlier. The next section is what stands in the way of that, and how far.
+
+### The event log is asked too
+
+The files the gate works with can be put back to an earlier state with one copy or one rename. Before the hook honours a grant or a policy it therefore asks the hash-chained event log as well:
+
+- a grant the log records as used (`GATE_APPROVAL_CONSUMED`), revoked (`GATE_GRANT_REVOKED`) or run out (`GATE_APPROVAL_EXPIRED`) is refused, whatever `approvals.json` and `gate/grants/` say;
+- a signed policy with a lower version than the newest `GATE_POLICY_SIGNED` is refused;
+- once a `GATE_KEY_PINNED` exists, a missing trusted key, or a key in `gate/approver.json` other than the one pinned last, stops every risky call.
+
+The hook does not read the whole log on every call. It keeps what it found in `gate/chain.json`, with the size of the log it has read, and reads only what was appended since. That index only grows: what it has seen stays, also when the log is cut or replaced. If the index is deleted it is read from the log again.
+
+**The limit, plainly:** the event log is a file your user can write, and so is the index. The hash chain makes a change detectable by anyone who kept an earlier hash; it does not make the log unwritable, and nobody outside the machine holds a hash. A program that removes the events it dislikes, recomputes every hash after them, and deletes `gate/chain.json` leaves a log that verifies. This closes the one-rename and one-copy ways back, which is what a careless or mildly persistent agent finds. It does not stop one that writes that program. The hook also does not verify the whole chain on each call (`awp gate status` and the dashboard do), so a log that was edited without care is noticed by those, not by the hook.
 
 The second step is to put the hook where the agent cannot remove it: Claude Code's managed settings. Hooks in managed settings cannot be switched off by `disableAllHooks` in user or project settings. Copy the `hooks` entry that `awp gate install --enforce --print <dir>` shows into the managed settings file, and install the CLI in a directory the user cannot write. This guide does not automate that.
 
 **What the gate does not guarantee, ranked by how much it matters:**
 
 1. **Calls the classifier does not recognise are not gated.** The gate stops what it can name. Everything in [Not covered](#not-covered) passes in enforce mode exactly as it is unseen in shadow mode. A push through a script, a deploy behind `make`, a paid API called from a program: not stopped.
-2. **The hook can be removed by the user account**, and so by a session that gets around `gate-tamper`. Only managed settings prevent it.
+2. **The hook can be removed by the user account**, and so by a session that gets around `gate-tamper`; and it does not run at all while the built CLI is missing. Only managed settings and a CLI in a directory the user cannot write prevent it.
 3. **The trusted key can be replaced** the same way, unless it is in `/etc/awp/gate-approver.json`.
-4. **By default a failing gate lets calls through** (`onError: allow`). An agent that can make the gate fail, for example by holding the workspace lock or damaging the approvals file from a script, gets a fail-open. It is recorded and shown; it is not prevented until you set `onError` to `deny`.
-5. **An approval is for a command line, not for its effect.** `git push origin main` approved at 10:00 pushes whatever is committed when it runs, within the hour. The digest does not include the commit.
-6. **The passphrase can be captured** by a session that can read your terminal or your keystrokes, and guessed offline if it is short.
-7. **The `ask` strategy moves the decision to Claude Code's prompt**, without a signature. Whoever can answer that prompt can approve. A permission rule or mode that answers prompts for you answers this one too.
-8. **A repo grant covers every session in that repository**, including ones started after it was given.
-9. **Clock changes.** A grant is refused when it was issued more than 5 minutes in the future; setting the clock back by less extends it by that much.
-10. **Approval records are never pruned**, and each hook run that needs them reads the whole file.
+4. **What was signed once can be used again by rewriting the event log**: a spent or revoked grant, an earlier policy. The system trust file does not prevent this; see [The event log is asked too](#the-event-log-is-asked-too).
+5. **The passphrase is all that protects the key file**, which sessions can read. A weak one can be guessed offline.
+6. **By default a failing gate lets calls through** (`onError: allow`). An agent that can make the gate fail, for example by holding the workspace lock or damaging the approvals file from a script, gets a fail-open. It is recorded and shown; it is not prevented until you set `onError` to `deny`.
+7. **An approval is for a command line, not for its effect.** `git push origin main` approved at 10:00 pushes whatever is committed when it runs, within the hour. The digest holds where the push goes, not the commits, and not what a script on the line contains when it runs. A session or repo grant is wider still: it is for a class, kind and target, and covers whatever stands on a line with such a part.
+8. **The whole line you are shown is redacted and cut at 2,000 characters.** What is replaced by `[redacted]` and what lies past the cut you approve without reading; the digest still ties the approval to the exact text.
+9. **The passphrase can be captured** by a session that can read your terminal or your keystrokes.
+10. **The `ask` strategy moves the decision to Claude Code's prompt**, without a signature. Whoever can answer that prompt can approve. A permission rule or mode that answers prompts for you answers this one too.
+11. **A repo grant covers every session in that repository**, including ones started after it was given. The repository is identified by its `origin` URL as written in `.git/config`.
+12. **Clock changes.** A grant is refused when it was issued more than 5 minutes in the future; setting the clock back by less extends it by that much. A denial and an expiry are measured by the same clock.
+13. **The hook trusts its input.** Session id, directory and command come from whoever starts the hook entry. A process of your user can start it with made-up input, to spend another session's approval or to fill the queue with requests. A request shows the session id it claims.
+14. **Approval records are never pruned**, and each hook run that needs them reads the whole file. They hold the redacted whole line of every request.
 
 **The macOS Keychain was evaluated as the place for the key and is not used.** The goal was a key that `awp gate approve` can use only with you present (Touch ID or the login password), so that no passphrase is needed. The `security` command can store a secret with an empty trusted-application list (`add-generic-password -T ""`, verified from its help text), after which reading it asks for confirmation in a dialog. Not verified, on purpose, because it needs a person at the screen: what that dialog asks for, and whether its "Always Allow" button would let every later `security` call read the key silently, which would undo the point. Access control that requires user presence on every use (`kSecAccessControlUserPresence`) belongs to the data protection keychain, which is UNCONFIRMED to be reachable without a signed application with a keychain entitlement; the `security` command has no option for it. Until that is tested with a person present, the passphrase-encrypted key file is the mechanism. It works the same on Linux.
+
+### What to build next
+
+In the order in which they would remove the limits above:
+
+1. **Decision state your user cannot write**: a small local service running as another user (or root) that owns the event log, the grants and the used/revoked state, and answers the hook over a socket. This is the real answer to everything above that says "if it rewrites the log".
+2. **The hook in Claude Code's managed settings and the CLI in a root-owned directory**, installed by one command, so that neither can be removed or go missing from inside a session.
+3. **`onError: deny` as the default once the system trust file exists**, since a machine set up that far is past the rollout.
+4. **A git `pre-push` hook that binds an approval to the commit ids being pushed**, so that an approved push is the push you looked at.
+5. **Adapters for other harnesses** (Codex, Cursor) around the same `decideGateCall`.
 
 ### Rollout
 
 1. **A week of shadow.** `awp gate report`: the first section says how often you would have been asked. The section "If these classes had been enforced" says, per class, how many asks there would have been, how many of them a session or repo grant of 15 or 60 minutes would have covered, and an estimate of the time sessions would have waited (5 minutes per ask that no grant covers; your answer time will differ). Loosen rules for targets that do not need you, in `gate/policy.json`.
-2. **Enforce one class in one project.** Pick the class with few asks and high stakes, usually `push-merge-main`. `awp gate key init`, `awp gate install --enforce <dir>`, `awp gate mode push-merge-main enforce --project <dir>`. Set a `notify.command`. Work for a few days. Watch `awp gate status` for FAIL-OPEN and for requests that wait long.
+2. **Enforce one class in one project.** Pick the class with few asks and high stakes, usually `push-merge-main`. `awp gate key init` (a passphrase of several unrelated words), `awp gate install --enforce <dir>`, `awp gate mode push-merge-main enforce --project <dir>` (asks for the passphrase; the entry goes into the signed fleet policy and covers every checkout of that repository). Set a `notify.command` and run `awp gate sign`. To roll back: `awp gate mode push-merge-main shadow --project <dir>`, again with the passphrase. Work for a few days. Watch `awp gate status` for FAIL-OPEN and for requests that wait long.
 3. **Widen.** The same class for the fleet (`awp gate mode push-merge-main enforce`) and `--enforce` installs in the other projects; then the next class. Use session grants for a stretch of work with many identical calls.
-4. **Harden when it has been quiet.** `"onError": { "<class>": "deny" }`, the key in `/etc/awp/gate-approver.json`, `--strict` installs.
+4. **Harden when it has been quiet.** `"onError": { "<class>": "deny" }`, the key in `/etc/awp/gate-approver.json` (root-owned, mode 644), `--strict` installs.
 
 ## Not covered
 

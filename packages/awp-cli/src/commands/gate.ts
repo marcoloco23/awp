@@ -406,6 +406,7 @@ export async function gateStatusCommand(options: { json?: boolean }): Promise<vo
         classes: settings ? modeTable(settings) : [],
         projectModes: settings?.projects ?? {},
         keyProblem: trust.keyProblem ?? null,
+        keyResets: trust.keyResets,
         policyVersion: trust.policyVersion,
         strategy: settings?.strategy,
         approverKey: trust.key,
@@ -561,6 +562,10 @@ function printEnforcementStatus(status: Record<string, unknown>): void {
       `    WARNING: the system trust file protects nothing as it is: ${key.problem}. It should be owned by root and writable by nobody else (sudo chown root ${key.file}; sudo chmod 644 ${key.file}).`
     );
   if (status.keyProblem) console.log(`    KEY PROBLEM: ${status.keyProblem as string}`);
+  for (const r of (status.keyResets ?? []) as { at: string; keyId: string; previous: string }[])
+    console.log(
+      `    KEY RESET: key ${r.keyId} was created ${r.at} without the passphrase of the key before it (${r.previous}). If that was not you, somebody else holds the gate now.`
+    );
   const version = status.policyVersion as { signed: number; log: number } | undefined;
   console.log(
     `  Policy signature: ${status.policySignature as string}${version ? ` (version ${version.signed}; the event log has ${version.log})` : ""}`

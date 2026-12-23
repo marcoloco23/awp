@@ -766,6 +766,8 @@ export function pushDestination(dir: string, remote: string): string {
       .trim()
       .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
       .replace(/^[^@/]*@/, "")
+      // `host:path` of an ssh remote is the same place as `host/path`
+      .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
       .replace(/\.git\/?$/, "")
       .replace(/\/+$/, "");
   const urls = (git("remote", "get-url", "--push", "--all", remote) ?? "")

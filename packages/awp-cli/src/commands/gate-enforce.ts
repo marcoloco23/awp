@@ -25,6 +25,7 @@ import {
   GATE_MODE_KINDS,
   GateDecisionError,
   initApproverKey,
+  keyResets,
   listGateApprovals,
   listScopedGrants,
   modeOf,
@@ -223,6 +224,10 @@ export async function gateModeCommand(
       if (mode !== "shadow" && mode !== "enforce")
         fail(`Unknown mode "${mode}". Modes: shadow, enforce.`);
       const hasKey = existsSync(approvalPaths(fleet).key);
+      if (!hasKey && (loadTrustAnchor(fleet) || readChainIndex(fleet).keyIds.length > 0))
+        fail(
+          "The approver key file (gate/approver-key.json) is missing, and this fleet was set up with one. Restore it from a backup; nothing was changed."
+        );
       if (options.project !== undefined) {
         // Checked before the passphrase is asked for
         if (!hasKey && mode === "enforce")
@@ -488,6 +493,8 @@ export async function trustStatus(fleet: string): Promise<{
   pinnedKeys: string[];
   /** Set when the key the gate trusts is not what the event log says it should be */
   keyProblem?: string;
+  /** Keys that were created without the passphrase of the key before them */
+  keyResets: { at: string; keyId: string; previous: string }[];
 }> {
   const anchor = loadTrustAnchor(fleet);
   const keyFile = existsSync(approvalPaths(fleet).key);
@@ -528,6 +535,7 @@ export async function trustStatus(fleet: string): Promise<{
     policySignature,
     policyVersion: { signed: signedPolicyVersion(fleet), log: chain.policyVersion },
     pinnedKeys: pinned,
+    keyResets: keyResets(readGateEvents(fleet)),
     ...(keyProblem !== undefined ? { keyProblem } : {}),
   };
 }
