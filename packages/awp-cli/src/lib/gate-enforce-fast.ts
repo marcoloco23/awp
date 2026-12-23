@@ -875,6 +875,33 @@ function claim(file: string): boolean {
 }
 
 /**
+ * `notifyIfDue` for a call the gate has no other business with. Whether a
+ * notification could be due is first read from the policy as it stands, which
+ * costs one small file; only then is the policy checked against its signature
+ * and the event log, and the command taken from the checked policy alone.
+ */
+export function notifyFromTrustedPolicy(
+  fleet: string,
+  now: Date = new Date(),
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  try {
+    const pending = readPendingIndex(fleet);
+    if (pending.length === 0) return [];
+    const { notify } = parseGateSettings(readPolicySync(fleet));
+    if (!notify.command) return [];
+    if (
+      !pending.some((p) => now.getTime() - Date.parse(p.createdAt) >= notify.afterMinutes * 60_000)
+    )
+      return [];
+    const settings = trustedSettings(fleet, env, now);
+    return settings ? notifyIfDue(fleet, settings, now, env) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Start the configured notify command for requests that have been pending
  * longer than `notify.afterMinutes`: once per request, at most one start per
  * minute for all of them together, detached, and never waited for. Costs one

@@ -365,9 +365,9 @@ export async function gateEnforceMain(): Promise<never> {
     });
     const triage = fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true });
     // The notify command is run on the word of a policy whose signature verifies, and of no other
-    const settings = triage.kind === "enforced" ? triage.settings : fast.trustedSettings(fleet);
-    if (settings && (triage.kind !== "enforced" || triage.anchor !== undefined))
-      fast.notifyIfDue(fleet, settings);
+    const settings = triage.kind === "enforced" ? triage.settings : undefined;
+    if (triage.kind !== "enforced") fast.notifyFromTrustedPolicy(fleet);
+    else if (triage.anchor !== undefined) fast.notifyIfDue(fleet, triage.settings);
     if (triage.kind === "shadow") {
       await handleGateHookInput(raw);
       process.exit(0);

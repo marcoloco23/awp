@@ -530,7 +530,6 @@ describe("6. the event log is asked, not only the files", () => {
 });
 
 describe("6b. the index of the event log is a cache that can only cost time", () => {
-  const log = (): string => join(fleet, ".awp", "store", "events.jsonl");
   /** An approved one-time approval, used once; returns what it takes to put it back */
   async function usedApproval(): Promise<{ putBack: (withLog: boolean) => Promise<void> }> {
     await enforcePush();
@@ -560,6 +559,13 @@ describe("6b. the index of the event log is a cache that can only cost time", ()
     const { putBack } = await usedApproval();
     await putBack(true);
     expect((await decide(call(PUSH), at(3))).action).toBe("block");
+  });
+
+  it("has a limit, as documented: the log, the record and the grant put back AND the index removed undo the use", async () => {
+    const { putBack } = await usedApproval();
+    await putBack(true);
+    await rm(chainIndexFile(fleet));
+    expect((await decide(call(PUSH), at(3))).via).toBe("approval");
   });
 
   it("is not believed when its list of used grants is emptied", async () => {
@@ -611,11 +617,11 @@ describe("6b. the index of the event log is a cache that can only cost time", ()
       expect(first.whole).toBeUndefined();
       expect(first.reads).toBeGreaterThan(0);
       CHAIN_LIMITS.everyReads = first.reads + 2;
-      expect(readChainIndex(fleet, at(1.01)).whole).toBeUndefined();
-      expect(readChainIndex(fleet, at(1.02))).toMatchObject({ whole: true, reads: 0 });
+      expect(readChainIndex(fleet, at(1.1)).whole).toBeUndefined();
+      expect(readChainIndex(fleet, at(1.2))).toMatchObject({ whole: true, reads: 0 });
       // and after the set time
-      expect(readChainIndex(fleet, at(1.03)).whole).toBeUndefined();
-      expect(readChainIndex(fleet, at(1.03 + CHAIN_LIMITS.everyMs / 60_000)).whole).toBe(true);
+      expect(readChainIndex(fleet, at(1.3)).whole).toBeUndefined();
+      expect(readChainIndex(fleet, at(1.3 + CHAIN_LIMITS.everyMs / 60_000)).whole).toBe(true);
     });
 
     it("asks the whole log before it honours a grant, so an edit with a fitting seal frees nothing", async () => {
@@ -707,13 +713,11 @@ describe("6b. the index of the event log is a cache that can only cost time", ()
   it("says so when the log is shorter than what the gate had read, and forgets nothing", async () => {
     const { putBack } = await usedApproval();
     await putBack(true);
-    const read = readChainIndex(fleet, at(3));
-    expect(read.cutBack).toMatch(/bytes shorter than when the gate last read it/);
-    expect(Object.values(read.spent).map((e) => e.how)).toEqual(["used"]);
-    await decide(call(PUSH), at(3));
+    expect((await decide(call(PUSH), at(3))).action).toBe("block");
     expect(await readFile(gatePaths(fleet).errorLog, "utf-8")).toMatch(
-      /event-log: the event log is/
+      /event-log: the event log is \d+ bytes shorter than when the gate last read it/
     );
+    expect(Object.values(readChainIndex(fleet, at(3)).spent).map((e) => e.how)).toEqual(["used"]);
   });
 
   it("stops risky calls when the log is put back to before the key was pinned and the key files are removed", async () => {

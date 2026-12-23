@@ -84,7 +84,7 @@ export interface ChainIndex {
  */
 export const CHAIN_LIMITS = {
   /** A log up to this size is read whole every time */
-  wholeLogBytes: 4 * 1024 * 1024,
+  wholeLogBytes: 32 * 1024 * 1024,
   /** A longer log is read whole after this many reads from the cache */
   everyReads: 20,
   /** and after this long */
@@ -263,10 +263,21 @@ function store(fleet: string, index: ChainIndex): void {
   }
 }
 
-/** What this process read last, so that two reads a moment apart cost one */
-let memo:
-  | { fleet: string; size: number; mtimeMs: number; at: number; index: ChainIndex }
-  | undefined;
+/**
+ * The whole log as this process read it a moment ago. A second read in the
+ * same process (the look before the lock, the look under it, the look after
+ * the gate's own append) then reads only what was appended since, and still
+ * counts as a whole read: this process has seen every line itself.
+ */
+let memo: { fleet: string; at: number; index: ChainIndex } | undefined;
+const MEMO_MS = 10_000;
+
+/** True when the log still holds, where `index` says, the line `index` read there */
+function fitsLog(fd: number, index: ChainIndex, size: number): boolean {
+  if (index.size > size || index.lastStart > index.size) return false;
+  if (index.size === 0) return index.lastHash === "";
+  return sha(readBytes(fd, index.lastStart, index.size)) === index.lastHash;
+}
 
 /**
  * The gate's state according to the event log. Never throws: a log that cannot
@@ -277,27 +288,18 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
   let fd: number | undefined;
   try {
     fd = openSync(eventLog(fleet), "r");
-    const stat = fstatSync(fd);
-    const size = stat.size;
-    if (
+    const size = fstatSync(fd).size;
+    const mine =
       memo !== undefined &&
       memo.fleet === fleet &&
-      memo.size === size &&
-      memo.mtimeMs === stat.mtimeMs &&
-      memo.at === now.getTime() &&
+      memo.index.whole === true &&
+      performance.now() - memo.at < MEMO_MS &&
       cached !== undefined &&
-      same(cached, memo.index)
-    )
-      return memo.index;
-
-    // Does the log still hold, where the cache says, the line the cache read there?
-    const fits =
-      cached !== undefined &&
-      cached.size <= size &&
-      cached.lastStart <= cached.size &&
-      (cached.size === 0
-        ? cached.lastHash === ""
-        : sha(readBytes(fd, cached.lastStart, cached.size)) === cached.lastHash);
+      same(cached, memo.index) &&
+      fitsLog(fd, memo.index, size)
+        ? memo.index
+        : undefined;
+    const fits = cached !== undefined && fitsLog(fd, cached, size);
     const due =
       cached !== undefined &&
       (cached.reads + 1 >= CHAIN_LIMITS.everyReads ||
@@ -308,10 +310,14 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
       index = { ...cached, keyIds: [...cached.keyIds], spent: { ...cached.spent } };
       if (size > cached.size) extend(index, fd, cached.size, size);
       index.reads = cached.reads + 1;
+    } else if (mine !== undefined) {
+      index = { ...mine, keyIds: [...mine.keyIds], spent: { ...mine.spent }, cutBack: undefined };
+      if (size > mine.size) extend(index, fd, mine.size, size);
     } else {
       index = empty();
       extend(index, fd, 0, size);
       index.scannedAt = now.getTime();
+      index.reads = 0;
       index.whole = true;
       if (cached !== undefined) {
         // What the gate read before stays known, whatever the log says now
@@ -331,9 +337,15 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
       if (Number.isFinite(at) && now.getTime() - at > SPENT_KEEP_MS) delete index.spent[id];
     }
     index.seal = chainSeal(index);
-    if (cached === undefined || !same(cached, index) || index.reads !== cached.reads || due)
+    if (
+      cached === undefined ||
+      !same(cached, index) ||
+      index.reads !== cached.reads ||
+      (due && size > CHAIN_LIMITS.wholeLogBytes)
+    )
       store(fleet, index);
-    memo = { fleet, size, mtimeMs: stat.mtimeMs, at: now.getTime(), index };
+    if (index.whole)
+      memo = { fleet, at: mine !== undefined && memo ? memo.at : performance.now(), index };
     return index;
   } catch {
     return cached ?? empty();
