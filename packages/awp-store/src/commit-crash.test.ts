@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -52,6 +52,13 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
+
+/** Whether the commit record is still there */
+const recordLeft = (): Promise<boolean> =>
+  access(store("commit.json")).then(
+    () => true,
+    () => false
+  );
 
 /**
  * Run, in a process of its own, a session that quarantines an agent, approves the
@@ -141,6 +148,7 @@ describe("a store session killed while it commits", () => {
       decided: 0,
       chainValid: true,
     });
+    expect(await recordLeft()).toBe(false);
     const retried = await withWorkspaceStore(
       root,
       (s) => s.approvals.decide(pending.id, { status: "approved", decisionBy: "user:owner" }),
@@ -159,6 +167,7 @@ describe("a store session killed while it commits", () => {
         decided: 1,
         chainValid: true,
       });
+      expect(await recordLeft()).toBe(false);
       await expect(
         withWorkspaceStore(
           root,
@@ -173,6 +182,36 @@ describe("a store session killed while it commits", () => {
     expect(await killedSession("approvals.json")).toBe("SIGKILL");
     await appendWorkspaceEvents(root, [{ type: "LATER", actorDid: "did:awp:hook", payload: {} }]);
     expect(await stateAfterRecovery()).toMatchObject({ status: "approved", decided: 1 });
+  });
+
+  it("does not undo a later change once it finished a commit", async () => {
+    const other = { ...pending, id: "approval:other" };
+    await withWorkspaceStore(root, (s) => s.approvals.create(other), {
+      mutate: true,
+      sections: ["approvals"],
+    });
+    expect(await killedSession("approvals.json")).toBe("SIGKILL");
+    expect(await stateAfterRecovery()).toMatchObject({ status: "approved" });
+    await withWorkspaceStore(
+      root,
+      (s) => s.approvals.decide(other.id, { status: "denied", decisionBy: "user:owner" }),
+      { mutate: true, sections: ["approvals"] }
+    );
+    await withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] });
+    const approvals = JSON.parse(await readFile(store("approvals.json"), "utf-8")) as ApprovalRecord[];
+    expect(approvals.find((a) => a.id === other.id)?.status).toBe("denied");
+  });
+
+  it("leaves no commit record behind after a commit that logged events", async () => {
+    await withWorkspaceStore(
+      root,
+      async (s) => {
+        await s.approvals.decide(pending.id, { status: "approved", decisionBy: "user:owner" });
+        await s.events.append({ type: "APPROVAL_DECIDED", actorDid: "user:owner", payload: {} });
+      },
+      { mutate: true, sections: ["approvals", "events"] }
+    );
+    expect(await recordLeft()).toBe(false);
   });
 
   it("refuses a commit record that would write outside the files a session writes", async () => {
