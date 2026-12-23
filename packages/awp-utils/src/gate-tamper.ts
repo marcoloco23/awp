@@ -284,6 +284,21 @@ function gitRole(cmd: ShellCommand): {
   return { role: "paths", sub, dir };
 }
 
+/**
+ * True for `git clean` with `-x` or `-X` (not a dry run) and `git stash` with
+ * `-a` or `--all`: they take ignored files away, whatever their names.
+ */
+function removesIgnored(cmd: ShellCommand, sub: string | undefined): boolean {
+  const words = cmd.argv.slice(cmd.argv.indexOf(sub ?? "") + 1);
+  if (sub === "clean")
+    return (
+      words.some((w) => /^-[A-Za-z]*[xX]/.test(w)) &&
+      !words.some((w) => w === "--dry-run" || /^-[A-Za-z]*n/.test(w))
+    );
+  if (sub === "stash") return words.some((w) => w === "--all" || /^-[A-Za-z]*a/.test(w));
+  return false;
+}
+
 /** Programs whose text arguments are messages for people, not code that runs here */
 const MESSAGE_PROGRAMS = new Set(["git", "gh", "glab", "hub", "curl", "logger", "say"]);
 
@@ -541,9 +556,20 @@ class Checker {
     return this.exact(path) ?? (parents ? this.above(path) : null);
   }
 
+  /** True when the call's repository has an installed project (`leafFiles`) */
+  get installed(): boolean {
+    return this.leafFiles.length > 0;
+  }
+
   /** Text that names a protected place without being a path that can be resolved */
   text(text: string): Named | null {
     if (SETTINGS_TEXT.test(text)) return { kind: "claude-settings", target: "settings" };
+    for (const file of this.leafFiles) {
+      const name = file.slice(file.lastIndexOf("/") + 1);
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`).test(text))
+        return { kind: "claude-settings", target: `settings:${name}` };
+    }
     for (const marker of this.markers) {
       if (marker.re.test(text)) return { kind: "gate-file", target: marker.label };
     }
@@ -809,6 +835,14 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
         root.label,
         `${program} inside the ${root.label} directory`,
         `${program}${git?.sub ? ` ${git.sub}` : ""} in ${runsIn}`
+      );
+    // Removing the ignored files removes the gate's entry and .worktreeinclude with them
+    if (git && check.installed && removesIgnored(cmd, git.sub))
+      hit(
+        "claude-settings",
+        "settings:.worktreeinclude",
+        `git ${git.sub} removes ignored .worktreeinclude and .claude/settings.local.json`,
+        cmd.argv.join(" ")
       );
     // A git command that changes the tree as a whole names no file it writes
     if (git?.role === "tree") continue;

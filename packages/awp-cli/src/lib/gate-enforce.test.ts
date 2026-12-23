@@ -1188,6 +1188,15 @@ describe("the .worktreeinclude of an installed project", () => {
     call("sed -i '' '/settings/d' .worktreeinclude"),
     call("mv .worktreeinclude /tmp/x"),
     call("git checkout -- .worktreeinclude"),
+    call(`python3 -c "open('.worktreeinclude','w')"`),
+    call(`node -e "require('fs').writeFileSync('.worktreeinclude','')"`),
+    // Ignored files go as a whole: the settings file and .worktreeinclude with them
+    call("git clean -fdx"),
+    call("git clean -fdX"),
+    call("git clean -xdf src"),
+    call("git stash -a"),
+    call("git stash --all"),
+    call("git stash push --all -m wip"),
   ];
   /** Ordinary work in the same repository that must pass */
   const ordinary = (): GateCall[] => [
@@ -1197,6 +1206,11 @@ describe("the .worktreeinclude of an installed project", () => {
     call("git checkout -- ."),
     call("git stash -u"),
     call("git clean -fd"),
+    call("git clean -ndx"),
+    call("git clean --dry-run -fdX"),
+    call("git stash"),
+    call("git stash pop"),
+    call(`python3 -c "print(open('.worktreeinclude').read())"`),
     call("git restore src/a.ts"),
     call("rm -rf node_modules dist"),
     call("git add -A && git commit -m 'update .worktreeinclude docs'"),
