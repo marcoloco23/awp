@@ -82,6 +82,12 @@ export function toGateItem(record: ApprovalRecord, now: Date = new Date()): Gate
     decisionNote: record.decisionNote,
     decidedVia: record.decidedVia,
     consumedAt: record.consumedAt,
+    // The gate closes an approval it takes back, or that ran out unused, under these names
+    ...(record.status === "consumed" && record.consumedBy === "system:gate:revoked"
+      ? { closedUnused: "revoked" as const }
+      : record.status === "consumed" && record.consumedBy === "system:gate:expired-unused"
+        ? { closedUnused: "expired" as const }
+        : {}),
   };
 }
 

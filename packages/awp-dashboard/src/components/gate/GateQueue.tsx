@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Inbox, Keyboard, XCircle } from "lucide-react";
-import { groupPending, type GateApprovalItem } from "@/lib/gate/queue";
+import { groupPending, historyBadge, type GateApprovalItem } from "@/lib/gate/queue";
 import { Badge } from "@/components/ui/Badge";
 import { GATE_POLL_MS } from "./hooks";
 import { ErrorNote, fmtAge, fmtTimeUtc, Panel, Time } from "./ui";
@@ -309,9 +309,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
           <ul className="space-y-1.5">
             {history.slice(0, 200).map((item) => (
               <li key={item.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-[var(--surface-2)] px-3 py-2 text-xs">
-                <Badge variant={item.status === "approved" || item.status === "consumed" ? "success" : item.status === "denied" ? "danger" : "muted"}>
-                  {item.expired ? "expired" : item.status}
-                </Badge>
+                <Badge variant={historyBadge(item).variant}>{historyBadge(item).label}</Badge>
                 <span className="font-mono">
                   {item.class ?? item.capability}/{item.kind ?? item.tool}
                 </span>

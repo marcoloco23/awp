@@ -35,6 +35,18 @@ export interface GateApprovalItem {
   decisionNote?: string;
   decidedVia?: string;
   consumedAt?: string;
+  /** Set when the approval was closed without a call having used it */
+  closedUnused?: "revoked" | "expired";
+}
+
+/** How a decided or expired request is labelled: only an approval a call used reads as one that ran */
+export function historyBadge(item: GateApprovalItem): { label: string; variant: "success" | "danger" | "muted" } {
+  if (item.expired) return { label: "expired", variant: "muted" };
+  if (item.closedUnused) return { label: item.closedUnused, variant: "muted" };
+  return {
+    label: item.status,
+    variant: item.status === "approved" || item.status === "consumed" ? "success" : item.status === "denied" ? "danger" : "muted",
+  };
 }
 
 /** Pending requests grouped by identical class, target and project; irreversible ones stand alone */
