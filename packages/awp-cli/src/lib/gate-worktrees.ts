@@ -9,6 +9,8 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdtempSync,
@@ -318,11 +320,11 @@ export const INCLUDE_NOTE =
 export const INCLUDE_NOTE_CREATED =
   "# awp-gate: created by awp gate install so that Claude Code copies the gate's hook entry into the worktrees it creates; awp gate uninstall removes this line and the next, and the file once nothing else is in it";
 
-/** The project's settings file, relative to the top of the checkout, with `/` */
+/** The project's settings file, relative to the top of the checkout, with `/` (a backslash separates only on Windows) */
 export const includePath = (layout: RepoLayout): string =>
   layout.rel === ""
     ? ".claude/settings.local.json"
-    : `${layout.rel.split("\\").join("/")}/.claude/settings.local.json`;
+    : `${process.platform === "win32" ? layout.rel.split("\\").join("/") : layout.rel}/.claude/settings.local.json`;
 
 /** The settings path as a `.gitignore` pattern; undefined for a path no pattern can name */
 export function includePattern(layout: RepoLayout): string | undefined {
@@ -427,6 +429,55 @@ export function includeCovers(text: string, path: string): boolean | undefined {
   }
 }
 
+/** Whether this process may write a file that is there */
+export function writable(file: string): boolean {
+  try {
+    accessSync(file, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A settings file of a worktree of the repository that git ignores through
+ * `pattern` in `info/exclude` and nothing else: it shows in `git status` once
+ * that line is gone. Undefined when there is none, or git cannot tell.
+ */
+export function settingsHeldByExclude(layout: RepoLayout, pattern: string): string | undefined {
+  for (const wt of layout.worktrees) {
+    if (wt.bare || !existsSync(wt.path)) continue;
+    const listed = spawnSync(
+      "git",
+      [
+        "-C",
+        wt.path,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+        ":(glob)**/.claude/settings.local.json",
+      ],
+      { encoding: "utf-8", timeout: 15_000 }
+    );
+    if (listed.status !== 0) continue;
+    for (const rel of listed.stdout.split("\0").filter(Boolean)) {
+      const why = spawnSync("git", ["-C", wt.path, "check-ignore", "-v", "-z", "--stdin"], {
+        input: `${rel}\0`,
+        encoding: "utf-8",
+        timeout: 15_000,
+      });
+      // `<source> NUL <line number> NUL <pattern> NUL <path> NUL`
+      const [source, , matched] = why.stdout?.split("\0") ?? [];
+      if (why.status === 0 && matched === pattern && /info[/\\]exclude$/.test(source))
+        return join(wt.path, rel);
+    }
+  }
+  return undefined;
+}
+
 /** Whether git tracks `path` in the checkout `dir`; undefined when git cannot say */
 export function gitTracks(dir: string, path: string): boolean | undefined {
   const r = spawnSync("git", ["-C", dir, "ls-files", "--error-unmatch", "--", path], {
@@ -445,6 +496,10 @@ export interface IncludeState {
   line?: string;
   /** The file is tracked: the gate does not change it, a person adds the line */
   tracked?: boolean;
+  /** The file is read-only: the gate does not change it, a person adds the line */
+  readOnly?: boolean;
+  /** Git does not ignore the settings file: a person has to ignore it, then install again */
+  notIgnored?: boolean;
   /** Why not */
   reason?: string;
 }
@@ -472,6 +527,7 @@ export function worktreeIncludeState(layout: RepoLayout): IncludeState {
       file,
       line,
       ...tracked,
+      ...(text !== undefined && !writable(file) ? { readOnly: true } : {}),
       reason:
         text === undefined
           ? occupied(file)
@@ -485,6 +541,7 @@ export function worktreeIncludeState(layout: RepoLayout): IncludeState {
       file,
       line,
       ...tracked,
+      notIgnored: true,
       reason: `git does not ignore ${includePath(layout)}, and Claude Code copies only ignored files`,
     };
   return { covered: true, file, line, ...tracked };

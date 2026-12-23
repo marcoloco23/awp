@@ -1,10 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   mkdir,
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   utimes,
   writeFile,
@@ -667,6 +669,14 @@ describe("review fixes: what install writes", () => {
     for (const dir of [MAIN, beta]) expect(git(dir, "status", "--porcelain")).toBe("");
     expect((await gate(["install", MAIN])).code).toBe(0);
     expect((await readFile(exclude, "utf-8")).split(".claude/settings.local.json")).toHaveLength(2);
+    // The settings files the install created stay ({} once the entry is out): the line stays with them
+    const removed = await gate(["uninstall", MAIN]);
+    expect(removed.code).toBe(0);
+    expect(removed.stdout).toContain(
+      `Kept the line "**/.claude/settings.local.json" in ${exclude}`
+    );
+    for (const dir of [MAIN, beta]) expect(git(dir, "status", "--porcelain")).toBe("");
+    for (const dir of [MAIN, beta]) await rm(settingsOf(dir));
     expect((await gate(["uninstall", MAIN])).code).toBe(0);
     expect(await readFile(exclude, "utf-8")).toBe(before);
 
@@ -890,6 +900,10 @@ describe("worktrees Claude Code creates: .worktreeinclude", () => {
     const removed = await gate(["uninstall", MAIN]);
     expect(removed.code, removed.stderr).toBe(0);
     expect(existsSync(include())).toBe(false);
+    expect(git(MAIN, "status", "--porcelain")).toBe("");
+    // The settings file the install created stays, and the exclude line with it until it is gone
+    await rm(settingsOf(MAIN));
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
     expect(await readFile(exclude(), "utf-8")).toBe(before);
   });
 
@@ -907,6 +921,8 @@ describe("worktrees Claude Code creates: .worktreeinclude", () => {
       expect(git(MAIN, "status", "--porcelain")).toBe("");
       expect((await gate(["uninstall", MAIN])).code).toBe(0);
       expect(await readFile(include(), "utf-8")).toBe(original);
+      await rm(settingsOf(MAIN));
+      expect((await gate(["uninstall", MAIN])).code).toBe(0);
       expect(await readFile(exclude(), "utf-8")).toBe(exBefore);
     }
   });
@@ -986,6 +1002,62 @@ describe("worktrees Claude Code creates: .worktreeinclude", () => {
     });
     expect((await gate(["status"])).stdout).toContain(
       `New worktrees (Claude Code): NOT COVERED (${include()} is missing). Run: awp gate install --enforce ${MAIN}`
+    );
+  });
+
+  it("finishes the install when .worktreeinclude cannot be written, and says why", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    await mkdir(join(MAIN, ".claude"));
+    await chmod(MAIN, 0o555);
+    try {
+      const r = await gate(["install", MAIN]);
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stdout).toMatch(
+        /New worktrees Claude Code creates: NOT COVERED \(.*\.worktreeinclude/
+      );
+      expect(r.stdout).toContain(`  ${P}`);
+      expect(existsSync(include())).toBe(false);
+      expect(await gateHandler(settingsOf(MAIN))).toBeDefined();
+      const s = (
+        (await status()).projects as { dir: string; newWorktrees: Record<string, unknown> }[]
+      )[0];
+      expect(s.dir).toBe(MAIN);
+      expect(s.newWorktrees).toMatchObject({ claudeCode: { covered: false } });
+    } finally {
+      await chmod(MAIN, 0o755);
+    }
+  });
+
+  it("leaves a read-only .worktreeinclude alone and says which line to add", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    await writeFile(include(), ".env\n");
+    await chmod(include(), 0o444);
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(".env\n");
+    expect((await stat(include())).mode & 0o777).toBe(0o444);
+    expect(r.stdout).toContain(`${include()} is read-only and was left alone`);
+    expect(r.stdout).toContain(`  ${P}`);
+    const s = ((await status()).projects as { newWorktrees: Record<string, unknown> }[])[0];
+    expect(s.newWorktrees).toMatchObject({ claudeCode: { covered: false, readOnly: true } });
+    expect((await gate(["status"])).stdout).toContain(
+      `${include()} is read-only: add this line to it: ${P}`
+    );
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(await readFile(include(), "utf-8")).toBe(".env\n");
+  });
+
+  it("status gives the install's advice when .gitignore keeps the settings file in git", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    await writeFile(join(MAIN, ".gitignore"), "!.claude/settings.local.json\n");
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`git does not ignore ${P}`);
+    const shown = (await gate(["status"])).stdout;
+    expect(shown).toContain(`New worktrees (Claude Code): NOT COVERED (git does not ignore ${P}`);
+    expect(shown).toContain(`Ignore ${P} (in .gitignore or `);
+    expect(shown).not.toMatch(
+      /New worktrees \(Claude Code\): NOT COVERED \(git does not ignore[^\n]*Run: awp gate install/
     );
   });
 });

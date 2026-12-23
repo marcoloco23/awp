@@ -55,6 +55,7 @@ import {
   readText,
   readWorktreeScript,
   removeIncludeLines,
+  settingsHeldByExclude,
   repoLayout,
   worktreeChainLine,
   WORKTREE_HOOK_MARK,
@@ -62,6 +63,7 @@ import {
   worktreeHookState,
   worktreeIncludeState,
   WORKTREE_INCLUDE,
+  writable,
   worktreeScript,
   worktreeStub,
   type IncludeState,
@@ -515,7 +517,7 @@ async function addExclude(
  * Take the gate's lines out of `info/exclude` again (only its own lines,
  * unchanged), when no installed project of the fleet is left in the repository.
  */
-async function removeExcludes(layout: RepoLayout): Promise<void> {
+async function removeExcludes(layout: RepoLayout, project: string): Promise<void> {
   const file = excludeFile(layout);
   const blocks = [EXCLUDE_LINES, INCLUDE_EXCLUDE_LINES];
   if (!blocks.some((b) => hasBlock(readText(file), b))) return;
@@ -524,11 +526,19 @@ async function removeExcludes(layout: RepoLayout): Promise<void> {
     ? ((await loadJsonFile<string[]>(gatePaths(fleet).projects)) ?? [])
     : [];
   if (left.some((dir) => gitCommonDir(dir) === layout.commonDir)) return;
+  // A settings file that stays ({} once the entry is out) would show in git status without the line
+  const held = hasBlock(readText(file), EXCLUDE_LINES)
+    ? settingsHeldByExclude(layout, EXCLUDE_LINES.split("\n")[1])
+    : undefined;
+  if (held !== undefined)
+    console.log(
+      `Kept the line "${EXCLUDE_LINES.split("\n")[1]}" in ${file}: ${held} is still there, and git status would list it without the line. Delete that file if you do not need it, then run "awp gate uninstall ${project}" again to take the line out.`
+    );
   await withFileLock(file, async () => {
     let text = readText(file);
     if (text === undefined) return;
     const before = text;
-    for (const block of blocks) {
+    for (const block of held === undefined ? blocks : [INCLUDE_EXCLUDE_LINES]) {
       if (!hasBlock(text, block)) continue;
       const at: number = text.startsWith(`${block}\n`) ? 0 : text.indexOf(`\n${block}\n`) + 1;
       text = text.slice(0, at) + text.slice(at + block.length + 1);
@@ -592,6 +602,14 @@ async function updateWorktreeInclude(
   const tracked = gitTracks(main, WORKTREE_INCLUDE) === true;
   if (!add) {
     if (print || tracked || !plain || there === undefined) return;
+    if (!writable(file)) {
+      const now = readText(file);
+      if (now !== undefined && removeIncludeLines(now, line).removed)
+        console.log(
+          `${file} is read-only and was left alone: remove the gate's line (${line}) and the comment above it yourself.`
+        );
+      return;
+    }
     await withFileLock(includeLock(layout), async () => {
       const text = readText(file);
       if (text === undefined) return;
@@ -609,9 +627,10 @@ async function updateWorktreeInclude(
   }
   const text = plain ? readText(file) : undefined;
   const covered = text !== undefined && includeCovers(text, path) === true;
-  if (!covered && (tracked || !plain)) {
+  const readOnly = there !== undefined && plain && !writable(file);
+  if (!covered && (tracked || !plain || readOnly)) {
     console.log(
-      `New worktrees Claude Code creates: NOT COVERED. ${file} is ${tracked ? "tracked in the repository" : "not a plain file"} and was left alone. To give those worktrees the gate hook, add this line to it:`
+      `New worktrees Claude Code creates: NOT COVERED. ${file} is ${tracked ? "tracked in the repository" : readOnly ? "read-only" : "not a plain file"} and was left alone. To give those worktrees the gate hook, add this line to it:`
     );
     console.log(`  ${line}`);
     return;
@@ -627,12 +646,23 @@ async function updateWorktreeInclude(
     if (!addIncludeLines(text, line).endsWith("\n")) console.log("");
   } else {
     let created = false;
-    await withFileLock(includeLock(layout), async () => {
-      const now = lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readText(file) : undefined;
-      if (now !== undefined && includeCovers(now, path) === true) return;
-      created = now === undefined;
-      await writeKeepingMode(file, addIncludeLines(now, line));
-    });
+    try {
+      await withFileLock(includeLock(layout), async () => {
+        const now = lstatSync(file, { throwIfNoEntry: false })?.isFile()
+          ? readText(file)
+          : undefined;
+        if (now !== undefined && includeCovers(now, path) === true) return;
+        created = now === undefined;
+        await writeKeepingMode(file, addIncludeLines(now, line));
+      });
+    } catch (err) {
+      // The rest of the install stands: only these worktrees go without the entry
+      console.log(
+        `New worktrees Claude Code creates: NOT COVERED (${file} could not be written: ${(err as Error).message}). To give those worktrees the gate hook, add this line to it:`
+      );
+      console.log(`  ${line}`);
+      return;
+    }
     console.log(
       `New worktrees Claude Code creates get the hook entry: ${created ? "created" : "added a line to"} ${file} (${line}); Claude Code copies the files it lists into each worktree it creates ("awp gate uninstall" takes the line out again).`
     );
@@ -800,7 +830,7 @@ export async function gateUninstallCommand(
   const main = layout ? mainCheckoutDir(layout) : undefined;
   await rememberProject(project, false);
   if (main !== undefined && main !== project) await rememberProject(main, false);
-  if (layout) await removeExcludes(layout);
+  if (layout) await removeExcludes(layout, project);
 }
 
 /** awp gate install --user — the hook in the user's Claude Code settings, acting only in installed projects */
@@ -1014,7 +1044,13 @@ function worktreeStatus(project: string, userHook: string | undefined): Record<s
       // The worktrees Claude Code creates itself, which git's post-checkout does not see
       claudeCode: {
         ...include,
-        ...(include.covered || include.tracked || include.file === undefined ? {} : { fix }),
+        ...(include.covered || include.tracked || include.readOnly || include.file === undefined
+          ? {}
+          : include.notIgnored
+            ? {
+                advice: `Ignore ${includePath(layout)} (in .gitignore or ${excludeFile(layout)}), then run: ${fix}`,
+              }
+            : { fix }),
       },
     },
     uncovered,
@@ -1268,7 +1304,7 @@ function printWorktrees(p: Record<string, unknown>, installed: boolean): void {
         modified?: string;
         fix?: string;
         chainLine?: string;
-        claudeCode?: IncludeState & { fix?: string };
+        claudeCode?: IncludeState & { fix?: string; advice?: string };
       }
     | undefined;
   if (next && installed) {
@@ -1298,11 +1334,13 @@ function printWorktrees(p: Record<string, unknown>, installed: boolean): void {
     else if (cc)
       console.log(
         `    New worktrees (Claude Code): NOT COVERED (${cc.reason as string}).${
-          cc.tracked
-            ? ` ${cc.file as string} is tracked: add this line to it: ${cc.line as string}`
-            : cc.fix
-              ? ` Run: ${cc.fix}`
-              : ""
+          cc.tracked || cc.readOnly
+            ? ` ${cc.file as string} is ${cc.tracked ? "tracked" : "read-only"}: add this line to it: ${cc.line as string}`
+            : cc.advice
+              ? ` ${cc.advice}`
+              : cc.fix
+                ? ` Run: ${cc.fix}`
+                : ""
         }`
       );
   }

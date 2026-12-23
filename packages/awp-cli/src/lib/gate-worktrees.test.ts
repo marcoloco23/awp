@@ -267,6 +267,8 @@ describe(".worktreeinclude", () => {
       ["api", `api/${P}`],
       ["#notes", `\\#notes/${P}`],
       ["a[1]*?", `a\\[1]\\*\\?/${P}`],
+      // A backslash is part of a POSIX name, not a separator
+      ...(process.platform === "win32" ? [] : [["a\\b", `a\\\\b/${P}`]]),
     ]) {
       await mkdir(join(main, dir), { recursive: true });
       const layout = repoLayout(join(main, dir));
