@@ -4,6 +4,18 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 
 ## 0.12.0 — unreleased
 
+### Upgrade notes
+
+- `awp --version` prints the package version, then the format version: `0.12.0 (format 0.4.0)`. The first word stays a plain version. The MCP server's `serverInfo.version` and the `version` of `GET /health` are the package version too; `/health` names the format version in `formatVersion`. Before, all three said `0.4.0`. `AWP_VERSION` is still the format version.
+- New slugs are at most 100 characters (`MAX_SLUG_LENGTH` in `@agent-workspace/utils`), in the CLI create commands, the MCP tools and the agent tools alike. The longest file name AWP builds from a slug, a lock helper of a sync conflict file, is 75 bytes longer than the slug, and file names are limited to 255 bytes. Records that already have a longer name can still be read and updated.
+- Agent document tools (`awp_document_write`, `awp_workspace_write` and the constitution write tools) refuse a path with any segment that starts with `.` (`.env`, `.github/`, `.claude/`, at any depth), a target that is a symbolic link, and a path that a symbolic link leads outside the workspace or into a dot-directory. There is no allowlist. Such a call fails with `Refusing to write "<path>": …` and writes nothing.
+- `awp init` also creates `AGENTS.md`, `TOOLS.md` and `HEARTBEAT.md`, and keeps them when they exist. When one of `AGENTS.md`, `USER.md`, `TOOLS.md` and `HEARTBEAT.md` is missing, `awp validate` prints `[WARN] <file> — optional file missing` and still passes, and `awp status` and the MCP tool `awp_workspace_status` report `Optional files missing: …` as a health warning, so such a workspace shows `warnings` (`ok: false` in the MCP tool).
+- `awp task graph` and `awp_task_graph` resolve a bare slug in `blockedBy` to the task of that slug in the same project, so existing projects can show more edges, other `blocked` tasks and a longer `criticalPath`. Entries that name no task are listed under `unresolved` (and as warnings in the text output) instead of being dropped.
+- `awp sync` treats a file without frontmatter in `artifacts/` as not readable: it is never pushed, and a pull never writes over it. `awp sync push` results, and the MCP `awp_sync_push` result, include `refused`. A push compares against every remote artifact, also with a slug pattern.
+- `awp sync pull-signals` and `push-signals` fail while a reputation profile they read cannot be read. Fix or move the file, then run them again.
+- An agent that makes the same approval-gated call again while a request for it is pending gets that request back instead of a new one.
+- Published packages no longer contain source maps. They pointed to `src/`, which is not published; stack traces now point into `dist/`.
+
 ### Added
 
 - A shadow gate for Claude Code sessions: `awp gate init`, `install`, `uninstall`, `status`, `report`, `check` and `hook`. In the projects where it is installed, a `PreToolUse` hook sorts every tool call into a risky class (`push-merge-main`, `cloud-prod`, `spend-outward`) or none, asks the policy engine what it would decide, and records one `GATE_SHADOW_OBSERVED` event per risky call in a fleet workspace at `~/.awp/fleet` (`AWP_FLEET_DIR`). It never blocks, prints nothing and creates no approval request. Commands and tool inputs are not stored, only a redacted summary. See [docs/GATE.md](docs/GATE.md).
@@ -11,6 +23,34 @@ All notable changes to the `@agent-workspace/*` packages. The format follows [Ke
 - `classifyToolCall`, `gatePolicyAction`, `redactText` and `DEFAULT_FLEET_POLICY` in `@agent-workspace/utils`, also importable as `@agent-workspace/utils/gate` without loading the rest of the package.
 - `appendWorkspaceEvents` in `@agent-workspace/store`: appends to the event log of a Markdown workspace under the workspace lock without loading the workspace, at a cost that does not grow with the log.
 - `@agent-workspace/agent/policy-engine` as an import path for the policy engine alone.
+- A `LICENSE` file (Apache-2.0) in the repository and in every published package, and READMEs for `@agent-workspace/store` and `@agent-workspace/sync`.
+- `resolveDependencies` and the `unresolved` field of `analyzeGraph` in `@agent-workspace/utils`.
+
+### Changed
+
+- `awp task graph` and `awp_task_graph` give the whole critical path, first task first: every task of the longest dependency chain.
+- `npm run build` links `node_modules/.bin/awp` and `awp-mcp-server`, so the commands in the quick start work in a fresh clone. npm links a workspace's bins only when their files exist at install time.
+- The parse5 package in the dashboard's development dependencies is 8.1.1, for a denial-of-service advisory (GHSA-wp8c-jm64-5g84).
+
+### Fixed
+
+- `awp sync push` no longer writes over a remote artifact that cannot be read: invalid UTF-8, a NUL byte, frontmatter that does not parse or is missing, or a dangling symlink. It is reported as refused, with the reason, and the rest of the push continues.
+- `awp sync pull` no longer writes over a local artifact without frontmatter, also one that was synced before. It is reported as refused.
+- On a case-insensitive filesystem, `awp sync pull` and `push` no longer replace an artifact whose name differs only by case from the one they write. Such an artifact is reported as refused.
+- `awp sync pull-signals` and `push-signals` stop with an error naming the file when a reputation profile on either side cannot be read. Before, its signals were skipped and never synced later, a profile with invalid UTF-8 was rewritten with replacement characters, or a second profile was created for the same agent.
+- The MCP tool `awp_contract_evaluate` returns an error and writes nothing when the delegate's reputation profile cannot be read, as `awp contract evaluate` does. Before, the contract was marked evaluated and the signal was lost.
+- Frontmatter ends only at a `---` line of its own at column 0. A YAML value such as `title: a ---`, or an indented `---` in a block scalar, no longer ends it early. All 74 Markdown files in the repository parse as before.
+- Agent document writes to `memory/<date>.md` are written to disk. Before, the tool reported success and wrote nothing.
+- `awp society pause`, `resume` and `archive` load, check and write the society under a lock, so several resumes of one paused society no longer all succeed, and a resume racing an archive no longer brings the archived society back.
+- `awp task graph` and `awp_task_graph` no longer drop dependency edges written as bare slugs, which `awp task create --blocked-by` stores as given. The critical path was then a single task.
+- The monastic manifesto template uses a death-trigger action its schema allows (`rate-limit` instead of `probation`). The template test now checks each template manifesto against the schema as well.
+- `awp init` refuses a `.awp/workspace.json` that is JSON but not a manifest, and a dangling symbolic link where it would create a file, with a one-line error. Before, it went on and reported the link as kept.
+- A tool call that loses the race for an approval is no longer charged a tool call, no longer recorded as allowed by the approval check, and no longer opens a pending request of its own: concurrent losers wait on one. (#24)
+
+### Security
+
+- Agent document tools can no longer create or replace dotfiles or files in dot-directories (`.env`, `.github/workflows/*`, `.claude/settings.json`, `.git/hooks/*`, `.awp/*`), write through a symbolic link that points outside the workspace or into a dot-directory, or replace a symbolic link.
+- `awp society pause|resume|archive` and `awp experiment run` no longer follow a `path` in `society.json` that points outside the societies directory; they write to `<societies>/<id>`. A society id that is not a single path segment, or a `society.json` that names another society, is refused.
 
 ## 0.11.0 — unreleased
 
