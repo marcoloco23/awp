@@ -11,7 +11,7 @@ import {
   ORGANIZATIONS_DIR,
   SWARMS_DIR,
 } from "@agent-workspace/core";
-import { listUnloadableFiles } from "@agent-workspace/store";
+import { interruptedCommitPending, listUnloadableFiles } from "@agent-workspace/store";
 import { loadManifest } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { parseWorkspaceFile } from "../lib/frontmatter.js";
@@ -245,6 +245,12 @@ export async function validateCommand(options?: { quick?: boolean }): Promise<vo
       console.log(`  [FAIL] ${path} — not loaded: ${reason}`);
       hasErrors = true;
     }
+  }
+
+  if (await interruptedCommitPending(root)) {
+    console.log(
+      "  [WARN] .awp/store/commit.json — an interrupted commit is pending: files can be one step behind the event log until the next writing command finishes it"
+    );
   }
 
   console.log("");

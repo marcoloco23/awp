@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
-import { withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { PolicyEngine } from "@agent-workspace/agent";
+import { appendWorkspaceEvents, withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
 import { CLI } from "../../../../../scripts/gate-fixture.mjs";
 import { gateApprovals, toGateItem } from "@/lib/gate/approvals";
 import { groupPending } from "@/lib/gate/queue";
@@ -164,6 +165,28 @@ it.each<[string, Record<string, string>, string, number]>([
   expect((await post(body, SAME_ORIGIN)).status).toBe(200);
 });
 
+it("answers 409 and writes nothing when the event log changed while deciding", async () => {
+  await seed([gateRecord("approval:raced")]);
+  const decideApproval = PolicyEngine.prototype.decideApproval;
+  const spy = vi
+    .spyOn(PolicyEngine.prototype, "decideApproval")
+    .mockImplementation(async function (this: PolicyEngine, ...args) {
+      // A writer that did not wait for the workspace lock
+      await appendWorkspaceEvents(fleet, [{ type: "ELSEWHERE", actorDid: "did:awp:other", payload: {} }]);
+      return decideApproval.apply(this, args);
+    });
+  try {
+    const res = await decide({ approvalId: "approval:raced", status: "approved" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(
+      "The event log changed on disk while deciding; nothing was written. Try again."
+    );
+  } finally {
+    spy.mockRestore();
+  }
+  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:raced", status: "pending" });
+});
+
 it.each(["approved", "denied"])("refuses to decide a request past its expiry (%s) with 409 and writes nothing", async (status) => {
   await seed([gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() })]);
   const { existsSync, readFileSync } = await import("node:fs");
@@ -206,6 +229,12 @@ it("answers 503 with a plain reason while the ledger's last line is cut off, and
 it("shows a pending request past its expiry as expired", () => {
   const item = toGateItem(gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() }));
   expect(item.expired).toBe(true);
+});
+
+it("shows a pending request whose expiry is not a valid date as expired, as the engine treats it", () => {
+  const item = toGateItem(gateRecord("approval:bad", { expiresAt: "not a date" }));
+  expect(item.expired).toBe(true);
+  expect(toGateItem(gateRecord("approval:none")).expired).toBe(false);
 });
 
 it("answers 404 without a fleet workspace, and creates none", async () => {

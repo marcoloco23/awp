@@ -6,7 +6,11 @@ import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
 import { listContracts } from "../lib/contract.js";
 import { listProjects, listTasks, describeTask } from "../lib/project.js";
-import { describeUnloadableFiles, listUnloadableFiles } from "@agent-workspace/store";
+import {
+  describeUnloadableFiles,
+  interruptedCommitPending,
+  listUnloadableFiles,
+} from "@agent-workspace/store";
 
 /** Structured status data for JSON output */
 interface StatusData {
@@ -175,6 +179,12 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
   if (!allRequired) {
     const missing = info.files.required.filter((f) => !f.exists || !f.valid).map((f) => f.file);
     warnings.push(`Required files missing or invalid: ${missing.join(", ")}`);
+  }
+
+  if (await interruptedCommitPending(root)) {
+    warnings.push(
+      "An interrupted commit is pending (.awp/store/commit.json): files can be one step behind the event log until the next writing command finishes it"
+    );
   }
 
   // The optional files `awp init` creates: a note, not a warning

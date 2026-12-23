@@ -127,6 +127,7 @@ export {
   PolicyEngine,
   ApprovalDecisionError,
   ApprovalExpiredError,
+  isPastExpiry,
   type PolicyRuleCategory,
   type PolicyDecision,
   type PolicyEngineOptions,

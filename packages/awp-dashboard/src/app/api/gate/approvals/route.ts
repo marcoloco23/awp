@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { ApprovalDecisionError, ApprovalExpiredError } from "@agent-workspace/agent";
-import { ApprovalAlreadyDecidedError } from "@agent-workspace/store";
+import { ApprovalAlreadyDecidedError, MarkdownConflictError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
-import { LedgerIncompleteError } from "@/lib/governance";
+import { decisionConflictMessage, LedgerIncompleteError } from "@/lib/governance";
 import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
@@ -51,6 +51,8 @@ export async function POST(request: Request) {
       );
     return NextResponse.json({ item });
   } catch (err) {
+    if (err instanceof MarkdownConflictError)
+      return NextResponse.json({ error: decisionConflictMessage(err) }, { status: 409 });
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to record the decision" },
       {

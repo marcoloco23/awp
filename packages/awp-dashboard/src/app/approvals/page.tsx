@@ -1,10 +1,11 @@
-import { readLiveGovernanceOverview } from "@/lib/governance";
+import { interruptedCommitNotice, readLiveGovernanceOverview } from "@/lib/governance";
 import { ApprovalTriageClient } from "@/components/governance/ApprovalTriageClient";
 
 export const dynamic = "force-dynamic";
 
 export default async function ApprovalsPage() {
   const overview = await readLiveGovernanceOverview();
+  const notice = await interruptedCommitNotice();
 
   return (
     <div className="space-y-6">
@@ -17,6 +18,14 @@ export default async function ApprovalsPage() {
         </p>
       </div>
 
+      {notice && (
+        <div
+          role="status"
+          className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-dim)] px-4 py-3 text-sm text-[var(--text-primary)]"
+        >
+          {notice}
+        </div>
+      )}
       <ApprovalTriageClient initialOverview={overview} />
     </div>
   );

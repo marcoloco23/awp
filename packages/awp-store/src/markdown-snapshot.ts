@@ -1,17 +1,20 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import {
+  type FileHandle,
   lstat,
   mkdir,
   open,
   readdir,
   readFile,
   realpath,
+  rename,
   truncate,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import * as nodePath from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, type PlatformPath } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -380,12 +383,13 @@ async function entryExists(path: string): Promise<boolean> {
 }
 
 /**
- * Refuse a write whose folder, symbolic links resolved, lies outside the root it
- * belongs to (the workspace, or the societies root for society files): a record
- * directory such as `artifacts/` linked to another place must not carry a write there.
- * Checked on the deepest part of the path that exists; what is created below it is new.
+ * Refuse a write that lies outside every root, or whose folder, symbolic links
+ * resolved, lies outside the root it belongs to (the workspace, or the societies root
+ * for society files): a record directory such as `artifacts/` linked to another place
+ * must not carry a write there. Checked on the deepest part of the path that exists;
+ * what is created below it is new.
  */
-async function assertWriteContained(
+export async function assertWriteContained(
   path: string,
   roots: [dir: string, name: string][],
   label: string
@@ -395,7 +399,11 @@ async function assertWriteContained(
     return !rel.startsWith("..") && !isAbsolute(rel);
   };
   const [root, name] = roots.find(([dir]) => within(dir, path)) ?? [];
-  if (!root) return;
+  if (!root) {
+    throw new Error(
+      `Refusing to write ${label}: it lies outside ${roots.map(([, n]) => n).join(" and ")}.`
+    );
+  }
   let existing = dirname(path);
   while (!(await entryExists(existing))) {
     if (existing === root || existing === dirname(existing)) return;
@@ -969,7 +977,8 @@ export interface MarkdownSession {
   /**
    * Write what changed in the store since the import: the files of records that were
    * created or modified, minus the files of records that were deleted, and the events
-   * the session logged, appended to the end of the event log. Every other file is left
+   * the session logged, appended to the end of the event log before any file is
+   * written (see `openMarkdownSession`). Every other file is left
    * exactly as it is on disk. Before writing anything it throws
    * `MarkdownConflictError` when one of those files, or the end of the event log,
    * changed on disk since the session first saw it, and `UnreadableFileError` when a
@@ -1122,7 +1131,14 @@ async function readMetaMapStrict(path: string, label: string): Promise<Record<st
  * `store.documents` to fingerprint such a file the first time its key is read or
  * written; from then on it is watched for changes like a loaded one.
  *
- * The event log is never rewritten: `commit()` appends the events the session logged.
+ * The event log is never rewritten: `commit()` appends the events the session logged,
+ * before it writes any file, and notes the files in `.awp/store/commit.json` until
+ * they are written. Opening a session finishes such a commit when its events are in
+ * the log, and drops it when they are not, so the files never get ahead of the log;
+ * it throws when it cannot, and says why (see `finishInterruptedCommit`).
+ * The record and the log are flushed to disk before the files are written, which
+ * makes the order hold for a killed process; the files and the record's removal are
+ * not flushed, so after a power loss a file can be behind the log.
  * On a `SqliteStore` with an intact last event the log is not loaded either until the
  * session reads it (`events.list`, `events.verifyChain`), so a session that only logs,
  * such as an approval decision, costs the same however long the log is; the summary in
@@ -1140,9 +1156,26 @@ export async function openMarkdownSession(
     return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
   };
 
+  /** A path the commit writes, relative to the root it is in, with `/` between segments */
+  const commitFile = async (path: string): Promise<CommitFile> => {
+    const rel = relative(workspaceRoot, path);
+    const inWorkspace = !rel.startsWith("..") && !isAbsolute(rel);
+    return {
+      in: inWorkspace ? "workspace" : "societies",
+      path: (inWorkspace ? rel : relative(societiesDir, path)).split(sep).join("/"),
+      before: await contentHash(path),
+    };
+  };
+  const roots: [string, string][] = [
+    // Societies first: the societies root may sit inside the workspace
+    [societiesDir, "the societies folder"],
+    [workspaceRoot, "the workspace"],
+  ];
+  const logPath = eventLogPath(workspaceRoot);
+  await finishInterruptedCommit(workspaceRoot, societiesDir, roots, label);
+
   // The event log stays out of the plans: the session appends to it (see `commit`)
   const withoutEvents: SessionSnapshotOptions = { ...options, withoutEvents: true };
-  const logPath = eventLogPath(workspaceRoot);
   const withEvents = sectionEnabled(sections, "events");
   const tail = withEvents ? await readLogTail(logPath) : undefined;
   // Otherwise the import loads the whole log, and throws for one that does not verify
@@ -1305,11 +1338,6 @@ export async function openMarkdownSession(
       merges.push([path, merged]);
     }
 
-    // Societies first: the societies root may sit inside the workspace
-    const roots: [string, string][] = [
-      [societiesDir, "the societies folder"],
-      [workspaceRoot, "the workspace"],
-    ];
     const appended = logged.length > 0 ? [logPath] : [];
     for (const path of [
       ...writes.map(([p]) => p),
@@ -1320,18 +1348,50 @@ export async function openMarkdownSession(
       await assertWriteContained(path, roots, label(path));
     }
 
-    for (const [path, content] of writes) {
-      await atomicWriteFile(path, content);
-    }
-    for (const path of deletes) {
-      await unlink(path).catch(() => {});
-    }
-    for (const [path, merged] of merges) {
-      await safeWriteJson(path, merged);
-    }
-    if (logged.length > 0) {
+    const files: [string, string][] = [
+      ...writes,
+      ...merges.map(([path, merged]): [string, string] => [path, jsonText(merged)]),
+    ];
+    if (logged.length === 0) {
+      await applyCommit(files, deletes);
+    } else {
+      // The log goes first, so it is never behind the files. Until every file is written,
+      // the commit record says what is left; the next writing session finishes it.
+      const last = logged[logged.length - 1];
+      const record: CommitRecord = {
+        lastEvent: { seq: last.seq, eventHash: last.eventHash },
+        societiesRoot: resolve(societiesDir),
+        write: [],
+        delete: [],
+      };
+      for (const [path, content] of files)
+        record.write.push({ ...(await commitFile(path)), content });
+      for (const path of deletes) record.delete.push(await commitFile(path));
+      // A record the next session would refuse is not written, and neither is anything else
+      for (const file of [...record.write, ...record.delete]) {
+        try {
+          commitTarget(file, workspaceRoot, societiesDir);
+        } catch (err: unknown) {
+          throw new Error(`Refusing to commit: ${(err as Error).message}.`);
+        }
+      }
+      const recordPath = commitRecordPath(workspaceRoot);
+      await writeFileDurably(recordPath, JSON.stringify(record) + "\n");
       await mkdir(dirname(logPath), { recursive: true });
       appendEventLines(logPath, tail?.lead ?? "", logged);
+      await syncToDisk(logPath);
+      await applyCommit(
+        files,
+        deletes,
+        (path, err) =>
+          new Error(
+            `Could not write ${label(path)}: ${errorText(err)}. The commit's events are in the ` +
+              `event log, and the files it has left to write are recorded in ${label(recordPath)}: ` +
+              "the next writing session writes them once the cause is fixed.",
+            { cause: err }
+          )
+      );
+      await unlink(recordPath);
     }
     return {
       written: [...writes.map(([path]) => path), ...merges.map(([path]) => path), ...appended],
@@ -1912,6 +1972,303 @@ async function readLastLine(
     return null;
   } finally {
     await handle.close();
+  }
+}
+
+/**
+ * What a commit that logged events still has to write. It is written before the
+ * events are appended and removed once every file is written; a session that finds
+ * it finishes the commit when the events are in the log, and drops it when not. A
+ * file that changed since the commit started (neither its content then nor the
+ * commit's) holds the whole commit back: see `finishInterruptedCommit`.
+ */
+interface CommitRecord {
+  /** The last event the commit appended */
+  lastEvent: { seq: number; eventHash: string };
+  /** The societies folder of the session, absolute */
+  societiesRoot: string;
+  write: (CommitFile & { content: string })[];
+  delete: CommitFile[];
+}
+
+/** A file of a commit, relative to the workspace or to the societies folder */
+interface CommitFile {
+  in: "workspace" | "societies";
+  path: string;
+  /** The file's content hash when the commit started (`contentHash`) */
+  before: string;
+}
+
+/**
+ * Write a file through a temporary file and a rename, and flush both the content and
+ * the rename to disk before returning, where the platform allows (see `syncToDisk`).
+ */
+async function writeFileDurably(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  await mkdir(dirname(path), { recursive: true });
+  try {
+    const handle = await open(tmp, "w");
+    try {
+      await handle.writeFile(content, "utf-8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, path);
+  } catch (err: unknown) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
+  await syncToDisk(dirname(path), true);
+}
+
+/**
+ * Flush a file, or a folder's entries, to disk (fsync). A folder that the platform
+ * cannot open for it (Windows) is left alone. On macOS fsync reaches the drive but not
+ * past its cache.
+ */
+async function syncToDisk(path: string, folder = false): Promise<void> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, folder ? "r" : "r+");
+  } catch (err: unknown) {
+    if (folder) return;
+    throw err;
+  }
+  try {
+    await handle.sync();
+  } catch (err: unknown) {
+    if (!folder) throw err;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The SHA-256 of a file's bytes, hex; `ABSENT` when there is no such file */
+async function contentHash(path: string): Promise<string> {
+  try {
+    return createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return ABSENT;
+    throw err;
+  }
+}
+
+const ABSENT = "absent";
+
+function commitRecordPath(workspaceRoot: string): string {
+  return join(workspaceRoot, STORE_META_DIR, "commit.json");
+}
+
+/**
+ * Whether a store session of this workspace was stopped in the middle of a commit
+ * that logged events (its record, `.awp/store/commit.json`, is there): until the
+ * next writing session finishes it, files can be one step behind the event log.
+ * Reading sessions do not finish it; this only checks that the record exists.
+ */
+export function interruptedCommitPending(workspaceRoot: string): Promise<boolean> {
+  return entryExists(commitRecordPath(workspaceRoot));
+}
+
+/**
+ * The file an entry of a commit record names, joined to its root. Throws when the
+ * entry names no file, or one a store session does not write: a path with an empty
+ * segment, `..`, a segment that starts with a dot (except the manifest and the JSON
+ * files in `.awp/store/`), or a segment with `\\`, `:` or a control character, which
+ * other platforms read as a separator, a drive or a stream. `paths` is for tests.
+ */
+export function commitTarget(
+  file: unknown,
+  workspaceRoot: string,
+  societiesDir: string,
+  paths: PlatformPath = nodePath
+): string {
+  const { in: root, path } = (file ?? {}) as Partial<CommitFile>;
+  if ((root !== "workspace" && root !== "societies") || typeof path !== "string") {
+    throw new Error("an entry does not name a file");
+  }
+  const refused = new Error(`${JSON.stringify(path)} is not a file a store session writes`);
+  const storeFile =
+    root === "workspace" &&
+    (path === MANIFEST_PATH || /^\.awp\/store\/[^/.][^/]*\.json$/.test(path));
+  const segments = path.split("/");
+  if (
+    paths.isAbsolute(path) ||
+    segments.some(
+      (s) =>
+        s === "" ||
+        s === ".." ||
+        (s.startsWith(".") && !storeFile) ||
+        // eslint-disable-next-line no-control-regex
+        /[\\:\u0000-\u001f\u007f]/.test(s)
+    )
+  ) {
+    throw refused;
+  }
+  const base = root === "workspace" ? workspaceRoot : societiesDir;
+  const joined = paths.join(base, ...segments);
+  const rel = paths.relative(base, joined);
+  if (rel === "" || rel.startsWith("..") || paths.isAbsolute(rel)) throw refused;
+  return joined;
+}
+
+/**
+ * Write the files of a commit, then delete the files it deletes. `failed` turns the
+ * error of a file that cannot be written into the one to throw.
+ */
+async function applyCommit(
+  files: [string, string][],
+  deletes: string[],
+  failed: (path: string, err: unknown) => unknown = (_path, err) => err
+): Promise<void> {
+  for (const [path, content] of files) {
+    try {
+      await atomicWriteFile(path, content);
+    } catch (err: unknown) {
+      throw failed(path, err);
+    }
+  }
+  for (const path of deletes) {
+    await unlink(path).catch(() => {});
+  }
+}
+
+/** The message of an error, whatever was thrown */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A commit record that a session cannot finish; no session writes until it is resolved */
+class InterruptedCommitError extends Error {
+  constructor(record: string, reason: string, cause?: unknown) {
+    super(
+      `Cannot finish the interrupted commit recorded in ${record}: ${reason}. ` +
+        "The record lists the files that a store session stopped after logging its events " +
+        "still had to write, and no session writes to the workspace until they are written. " +
+        "Fix the cause and the next writing session finishes the commit, or move the record " +
+        "away to give those writes up (the files then stay behind the event log).",
+      cause === undefined ? undefined : { cause }
+    );
+    this.name = "InterruptedCommitError";
+  }
+}
+
+/**
+ * Finish or drop the commit of a session that was stopped in the middle of it (see
+ * `CommitRecord`). Only files a session writes can be named in the record (see
+ * `commitTarget`). Whatever goes wrong is reported as an `InterruptedCommitError`.
+ * The caller holds the workspace store lock.
+ */
+async function finishInterruptedCommit(
+  workspaceRoot: string,
+  societiesDir: string,
+  roots: [string, string][],
+  label: (path: string) => string
+): Promise<void> {
+  const recordPath = commitRecordPath(workspaceRoot);
+  if (!(await entryExists(recordPath))) return;
+  const refuse = (reason: string, cause?: unknown): never => {
+    throw new InterruptedCommitError(label(recordPath), reason, cause);
+  };
+  try {
+    const raw = await readFile(recordPath, "utf-8");
+    let record: Partial<CommitRecord> | null = null;
+    try {
+      record = JSON.parse(raw) as Partial<CommitRecord> | null;
+    } catch {
+      refuse("it is not JSON");
+    }
+    const lastEvent = record?.lastEvent;
+    if (
+      typeof lastEvent?.seq !== "number" ||
+      typeof lastEvent.eventHash !== "string" ||
+      typeof record?.societiesRoot !== "string" ||
+      !Array.isArray(record.write) ||
+      !Array.isArray(record.delete) ||
+      ![...record.write, ...record.delete].every((file) => typeof file?.before === "string")
+    ) {
+      return refuse("it is not a commit record");
+    }
+    const societiesRoot = resolve(societiesDir);
+    if (
+      record.societiesRoot !== societiesRoot &&
+      [...record.write, ...record.delete].some((file) => file.in === "societies")
+    ) {
+      refuse(
+        `it writes into the societies folder ${record.societiesRoot}, but this session's ` +
+          `societies folder is ${societiesRoot}; open a writing session with that societies folder`
+      );
+    }
+    const target = (file: unknown): string => {
+      try {
+        return commitTarget(file, workspaceRoot, societiesDir);
+      } catch (err: unknown) {
+        return refuse(errorText(err));
+      }
+    };
+    const { write, delete: remove } = record;
+    const files = write.map((file): [string, string] => {
+      if (typeof file.content !== "string") refuse("an entry has no content");
+      return [target(file), file.content];
+    });
+    const deletes = remove.map(target);
+    for (const path of [...files.map(([p]) => p), ...deletes]) {
+      await assertWriteContained(path, roots, label(path));
+    }
+
+    // Finished when its events are in the log, dropped when they never got there
+    const log = await readFile(eventLogPath(workspaceRoot), "utf-8").catch(() => "");
+    const logged = log.split("\n").some((line) => {
+      if (!line.includes(lastEvent.eventHash)) return false;
+      try {
+        const event: unknown = JSON.parse(line);
+        return (
+          isIntactEvent(event) &&
+          event.seq === lastEvent.seq &&
+          event.eventHash === lastEvent.eventHash
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (logged) {
+      // A file that is neither as the commit found it nor as the commit writes it was
+      // changed by someone else since: then nothing of the commit is written
+      const changed: string[] = [];
+      const expect = [
+        ...files.map(([path, content], i): [string, string, string] => [
+          path,
+          write[i].before,
+          createHash("sha256").update(content, "utf-8").digest("hex"),
+        ]),
+        ...deletes.map((path, i): [string, string, string] => [path, remove[i].before, ABSENT]),
+      ];
+      for (const [path, before, after] of expect) {
+        const now = await contentHash(path).catch((err: unknown) =>
+          refuse(`reading ${label(path)} failed: ${errorText(err)}`, err)
+        );
+        if (now !== before && now !== after) {
+          changed.push(`${label(path)} is ${now}, the commit found ${before} and writes ${after}`);
+        }
+      }
+      if (changed.length > 0) {
+        refuse(
+          `files changed since that commit started (SHA-256 of their content, or "${ABSENT}"): ` +
+            `${changed.join("; ")}. Nothing of the commit was written. To keep the commit, put ` +
+            "back what it found (remove a file it found absent); to keep the files as they are, " +
+            "move the record away"
+        );
+      }
+      await applyCommit(files, deletes, (path, err) =>
+        refuse(`writing ${label(path)} failed: ${errorText(err)}`, err)
+      );
+    }
+    await unlink(recordPath);
+  } catch (err: unknown) {
+    if (err instanceof InterruptedCommitError) throw err;
+    refuse(errorText(err), err);
   }
 }
 

@@ -82,6 +82,7 @@ export {
   MarkdownSnapshotIO,
   exportMarkdown,
   openMarkdownSession,
+  interruptedCommitPending,
   MarkdownConflictError,
   importMarkdown,
   type SnapshotSection,
