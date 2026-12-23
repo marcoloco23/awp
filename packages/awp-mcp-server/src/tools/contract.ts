@@ -1,7 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
-import { AWP_VERSION, RDP_VERSION } from "@agent-workspace/core";
-import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
+import { AWP_VERSION, RDP_VERSION, REPUTATION_DIR } from "@agent-workspace/core";
+import {
+  listUnloadableFiles,
+  UnreadableFileError,
+  withWorkspaceStore,
+  type ContractStatus,
+} from "@agent-workspace/store";
 import { assertSlug, getWorkspaceRoot, getAgentDid } from "@agent-workspace/utils";
 import { invalidInput } from "./input-guard.js";
 
@@ -148,6 +153,16 @@ export function registerContractTools(server: McpServer): void {
             weightedScore += weight * scores[name];
           }
           weightedScore = Math.round(weightedScore * 1000) / 1000;
+
+          // A delegate profile that exists but cannot be read must not be mistaken for a
+          // missing one: stop before the contract is marked evaluated and the signal is lost.
+          const profilePath = `${REPUTATION_DIR}/${contract.frontmatter.delegateSlug}.md`;
+          const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
+            (file) => file.path === profilePath
+          );
+          if (unreadable) {
+            return { error: new UnreadableFileError(unreadable.path, unreadable.reason).message };
+          }
 
           const updatedContract = {
             ...contract,

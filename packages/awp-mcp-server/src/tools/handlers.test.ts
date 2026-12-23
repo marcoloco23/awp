@@ -386,6 +386,35 @@ describe("contract tools", () => {
     });
     expect(ev.isError).toBe(false);
   });
+
+  it("evaluate fails as a whole when the delegate's profile is unreadable", async () => {
+    const { handlers, server } = createFakeServer();
+    registerContractTools(server as never);
+    const create = await call(handlers, "awp_contract_create", {
+      slug: "job",
+      delegate: "did:awp:bob",
+      delegateSlug: "bob",
+      description: "Job",
+    });
+    expect(create.isError).toBe(false);
+    const broken = '---\ntype: [unclosed\nid: "no end quote\n---\n\nHand-written notes.\n';
+    await mkdir(join(WS, "reputation"), { recursive: true });
+    await writeFile(join(WS, "reputation", "bob.md"), broken);
+    const contractBefore = await readFile(join(WS, "contracts", "job.md"), "utf-8");
+    const scores = { completeness: 0.9, accuracy: 0.9, clarity: 0.9, timeliness: 0.9 };
+
+    const ev = await call(handlers, "awp_contract_evaluate", { slug: "job", scores });
+    expect(ev.isError).toBe(true);
+    expect(ev.text).toMatch(/Refusing to overwrite reputation\/bob\.md.*could not be read/);
+    expect(await readFile(join(WS, "contracts", "job.md"), "utf-8")).toBe(contractBefore);
+    expect(await readFile(join(WS, "reputation", "bob.md"), "utf-8")).toBe(broken);
+
+    // Without the unreadable file the evaluation goes through as before
+    await rm(join(WS, "reputation", "bob.md"));
+    const ok = await call(handlers, "awp_contract_evaluate", { slug: "job", scores });
+    expect(ok.isError).toBe(false);
+    expect(ok.text).toContain("Evaluated contracts/job.md");
+  });
 });
 
 // ---------------------------------------------------------------------------
