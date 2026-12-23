@@ -16,8 +16,10 @@ export interface ParsedDocument {
 // The opening fence may be preceded by a BOM and blank lines: an editor or a paste that
 // shifts the block down must not make it read as absent. The fence itself starts at
 // column 0, so an indented "---" (a code block, a nested list) never opens frontmatter.
+// The closing fence is a line of its own at column 0 too: "a ---" or an indented "---"
+// inside the YAML (a block scalar) does not end the block.
 const FRONTMATTER_REGEX =
-  /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
+  /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 const EMPTY_FRONTMATTER_REGEX =
   /^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 

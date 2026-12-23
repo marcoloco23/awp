@@ -125,6 +125,31 @@ describe("parseDocument (cache safety)", () => {
     }
   });
 
+  it("only a fence at column 0 on its own line closes the block", () => {
+    const doc = [
+      "---",
+      "title: a ---",
+      "note: |",
+      "  ---",
+      "  still the note",
+      "tags:",
+      "  - x",
+      "---",
+      "body ---",
+      "  ---",
+      "end",
+    ].join("\n");
+    expect(parseDocument(doc)).toEqual({
+      data: { title: "a ---", note: "---\nstill the note\n", tags: ["x"] },
+      content: "body ---\n  ---\nend",
+    });
+    // CRLF and a fence with trailing spaces still close it
+    expect(parseDocument("---\r\ntype: x\r\n---  \r\nbody")).toEqual({
+      data: { type: "x" },
+      content: "body",
+    });
+  });
+
   it("a fenced block that is not a YAML mapping is body text and is kept", () => {
     for (const raw of [
       "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n",
