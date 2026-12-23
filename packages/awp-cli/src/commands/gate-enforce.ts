@@ -327,7 +327,7 @@ export async function gateApprovalsCommand(options: {
 /** awp gate approve <id> — sign an approval for one call, a session or a repository */
 export async function gateApproveCommand(
   id: string,
-  options: PassphraseOption & { scope?: string; minutes?: string; note?: string }
+  options: PassphraseOption & { scope?: string; minutes?: string; note?: string; via?: string }
 ): Promise<void> {
   const fleet = requireFleet();
   await run(async () => {
@@ -352,7 +352,7 @@ export async function gateApproveCommand(
       minutes,
       passphrase,
       note: options.note,
-      decidedVia: "cli",
+      decidedVia: options.via ?? "cli",
     });
     console.log(
       scope === "once"
@@ -363,13 +363,16 @@ export async function gateApproveCommand(
 }
 
 /** awp gate deny <id> */
-export async function gateDenyCommand(id: string, options: { reason?: string }): Promise<void> {
+export async function gateDenyCommand(
+  id: string,
+  options: { reason?: string; via?: string }
+): Promise<void> {
   const fleet = requireFleet();
   await run(async () => {
     const { approval } = await decideGateApproval(fleet, id, {
       status: "denied",
       note: options.reason,
-      decidedVia: "cli",
+      decidedVia: options.via ?? "cli",
     });
     console.log(`Denied ${approval.id.replace(/^approval:/, "")}.`);
   });

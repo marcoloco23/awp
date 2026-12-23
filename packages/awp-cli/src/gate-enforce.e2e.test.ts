@@ -334,8 +334,18 @@ describe("a story with the built CLI", () => {
     expect(idIn(second)).not.toBe(id);
 
     const granted = await expectOk(
-      withPass(["approve", idIn(second), "--scope", "session", "--minutes", "15"])
+      withPass([
+        "approve",
+        idIn(second),
+        "--scope",
+        "session",
+        "--minutes",
+        "15",
+        "--via",
+        "dashboard",
+      ])
     );
+    expect((await approvals()).map((r) => r.decidedVia)).toEqual(["cli", "dashboard"]);
     const grantId = /grant (grant-[0-9a-f]{8})/.exec(granted.stdout)?.[1] as string;
     expect(decisionOf(await hook(bash(PUSH)))).toBeNull();
     expect(decisionOf(await hook(bash(PUSH)))).toBeNull();
@@ -381,6 +391,10 @@ describe("a story with the built CLI", () => {
     expect(noKey.code).toBe(1);
     expect(noKey.stderr).toContain("needs an approver key");
     expect((await gate(["mode", "push-merge-mian", "enforce"])).stderr).toContain("Unknown class");
+    const project = await gate(["mode", "push-merge-main", "enforce", "--project", PROJECT]);
+    expect(project.code).toBe(1);
+    expect(project.stderr).toContain("needs an approver key");
+    expect(existsSync(join(PROJECT, ".awp", "gate.json"))).toBe(false);
     await expectOk(withPass(["key", "init"]));
     const bad = await gate(
       ["mode", "push-merge-main", "enforce", "--passphrase-stdin"],
@@ -392,9 +406,9 @@ describe("a story with the built CLI", () => {
       (JSON.parse(shown.stdout) as { classes: { mode: string }[] }).classes.map((c) => c.mode)
     ).toEqual(["shadow", "shadow", "shadow", "shadow"]);
     await expectOk(gate(["mode", "cloud-prod/terraform", "enforce", "--project", PROJECT]));
-    const project = await expectOk(gate(["mode", "--project", PROJECT]));
-    expect(project.stdout).toMatch(/cloud-prod\s+shadow .*\(terraform: enforce\)/);
-    expect(project.stdout).toMatch(/gate-tamper\s+enforce\s+on error: deny/);
+    const own = await expectOk(gate(["mode", "--project", PROJECT]));
+    expect(own.stdout).toMatch(/cloud-prod\s+shadow .*\(terraform: enforce\)/);
+    expect(own.stdout).toMatch(/gate-tamper\s+enforce\s+on error: deny/);
   });
 
   it("stops every risky call when the policy was edited behind the approver's back", async () => {

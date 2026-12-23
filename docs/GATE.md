@@ -215,7 +215,10 @@ A session or repo grant is tied to the kind as well as the class and target, so 
 
 Requests are ordinary approval records in the fleet workspace (`.awp/store/approvals.json`), so the dashboard's approvals page shows them when it is pointed at the fleet workspace. Each record has, in `toolArgs`: `class`, `kind`, `effect`, `target`, the redacted `summary`, `repo`, `repoId`, `projectDir`, `gitBranch`, `session`, `digest`, `policyRule`, `policyReason`, the policy id and hash, and `parts` when the call has several. A decision records who decided and through which channel (`decidedVia`). Only the request's designated approver or escalation path decides; the requesting session never does.
 
-**A decision made in the dashboard today carries no signature, and the gate ignores it.** `awp gate approvals` shows such a record as `NOT SIGNED`. For the dashboard to approve, its server has to call `decideGateApproval(fleetDir, approvalId, { status, scope, minutes, passphrase, decidedVia: "dashboard" })` (in `packages/awp-cli/src/lib/gate-enforce.ts`) with the passphrase the person typed into the page, over a connection that is local or encrypted. It must not store the passphrase. Denying needs no passphrase.
+**A decision made in the dashboard today carries no signature, and the gate ignores it.** `awp gate approvals` shows such a record as `NOT SIGNED`. A program that approves for a person, such as the dashboard's server, has two ways to make a decision the gate accepts. Both take the passphrase the person typed, must receive it over a local or encrypted connection, and must not store it:
+
+- Run `awp gate approve <id> [--scope session|repo --minutes N] --via dashboard --passphrase-stdin` with the passphrase on stdin. Exit code 0 means approved; otherwise 1 with the reason on stderr (`Wrong passphrase.`, not pending any more, not the trusted key). `awp gate deny <id> --via dashboard` needs no passphrase. `awp gate approvals --json` lists the records with the state of each signature.
+- Call `decideGateApproval(fleetDir, approvalId, { status, scope, minutes, passphrase, decidedVia: "dashboard" })` in `packages/awp-cli/src/lib/gate-enforce.ts`, which is what the command does. The CLI package has no import path for it yet.
 
 ### Notification
 

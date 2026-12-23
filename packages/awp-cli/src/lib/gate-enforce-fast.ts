@@ -403,10 +403,12 @@ export function cleanCall(call: GateCall): GateCall {
  * its signature and the project's gate file, and classifies the call. Never
  * throws.
  *
- * Without an approver key nothing can be enforced, whatever the policy file
- * holds. With a key, a policy that is missing, damaged or does not match its
- * signature stops every risky call: letting them through would make damaging
- * the policy file the way past the gate.
+ * With an approver key, a policy that is missing, damaged or does not match
+ * its signature stops every risky call: letting them through would make
+ * damaging the policy file the way past the gate. Without any key a policy
+ * that cannot be read means the gate was never switched on: shadow, as before.
+ * A readable policy that enforces is followed with or without a key, so
+ * deleting the key files does not switch the gate off.
  */
 export function triageGateCall(
   fleet: string,

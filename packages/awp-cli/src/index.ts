@@ -918,6 +918,7 @@ gate
   .option("--minutes <n>", "Length of a session or repo grant, at most 1440")
   .option("--note <text>", "Note stored with the decision")
   .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
+  .option("--via <channel>", "Channel recorded with the decision, for a program that calls this", "cli")
   .action(gateApproveCommand);
 
 gate
@@ -925,6 +926,7 @@ gate
   .description("Deny a waiting request")
   .argument("<id>", "Approval id")
   .option("--reason <text>", "Reason stored with the decision")
+  .option("--via <channel>", "Channel recorded with the decision, for a program that calls this", "cli")
   .action(gateDenyCommand);
 
 gate

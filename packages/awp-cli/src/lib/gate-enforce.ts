@@ -1347,6 +1347,10 @@ export async function setProjectMode(
   checkModeKey(key);
   if (key.split("/")[0] === GATE_TAMPER_CLASS)
     throw new Error(`${GATE_TAMPER_CLASS} has no mode of its own.`);
+  if (mode === "enforce" && !existsSync(approvalPaths(fleet).key))
+    throw new ApproverKeyError(
+      'Enforcing needs an approver key: without one nobody could approve. Run "awp gate key init" first.'
+    );
   const file = projectGateFile(resolve(projectDir));
   let current: { modes?: Record<string, GateMode> } = {};
   if (existsSync(file)) {
