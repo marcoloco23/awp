@@ -875,6 +875,55 @@ describe("PolicyEngine", () => {
       expect(results.filter((r) => r.outcome === "require_approval")).toHaveLength(1);
     });
 
+    it("charges, records and re-requests nothing extra for calls that lose the race for an approval", async () => {
+      await store.orgs.upsert({
+        slug: "treasury",
+        frontmatter: makeOrg("treasury", {
+          humanOwner: "user:cfo",
+          budget: { currency: "USD", allocation: { toolCalls: 10 }, consumption: {} },
+        }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "treasurer", { orgId: "org:treasury" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:cfo" });
+      const eventsBefore = (await store.events.list()).length;
+
+      const results = await Promise.all(
+        Array.from({ length: 3 }, () => engine.authorizeToolCall({ ...call, approvalId }))
+      );
+      expect(results.filter((r) => r.allowed)).toHaveLength(1);
+      const losers = results.filter((r) => !r.allowed);
+      expect(losers.map((r) => r.outcome)).toEqual(["require_approval", "require_approval"]);
+
+      // Only the call that runs is charged
+      const org = await store.orgs.get("treasury");
+      expect(org?.frontmatter.budget?.consumption.toolCalls).toBe(1);
+
+      // The losers wait on one new request, not one each
+      const pending = await store.approvals.list({ status: "pending" });
+      expect(pending).toHaveLength(1);
+      expect(losers.map((r) => r.approval?.id)).toEqual([pending[0].id, pending[0].id]);
+
+      // Only the call that runs is recorded as allowed by the approval check
+      const newEvents = (await store.events.list()).slice(eventsBefore);
+      const approvalAllows = newEvents.filter(
+        (e) =>
+          e.type === "policy_decision" &&
+          e.payload.rule === "capability_approval" &&
+          e.payload.allowed === true
+      );
+      expect(approvalAllows).toHaveLength(1);
+    });
+
     it("keeps the approval when its consumption event cannot be written", async () => {
       const did = await seedAgent(store, "treasurer");
       const engine = new PolicyEngine({

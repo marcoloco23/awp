@@ -481,6 +481,13 @@ export class PolicyEngine {
   // Internal Decision & Quarantine Helpers
   // ───────────────────────────────────────────────────────────────────────────
 
+  /** An allow decision that is returned but not recorded yet (see `authorizeToolCall`). */
+  private async unrecordedDecision(
+    params: Omit<PolicyDecision, "mode" | "advisoryOverride" | "eventSeq">
+  ): Promise<PolicyDecision> {
+    return { ...params, mode: this.mode, advisoryOverride: false };
+  }
+
   private async emitDecision(
     params: Omit<PolicyDecision, "mode" | "advisoryOverride" | "eventSeq"> & {
       violatedOutcome?: Exclude<PolicyDecisionOutcome, "allow">;
@@ -1818,9 +1825,12 @@ export class PolicyEngine {
       );
     }
 
+    // authorizeToolCall records the allow decision itself, once the call has passed every check
+    const allow = consume ? this.emitDecision.bind(this) : this.unrecordedDecision.bind(this);
+
     // No HitL gate triggered -> allow immediately
     if (reasons.length === 0) {
-      return this.emitDecision({
+      return allow({
         allowed: true,
         outcome: "allow",
         rule: "capability_approval",
@@ -1892,7 +1902,7 @@ export class PolicyEngine {
             ? await this.consumeApproval(existing, request.actorDid)
             : existing;
         if (consumed) {
-          return this.emitDecision({
+          return allow({
             allowed: true,
             outcome: "allow",
             rule: "capability_approval",
@@ -1966,26 +1976,53 @@ export class PolicyEngine {
       ...(expiresAt ? { expiresAt } : {}),
     };
 
-    if (this.mode === "enforced") {
-      await this.store.approvals.create(approval);
-    }
+    // One pending request per call: the same call made again while a request for it is
+    // open (calls that lost the race for an approval, an agent retrying) waits on that one.
+    // Looked up and created in one transaction, so concurrent calls open one request.
+    const open = await this.store.withTransaction(async (tx) => {
+      if (this.mode === "enforced") {
+        const pending = await tx.approvals.list({ status: "pending", actorDid: request.actorDid });
+        const match = pending.find(
+          (a) =>
+            a.toolName === request.toolName &&
+            canonicalJson(a.toolArgs) === canonicalRequestedArgs &&
+            (a.expiresAt === undefined || new Date(a.expiresAt).getTime() > now.getTime())
+        );
+        if (match) return match;
+        await tx.approvals.create(approval);
+      }
 
-    await this.store.events.append({
-      type: "APPROVAL_REQUESTED",
-      actorDid: request.actorDid,
-      timestamp: now.toISOString(),
-      payload: {
-        approvalId: approval.id,
-        toolName: approval.toolName,
-        capability: approval.capability,
-        irreversible: approval.irreversible,
-        approver: approval.approver,
-        escalationPath: approval.escalationPath,
-        reason: approval.reason,
-        mode: this.mode,
-        advisory: this.mode === "advisory",
-      },
+      await tx.events.append({
+        type: "APPROVAL_REQUESTED",
+        actorDid: request.actorDid,
+        timestamp: now.toISOString(),
+        payload: {
+          approvalId: approval.id,
+          toolName: approval.toolName,
+          capability: approval.capability,
+          irreversible: approval.irreversible,
+          approver: approval.approver,
+          escalationPath: approval.escalationPath,
+          reason: approval.reason,
+          mode: this.mode,
+          advisory: this.mode === "advisory",
+        },
+      });
+      return null;
     });
+
+    if (open) {
+      return this.emitDecision({
+        allowed: false,
+        outcome: "require_approval",
+        rule: "capability_approval",
+        reason: `Approval "${open.id}" is still pending decision from ${open.approver}`,
+        actorDid: request.actorDid,
+        orgId,
+        approval: open,
+        escalationPath: steps,
+      });
+    }
 
     return this.emitDecision({
       allowed: false,
@@ -2175,14 +2212,45 @@ export class PolicyEngine {
     }
 
     const approved = approvalCheck.approval;
+    let approval = approved;
     if (this.mode === "enforced" && approved?.status === "approved") {
       const consumed = await this.consumeApproval(approved, request.actorDid);
-      // A concurrent identical call consumed it first: this one needs a new request.
-      if (!consumed) return this.checkActionApproval(approvalRequest, true);
-      if (decision === approvalCheck) decision.approval = consumed;
+      if (!consumed) {
+        // A concurrent identical call consumed it first: this call does not run, so
+        // it is not charged, and it waits for a new request.
+        if (decision !== approvalCheck && orgSlug) {
+          await this.refundToolCall(request.actorDid, orgSlug, approved.id);
+        }
+        return this.checkActionApproval(approvalRequest, true);
+      }
+      approval = consumed;
     }
 
-    return decision;
+    // An allow of the approval check is recorded only now that the call runs
+    let recorded = approvalCheck;
+    if (approvalCheck.eventSeq === undefined) {
+      const { mode: _mode, advisoryOverride: _override, ...params } = approvalCheck;
+      recorded = await this.emitDecision({ ...params, approval });
+    } else if (approval !== approved) {
+      recorded.approval = approval;
+    }
+    return decision === approvalCheck ? recorded : decision;
+  }
+
+  /** Give back the `toolCalls: 1` debit of a call that was refused after it was charged. */
+  private async refundToolCall(actorDid: string, orgSlug: string, approvalId: string): Promise<void> {
+    const delta = { toolCalls: -1 };
+    await this.store.orgs.debitBudget(stripOrgPrefix(orgSlug), delta, { enforce: false });
+    await this.store.events.append({
+      type: "BUDGET_REFUNDED",
+      actorDid,
+      timestamp: this.now().toISOString(),
+      payload: {
+        orgSlug: stripOrgPrefix(orgSlug),
+        delta,
+        reason: `approval ${approvalId} was consumed by a concurrent call`,
+      },
+    });
   }
 
   // ───────────────────────────────────────────────────────────────────────────
