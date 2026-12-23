@@ -280,6 +280,23 @@ describe("events logged in a store session on a Markdown workspace", () => {
     });
   });
 
+  it("are not written, and nothing else is, when the session reads a log that grew while it was open", async () => {
+    await appendWorkspaceEvents(root, [event(1), event(2)]);
+    await expect(
+      session(async (store) => {
+        await store.approvals.create(approval);
+        await store.events.append(event(3));
+        // A writer that did not wait for the workspace lock (this session holds it)
+        await appendWorkspaceEvents(root, [event(9)]);
+        await store.events.list();
+      }, ["approvals", "events"])
+    ).rejects.toThrow(MarkdownConflictError);
+    expect(numbers(await logOnDisk())).toEqual([1, 2, 9]);
+    await expect(readFile(join(root, ".awp", "store", "approvals.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
   it("complete a whole last event that lacks its line end", async () => {
     await appendWorkspaceEvents(root, [event(1)]);
     await writeFile(logPath(), (await readFile(logPath(), "utf-8")).trimEnd());
