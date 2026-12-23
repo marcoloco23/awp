@@ -204,3 +204,82 @@ it("keeps the compact fields the report needs", async () => {
   expect(a.target).toBe("");
   expect(b).toMatchObject({ project: "app", ck: "push-merge-main/git-push-main", ce: "push-merge-main/write", moreParts: 3, approver: "user:owner", policyHash: "abc" });
 });
+
+/** Rewrite one event of the log in place, keeping the file's inode */
+function editInPlace(seq: number, edit: (line: string) => string) {
+  const lines = readFileSync(file, "utf-8").split("\n");
+  const at = lines.findIndex((l) => l.includes(`"seq":${seq},`));
+  lines[at] = edit(lines[at]);
+  writeFileSync(file, lines.join("\n"));
+}
+/** Same length: one character of the summary swapped */
+const sameLength = (line: string) => line.replace('"summary":"git push origin main"', '"summary":"git push origin mAin"');
+
+it("finds an edit in place that keeps the file's length", async () => {
+  await append(30);
+  const reader = new GateLedgerReader(fleet);
+  expect((await fresh(reader)).chain.valid).toBe(true);
+  const size = statSync(file).size;
+  editInPlace(11, sameLength);
+  expect(statSync(file).size).toBe(size);
+  const info = await fresh(reader);
+  const store = verifyEventChain(parsedLog());
+  expect(store).toMatchObject({ valid: false, firstBrokenSeq: 11 });
+  expect(info.chain).toMatchObject({ valid: false, firstBrokenSeq: 11, reason: store.reason });
+  expect(reader.observations.find((o) => o.seq === 11)?.summary).toBe("git push origin mAin");
+});
+
+it("names the right event after an edit in place that changes the file's length", async () => {
+  await append(30);
+  const reader = new GateLedgerReader(fleet);
+  await fresh(reader);
+  editInPlace(11, (l) => l.replace('"target":"origin/main"', '"target":"origin/main-but-longer"'));
+  const info = await fresh(reader);
+  expect(info.damaged).toBeNull();
+  expect(info.chain).toMatchObject({ valid: false, firstBrokenSeq: 11 });
+  expect(info.observations).toBe(30);
+});
+
+it("clears a damaged state once the line is restored", async () => {
+  await append(30);
+  const original = readFileSync(file, "utf-8");
+  const reader = new GateLedgerReader(fleet);
+  await fresh(reader);
+  editInPlace(11, (l) => "x".repeat(l.length));
+  let info = await fresh(reader);
+  expect(info.damaged?.line).toBe(11);
+  writeFileSync(file, original);
+  info = await fresh(reader);
+  expect(info.damaged).toBeNull();
+  expect(info.chain).toMatchObject({ valid: true, lastSeq: 30 });
+  expect(info.observations).toBe(30);
+});
+
+it("finds an edit before the last bytes it remembers with a full verification, and says up to where and when it verified", async () => {
+  // Long enough that the edit lies far before what the reader fingerprints
+  await append(400);
+  const reader = new GateLedgerReader(fleet);
+  let info = await fresh(reader);
+  expect(info.chain).toMatchObject({ valid: true, lastSeq: 400, fullSeq: 400 });
+  expect(Date.parse(info.chain.fullAt ?? "")).toBeGreaterThan(Date.now() - 60_000);
+  editInPlace(11, sameLength);
+  await append(2);
+  info = await fresh(reader);
+  // Appended events are checked as they come; the edit is not seen yet, and nothing claims it was
+  expect(info.chain).toMatchObject({ valid: true, lastSeq: 402, fullSeq: 400 });
+  reader.requestFullVerify();
+  await reader.whenVerified();
+  info = await fresh(reader);
+  expect(info.chain).toMatchObject({ valid: false, firstBrokenSeq: 11, fullSeq: 10 });
+});
+
+it("verifies the whole log again when the last full verification is older than the interval", async () => {
+  await append(5);
+  const reader = new GateLedgerReader(fleet);
+  const first = (await fresh(reader)).chain.fullAt;
+  expect(reader.fullVerifyDue(60_000)).toBe(false);
+  expect(reader.fullVerifyDue(0)).toBe(true);
+  reader.requestFullVerify();
+  await reader.whenVerified();
+  expect(Date.parse(reader.info.chain.fullAt ?? "")).toBeGreaterThanOrEqual(Date.parse(first ?? ""));
+});

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleDashed, Link2, RefreshCw, ShieldAlert } from "lucide-react";
 import { filtersQuery } from "@/lib/gate/filters";
 import type { GateOverviewData } from "@/lib/gate/service";
@@ -8,7 +9,7 @@ import type { GateLedgerInfo } from "@/lib/gate/types";
 import { ActivityChart, AskTrend } from "./ActivityChart";
 import { RangePicker } from "./Controls";
 import { useGateFeed, useGateParams } from "./hooks";
-import { ErrorNote, fmtAge, fmtBytes, fmtNum, fmtTime, Panel, Stat, VerdictBadge, WarningNote } from "./ui";
+import { buttonClass, ErrorNote, fmtAge, fmtBytes, fmtNum, Panel, Stat, Time, VerdictBadge, WarningNote } from "./ui";
 
 export function LiveStatus({ loading, error, updatedAt }: { loading: boolean; error: string | null; updatedAt: number | null }) {
   return (
@@ -119,24 +120,78 @@ function Health({ data }: { data: GateOverviewData }) {
 
 export function Integrity({ ledger, now }: { ledger: GateLedgerInfo; now: string }) {
   const chain = ledger.chain;
+  const [asked, setAsked] = useState<string | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
+  const fullSeq = chain.fullSeq ?? 0;
+  // A verification asked for here runs until the server reports one that ended after the ask
+  const running = chain.fullPending === true || (asked !== null && (chain.fullAt ?? "") < asked && !chain.pending && chain.valid);
+  const verifiedAt = chain.fullAt ? (
+    <>
+      {" "}
+      at <Time at={chain.fullAt} />
+    </>
+  ) : null;
   const state = ledger.damaged
-    ? { icon: AlertTriangle, tone: "text-[var(--danger)]", text: "Damaged" }
+    ? { icon: AlertTriangle, tone: "text-[var(--danger)]", text: <>Damaged</> }
     : !chain.valid
-      ? { icon: AlertTriangle, tone: "text-[var(--danger)]", text: "Chain broken" }
+      ? {
+          icon: AlertTriangle,
+          tone: "text-[var(--danger)]",
+          text: (
+            <>
+              Chain broken at seq {fmtNum(chain.firstBrokenSeq)}
+              {fullSeq > 0 && <span className="text-sm font-normal"> · verified up to seq {fmtNum(fullSeq)}{verifiedAt}</span>}
+            </>
+          ),
+        }
       : chain.pending
-        ? { icon: CircleDashed, tone: "text-[var(--text-secondary)]", text: `Verifying… ${Math.floor((chain.progress ?? 0) * 100)} %` }
-        : { icon: Link2, tone: "text-[var(--success)]", text: "Chain verified" };
+        ? { icon: CircleDashed, tone: "text-[var(--text-secondary)]", text: <>Verifying… {Math.floor((chain.progress ?? 0) * 100)} %</> }
+        : chain.fullAt
+          ? { icon: Link2, tone: "text-[var(--success)]", text: <>Verified up to seq {fmtNum(fullSeq)}{verifiedAt}</> }
+          : { icon: CircleDashed, tone: "text-[var(--text-secondary)]", text: <>Not verified yet</> };
   const Icon = state.icon;
+  async function verifyNow() {
+    setAskError(null);
+    setAsked(new Date().toISOString());
+    try {
+      const res = await fetch("/api/gate/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error || `HTTP ${res.status}`);
+    } catch (err) {
+      setAsked(null);
+      setAskError(err instanceof Error ? err.message : String(err));
+    }
+  }
   return (
-    <Panel id="ledger" title="Ledger integrity" description="The fleet workspace's hash-chained event log, checked with the store's event hash.">
-      <div className={`flex items-center gap-2 text-lg font-semibold ${state.tone}`} role="status">
-        <Icon size={18} aria-hidden /> {state.text}
+    <Panel
+      id="ledger"
+      title="Ledger integrity"
+      description="The fleet workspace's hash-chained event log, checked with the store's event hash."
+      actions={
+        <button type="button" className={buttonClass} onClick={verifyNow} disabled={running}>
+          <RefreshCw size={13} aria-hidden className={running ? "animate-spin" : undefined} />
+          {running ? "Verifying…" : "Verify now"}
+        </button>
+      }
+    >
+      <div className={`flex flex-wrap items-baseline gap-x-2 text-lg font-semibold ${state.tone}`} role="status" aria-label="Chain state">
+        <Icon size={18} aria-hidden className="self-center" /> {state.text}
       </div>
+      {chain.valid && !chain.pending && chain.fullAt && chain.lastSeq > fullSeq && (
+        <p className="text-xs text-[var(--text-secondary)]">
+          Events {fmtNum(fullSeq + 1)} to {fmtNum(chain.lastSeq)} were checked as they were appended. The whole chain is
+          verified again every 5 minutes while this page is open, or now with Verify now.
+        </p>
+      )}
+      {askError && <ErrorNote>Cannot start a verification: {askError}</ErrorNote>}
       <div className="grid grid-cols-2 gap-2">
         <Stat label="Events" value={fmtNum(ledger.events)} detail={`${fmtNum(ledger.observations)} observations`} />
         <Stat label="Log size" value={fmtBytes(ledger.size)} />
-        <Stat label="Verified" value={fmtNum(chain.checkedCount)} detail={chain.lastSeq ? `up to seq ${chain.lastSeq}` : undefined} />
-        <Stat label="Last event" value={<span className="text-sm">{fmtTime(ledger.lastEventAt)}</span>} detail={fmtAge(ledger.lastEventAt, now)} />
+        <Stat label="Checked" value={fmtNum(chain.checkedCount)} detail={chain.lastSeq ? `seq 1 to ${fmtNum(chain.lastSeq)}` : undefined} />
+        <Stat label="Last event" value={<span className="text-sm"><Time at={ledger.lastEventAt} /></span>} detail={fmtAge(ledger.lastEventAt, now)} />
       </div>
       {ledger.damaged && <ErrorNote>{ledger.damaged.message}</ErrorNote>}
       {!chain.valid && (
@@ -238,8 +293,8 @@ export function GateOverview({ initial }: { initial: GateOverviewData }) {
         <Integrity ledger={data.ledger} now={data.now} />
       </div>
       <p className="text-xs text-[var(--text-secondary)]">
-        Policy {data.policy.id ?? "—"} ({data.policy.hash ?? "—"}) · period {fmtTime(data.range.since)} to{" "}
-        {fmtTime(data.range.until)} · {fmtNum(r?.otherCalls.total ?? 0)} other tool calls counted, not recorded. This page
+        Policy {data.policy.id ?? "—"} ({data.policy.hash ?? "—"}) · period <Time at={data.range.since} /> to{" "}
+        <Time at={data.range.until} /> · {fmtNum(r?.otherCalls.total ?? 0)} other tool calls counted, not recorded. This page
         reads local files only and sends nothing anywhere.
       </p>
     </div>

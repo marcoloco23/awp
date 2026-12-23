@@ -4,15 +4,22 @@
  *
  * The log is append-only, so the reader remembers how far it has read and on
  * the next refresh reads only what was appended. It reads the whole file again
- * when the file was replaced (another inode), got shorter, or its first line
- * changed. It verifies the hash chain as it reads, with the store's event hash,
+ * when the file was replaced (another inode), got shorter, changed without
+ * growing, its first line or the last 64 KB it read changed, or it was damaged.
+ * It verifies the hash chain behind the reading, with the store's event hash,
  * and keeps the `GATE_SHADOW_OBSERVED` events in a compact form.
+ *
+ * An edit in place further back than those 64 KB that keeps the length is only
+ * found by verifying the whole log again: `requestFullVerify`, which
+ * `loadLedger` runs every few minutes. The chain reports how far and when the
+ * last verification from the first event got (`fullSeq`, `fullAt`).
  *
  * Line handling follows `readObservations` of the CLI: a last line that is cut
  * off is skipped and reported (`tornLastLine`); any other line that is not an
  * event marks the log as damaged, and the figures are withheld.
  */
 
+import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { computeEventHash, GENESIS_HASH, type EventRecord } from "@agent-workspace/store";
@@ -29,6 +36,10 @@ const CHUNK = 4 * 1024 * 1024;
  */
 const VERIFY_CHUNK = 256 * 1024;
 const FIRST_LINE_MAX = 64 * 1024;
+/** Bytes before the read position whose hash must still match for an incremental read */
+const TAIL_WINDOW = 64 * 1024;
+/** How often `loadLedger` verifies the whole chain again */
+export const FULL_VERIFY_MS = 5 * 60 * 1000;
 
 /** Path of the event log of a workspace */
 export function eventLogPath(fleet: string): string {
@@ -70,6 +81,17 @@ export class GateLedgerReader {
   private verifyOffset = 0;
   private verifyGen = 0;
   private verifying: Promise<void> | null = null;
+  /** Hash of the bytes in [tailFrom, offset) when they were read */
+  private tailFrom = 0;
+  private tailHash: string | null = null;
+  /** The next refresh reads the whole file again */
+  private forceFull = false;
+  /** The verification running now started at the first event */
+  private fromStart = true;
+  /** How far the last verification from the first event got, and when it ended */
+  private fullSeq = 0;
+  private fullAt: string | null = null;
+  private fullPass: Promise<void> | null = null;
   /** Oldest first, in the order of the log */
   observations: GateObs[] = [];
 
@@ -91,6 +113,9 @@ export class GateLedgerReader {
         ...chain,
         pending,
         progress: this.offset === 0 ? 1 : Math.min(1, this.verifyOffset / this.offset),
+        fullSeq: this.fullSeq,
+        fullAt: this.fullAt,
+        fullPending: this.fullPass !== null,
       },
       tornLastLine: this.torn,
       damaged: this.damaged,
@@ -111,6 +136,10 @@ export class GateLedgerReader {
     this.chain = freshChain();
     this.torn = false;
     this.damaged = null;
+    this.tailFrom = 0;
+    this.tailHash = null;
+    this.forceFull = false;
+    this.fromStart = true;
     this.strings = new Map();
     this.callIds = new Map();
     this.nextCall = 0;
@@ -145,23 +174,32 @@ export class GateLedgerReader {
       return;
     }
     this.exists = true;
-    if (info.ino === this.ino && info.size === this.size && info.mtimeMs === this.mtimeMs) {
+    const unchanged = info.ino === this.ino && info.size === this.size && info.mtimeMs === this.mtimeMs;
+    if (unchanged && !this.forceFull) {
       this.lastRead = { mode: "none", bytes: 0, ms: performance.now() - started };
       return;
     }
     const handle = await open(this.file, "r");
     try {
-      let full = info.ino !== this.ino || info.size < this.offset;
-      if (!full && this.firstLine !== null) {
-        full = (await readFirstLine(handle)) !== this.firstLine;
-      }
+      let full =
+        this.forceFull ||
+        info.ino !== this.ino ||
+        info.size < this.offset ||
+        // Written to without growing: an edit in place
+        info.size === this.size ||
+        // A damaged log is read again whole, so a restored line clears it
+        this.damaged !== null;
+      if (!full && this.firstLine !== null) full = (await readFirstLine(handle)) !== this.firstLine;
+      if (!full && this.tailHash !== null) full = (await hashRange(handle, this.tailFrom, this.offset)) !== this.tailHash;
       if (full) this.reset();
       const from = this.offset;
-      if (!this.damaged) await this.readFrom(handle, info.size);
+      await this.readFrom(handle, info.size);
       this.ino = info.ino;
       this.size = info.size;
       this.mtimeMs = info.mtimeMs;
       if (this.firstLine === null && this.offset > 0) this.firstLine = await readFirstLine(handle);
+      this.tailFrom = Math.max(0, this.offset - TAIL_WINDOW);
+      this.tailHash = await hashRange(handle, this.tailFrom, this.offset);
       this.lastRead = {
         mode: full ? "full" : "incremental",
         bytes: info.size - from,
@@ -174,15 +212,21 @@ export class GateLedgerReader {
     this.startVerify();
   }
 
-  /** Resolves once the chain is verified up to what has been read */
+  /** Resolves once the chain is verified up to what has been read, and a full verification asked for has ended */
   async whenVerified(): Promise<void> {
-    while (this.verifying) await this.verifying;
+    while (this.verifying || this.fullPass) await (this.verifying ?? this.fullPass);
   }
 
   private startVerify(): void {
-    if (this.verifying || !this.chain.valid || this.verifyOffset >= this.offset) return;
+    if (this.verifying) return;
+    if (!this.chain.valid || this.verifyOffset >= this.offset) {
+      this.endFromStart();
+      return;
+    }
     const gen = this.verifyGen;
-    this.verifying = this.verifyLoop(gen)
+    this.verifying = this.scan(gen, this.verifyOffset, () => this.offset, this.chain, (at) => {
+      this.verifyOffset = at;
+    })
       .catch(() => undefined)
       .finally(() => {
         this.verifying = null;
@@ -191,46 +235,83 @@ export class GateLedgerReader {
       });
   }
 
-  /** Verify the lines between `verifyOffset` and `offset`, one chunk at a time, yielding in between */
-  private async verifyLoop(gen: number): Promise<void> {
+  /** A verification that began at the first event has caught up, or found the break */
+  private endFromStart(): void {
+    if (!this.fromStart) return;
+    this.fromStart = false;
+    this.fullSeq = this.chain.lastSeq;
+    this.fullAt = new Date().toISOString();
+    this.version++;
+  }
+
+  /** True when no verification runs and the last one from the first event is older than `intervalMs` */
+  fullVerifyDue(intervalMs: number): boolean {
+    if (this.verifying || this.fullPass || !this.exists) return false;
+    return this.fullAt === null || Date.now() - Date.parse(this.fullAt) >= intervalMs;
+  }
+
+  /**
+   * Verify the whole chain again, from the first event, in the background. If
+   * it breaks (or the chain read so far was broken), the next refresh reads
+   * the whole file again and reports where.
+   */
+  requestFullVerify(): void {
+    if (this.fullPass || !this.exists) return;
+    const gen = this.verifyGen;
+    const end = this.offset;
+    const chain = freshChain();
+    this.fullPass = this.scan(gen, 0, () => end, chain)
+      .then(() => {
+        if (gen !== this.verifyGen) return;
+        if (chain.valid && this.chain.valid) {
+          this.fullSeq = chain.lastSeq;
+          this.fullAt = new Date().toISOString();
+        } else this.forceFull = true;
+        this.version++;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.fullPass = null;
+      });
+  }
+
+  /** Verify the lines from `from` up to `endAt()` into `chain`, one chunk at a time, yielding in between */
+  private async scan(
+    gen: number,
+    from: number,
+    endAt: () => number,
+    chain: GateChain & { lastHash: string },
+    progress?: (at: number) => void
+  ): Promise<void> {
     const handle = await open(this.file, "r");
     try {
       const buffer = Buffer.alloc(VERIFY_CHUNK);
       let carry: Buffer = Buffer.alloc(0);
-      let position = this.verifyOffset;
-      while (gen === this.verifyGen && this.chain.valid && position < this.offset) {
-        const end = this.offset;
+      let position = from;
+      while (gen === this.verifyGen && chain.valid && position < endAt()) {
+        const end = endAt();
         const { bytesRead } = await handle.read(buffer, 0, Math.min(VERIFY_CHUNK, end - position), position);
         if (bytesRead === 0) break;
         position += bytesRead;
         const data = carry.length > 0 ? Buffer.concat([carry, buffer.subarray(0, bytesRead)]) : buffer.subarray(0, bytesRead);
         let start = 0;
         for (let nl = data.indexOf(0x0a, start); nl !== -1; nl = data.indexOf(0x0a, start)) {
-          this.verifyText(data.toString("utf-8", start, nl));
+          verifyText(chain, data.toString("utf-8", start, nl));
           start = nl + 1;
         }
         carry = Buffer.from(data.subarray(start));
         // What was read up to `offset` is whole lines; a rest without a line end is the last event
         if (position >= end && carry.length > 0) {
-          this.verifyText(carry.toString("utf-8"));
+          verifyText(chain, carry.toString("utf-8"));
           carry = Buffer.alloc(0);
         }
         if (gen !== this.verifyGen) return;
-        this.verifyOffset = position - carry.length;
+        progress?.(position - carry.length);
         // A timer, not setImmediate: requests in flight get their I/O and work done first
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
     } finally {
       await handle.close();
-    }
-  }
-
-  private verifyText(text: string): void {
-    if (text.trim() === "") return;
-    try {
-      this.verify(JSON.parse(text) as EventRecord);
-    } catch {
-      // Not an event: the reader has reported the line as damaged or cut off
     }
   }
 
@@ -303,32 +384,6 @@ export class GateLedgerReader {
     return true;
   }
 
-  /** The checks of the store's `verifyEventChain`, one event at a time */
-  private verify(event: EventRecord): void {
-    const chain = this.chain;
-    if (!chain.valid) return;
-    const expectedSeq = chain.lastSeq + 1;
-    let reason: string | undefined;
-    if (event.seq !== expectedSeq)
-      reason = `Sequence gap or out-of-order event: expected seq ${expectedSeq}, got ${event.seq}`;
-    else if (event.prevHash !== chain.lastHash)
-      reason = `Broken prevHash link at seq ${event.seq}: expected ${chain.lastHash}, got ${event.prevHash}`;
-    else {
-      const recomputed = computeEventHash(event);
-      if (event.eventHash !== recomputed)
-        reason = `Hash mismatch (tampered record) at seq ${event.seq}: expected ${recomputed}, got ${event.eventHash}`;
-    }
-    if (reason) {
-      chain.valid = false;
-      chain.firstBrokenSeq = event.seq;
-      chain.reason = reason;
-      return;
-    }
-    chain.lastSeq = event.seq;
-    chain.lastHash = event.eventHash;
-    chain.checkedCount++;
-  }
-
   private compact(event: EventRecord): GateObs {
     const p = event.payload as Record<string, unknown>;
     const s = (v: string): string => this.intern(v);
@@ -382,6 +437,53 @@ export class GateLedgerReader {
   }
 }
 
+function verifyText(chain: GateChain & { lastHash: string }, text: string): void {
+  if (text.trim() === "") return;
+  let event: EventRecord;
+  try {
+    event = JSON.parse(text) as EventRecord;
+  } catch {
+    // Not an event: the reader has reported the line as damaged or cut off
+    return;
+  }
+  if (event !== null && typeof event === "object") verifyEvent(chain, event);
+}
+
+/** The checks of the store's `verifyEventChain`, one event at a time */
+function verifyEvent(chain: GateChain & { lastHash: string }, event: EventRecord): void {
+  if (!chain.valid) return;
+  const expectedSeq = chain.lastSeq + 1;
+  let reason: string | undefined;
+  if (event.seq !== expectedSeq)
+    reason = `Sequence gap or out-of-order event: expected seq ${expectedSeq}, got ${event.seq}`;
+  else if (event.prevHash !== chain.lastHash)
+    reason = `Broken prevHash link at seq ${event.seq}: expected ${chain.lastHash}, got ${event.prevHash}`;
+  else {
+    const recomputed = computeEventHash(event);
+    if (event.eventHash !== recomputed)
+      reason = `Hash mismatch (tampered record) at seq ${event.seq}: expected ${recomputed}, got ${event.eventHash}`;
+  }
+  if (reason) {
+    chain.valid = false;
+    chain.firstBrokenSeq = event.seq;
+    chain.reason = reason;
+    return;
+  }
+  chain.lastSeq = event.seq;
+  chain.lastHash = event.eventHash;
+  chain.checkedCount++;
+}
+
+async function hashRange(handle: Awaited<ReturnType<typeof open>>, from: number, to: number): Promise<string> {
+  const hash = createHash("sha256");
+  const buffer = Buffer.alloc(Math.max(0, to - from));
+  if (buffer.length > 0) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
+    hash.update(buffer.subarray(0, bytesRead));
+  }
+  return hash.digest("hex");
+}
+
 async function readFirstLine(handle: Awaited<ReturnType<typeof open>>): Promise<string> {
   const buffer = Buffer.alloc(FIRST_LINE_MAX);
   const { bytesRead } = await handle.read(buffer, 0, FIRST_LINE_MAX, 0);
@@ -418,5 +520,6 @@ export async function loadLedger(fleet: string, maxAgeMs = 1000): Promise<GateLe
     });
     await entry.inflight;
   }
+  if (entry.reader.fullVerifyDue(FULL_VERIFY_MS)) entry.reader.requestFullVerify();
   return entry.reader;
 }

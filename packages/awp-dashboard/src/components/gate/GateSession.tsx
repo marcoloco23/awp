@@ -7,7 +7,7 @@ import { ExportLinks } from "./Controls";
 import { ObservationList } from "./GateBreakdowns";
 import { LiveStatus } from "./GateOverview";
 import { useGateFeed, useGateParams } from "./hooks";
-import { ErrorNote, fmtDuration, fmtNum, fmtTime, Panel, Stat } from "./ui";
+import { ErrorNote, fmtDuration, fmtNum, Panel, Stat, Time } from "./ui";
 
 /** One session's observations in the order they were recorded */
 export function GateSession({ initial, classes }: { initial: GateSessionData; classes: string[] }) {
@@ -42,8 +42,8 @@ export function GateSession({ initial, classes }: { initial: GateSessionData; cl
             <Stat label="Risky calls" value={fmtNum(s.calls)} detail={`${fmtNum(s.parts)} parts`} />
             <Stat label="Would ask" value={fmtNum(s.askCalls)} tone={s.askCalls > 0 ? "warning" : "default"} />
             <Stat label="Allowed" value={fmtNum(s.allow)} />
-            <Stat label="Started" value={<span className="text-sm">{fmtTime(s.first)}</span>} />
-            <Stat label="Span" value={<span className="text-sm">{fmtDuration(Date.parse(s.last) - Date.parse(s.first))}</span>} detail={`last ${fmtTime(s.last)}`} />
+            <Stat label="Started" value={<span className="text-sm"><Time at={s.first} /></span>} />
+            <Stat label="Span" value={<span className="text-sm">{fmtDuration(Date.parse(s.last) - Date.parse(s.first))}</span>} detail={<>last <Time at={s.last} /></>} />
           </div>
         )}
       </Panel>

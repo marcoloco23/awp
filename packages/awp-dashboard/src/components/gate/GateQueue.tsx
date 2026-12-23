@@ -5,7 +5,7 @@ import { CheckCircle2, Inbox, Keyboard, XCircle } from "lucide-react";
 import { groupPending, type GateApprovalItem } from "@/lib/gate/queue";
 import { Badge } from "@/components/ui/Badge";
 import { GATE_POLL_MS } from "./hooks";
-import { ErrorNote, fmtAge, fmtTime, Panel } from "./ui";
+import { ErrorNote, fmtAge, fmtTimeUtc, Panel, Time } from "./ui";
 
 export interface GateQueueProps {
   mode: string;
@@ -194,7 +194,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
                           <span className="text-[var(--text-primary)]">
                             Session <span className="font-mono">{item.sessionId?.slice(0, 8) ?? "?"}</span>
                           </span>
-                          <span className="text-[var(--text-secondary)]" title={fmtTime(item.createdAt)}>
+                          <span className="text-[var(--text-secondary)]" title={fmtTimeUtc(item.createdAt)}>
                             waiting {fmtAge(item.createdAt, now).replace(" ago", "")}
                           </span>
                           {item.expired && <Badge variant="muted">expired</Badge>}
@@ -292,7 +292,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
                 {item.decisionNote && <span className="text-[var(--text-secondary)]">“{item.decisionNote}”</span>}
                 <span className="ml-auto text-[var(--text-secondary)]">
                   {item.decisionBy ? `${item.decisionBy}${item.decidedVia ? ` via ${item.decidedVia}` : ""} · ` : ""}
-                  {fmtTime(item.decidedAt ?? item.expiresAt ?? item.createdAt)}
+                  <Time at={item.decidedAt ?? item.expiresAt ?? item.createdAt} />
                 </span>
               </li>
             ))}

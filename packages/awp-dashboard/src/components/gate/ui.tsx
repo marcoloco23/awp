@@ -1,10 +1,10 @@
 /**
- * Small building blocks and formatters of the Gate section. Times are shown in
- * the machine's local time with fixed formats, so the server's first render and
- * the browser's agree.
+ * Small building blocks and formatters of the Gate section. Times are rendered
+ * with `<Time>`: in UTC on the server and while the page hydrates, so both
+ * renders agree whatever their time zones, then in the browser's local time.
  */
 
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { Badge } from "@/components/ui/Badge";
 
 export function Panel({
@@ -96,6 +96,38 @@ export function fmtTime(iso: string | number | null | undefined): string {
   const at = new Date(iso);
   if (Number.isNaN(at.getTime())) return String(iso);
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
+/** `YYYY-MM-DD HH:mm UTC` */
+export function fmtTimeUtc(iso: string | number | null | undefined): string {
+  if (iso === null || iso === undefined || iso === "") return "—";
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return String(iso);
+  return `${at.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+const noSubscription = () => () => undefined;
+
+/** False on the server and during hydration, true once the page runs in the browser */
+export function useHydrated(): boolean {
+  return useSyncExternalStore(
+    noSubscription,
+    () => true,
+    () => false
+  );
+}
+
+/** A time: UTC until the page has hydrated, then the browser's local time */
+export function Time({ at }: { at: string | number | null | undefined }) {
+  const hydrated = useHydrated();
+  if (at === null || at === undefined || at === "") return <>—</>;
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return <>{String(at)}</>;
+  return (
+    <time dateTime={date.toISOString()} title={fmtTimeUtc(at)}>
+      {hydrated ? fmtTime(at) : fmtTimeUtc(at)}
+    </time>
+  );
 }
 
 /** A duration in words: `45 s`, `12 min`, `3.5 h`, `2.1 days` */

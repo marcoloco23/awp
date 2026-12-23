@@ -38,7 +38,16 @@ const ledger: GateLedgerInfo = {
   events: 3000,
   observations: 3000,
   lastEventAt: "2026-12-22T17:43:00.000Z",
-  chain: { valid: true, checkedCount: 3000, lastSeq: 3000, pending: false, progress: 1 },
+  chain: {
+    valid: true,
+    checkedCount: 3000,
+    lastSeq: 3000,
+    pending: false,
+    progress: 1,
+    fullSeq: 3000,
+    fullAt: "2026-12-23T11:58:00.000Z",
+    fullPending: false,
+  },
   tornLastLine: false,
   damaged: null,
   tornFiles: [],
@@ -122,7 +131,7 @@ describe("overview", () => {
     expect(headline.textContent).toMatch(/It would have asked you 145.3 times per day/);
     expect(headline.textContent).toMatch(/1,017 of 2,963 risky tool calls/);
     expect(screen.getByText("installed but not running")).toBeTruthy();
-    expect(screen.getByText("Chain verified")).toBeTruthy();
+    expect(screen.getByRole("status", { name: "Chain state" }).textContent).toMatch(/Verified up to seq 3,000 at/);
     // The chart's numbers as a table
     const table = screen.getByRole("table", { name: "Risky calls per day" });
     expect(within(table).getByText("296")).toBeTruthy();
@@ -153,13 +162,35 @@ describe("overview", () => {
   it("warns when the chain does not verify or a cut-off line was set aside", () => {
     const broken = {
       ...ledger,
-      chain: { ...ledger.chain, valid: false, firstBrokenSeq: 7, reason: "Hash mismatch (tampered record) at seq 7" },
+      chain: { ...ledger.chain, valid: false, firstBrokenSeq: 7, fullSeq: 6, reason: "Hash mismatch (tampered record) at seq 7" },
       tornFiles: ["events.jsonl.torn-2026-12-20"],
     };
     render(<GateOverview initial={overview({}, { ledger: broken })} />);
-    expect(screen.getByText("Chain broken")).toBeTruthy();
+    expect(screen.getByRole("status", { name: "Chain state" }).textContent).toMatch(/Chain broken at seq 7 · verified up to seq 6 at/);
     expect(screen.getByText(/The chain breaks at seq 7/)).toBeTruthy();
     expect(screen.getByText(/events.jsonl.torn-2026-12-20/)).toBeTruthy();
+  });
+
+  it("says up to which seq and when the chain was last verified from its first event, and verifies again on demand", async () => {
+    const chain = { ...ledger.chain, lastSeq: 3002, checkedCount: 3002, fullSeq: 3000, fullAt: "2026-12-23T11:58:00.000Z", fullPending: false };
+    const posts: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        posts.push({ url, init });
+        return Response.json({ chain: { ...chain, fullPending: true } }, { status: 202 });
+      })
+    );
+    render(<GateOverview initial={overview({}, { ledger: { ...ledger, events: 3002, chain } })} />);
+    const status = screen.getByRole("status", { name: "Chain state" });
+    expect(status.textContent).toMatch(/Verified up to seq 3,000 at/);
+    expect(screen.getByText(/Events 3,001 to 3,002 were checked as they were appended/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Verify now" }));
+    });
+    expect(posts[0]).toMatchObject({ url: "/api/gate/verify", init: { method: "POST" } });
+    expect(new Headers(posts[0].init?.headers).get("content-type")).toBe("application/json");
+    expect(screen.getByRole("button", { name: /Verifying/ })).toHaveProperty("disabled", true);
   });
 
   it("follows the log: a newer answer of the server replaces the figures", async () => {

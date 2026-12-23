@@ -9,7 +9,7 @@ import { ExportLinks, FilterBar, RangePicker } from "./Controls";
 import { useGateFeed, useGateParams } from "./hooks";
 import { LiveStatus } from "./GateOverview";
 import { Pager, SortableTable, type Column } from "./SortableTable";
-import { classColor, ErrorNote, fmtDuration, fmtNum, fmtTime, Panel, VerdictBadge } from "./ui";
+import { classColor, ErrorNote, fmtDuration, fmtNum, Panel, Time, VerdictBadge } from "./ui";
 
 const figures: Column<GateBreakdownRow>[] = [
   { key: "parts", label: "Parts", value: (r) => r.parts, numeric: true },
@@ -26,7 +26,7 @@ const figures: Column<GateBreakdownRow>[] = [
   { key: "sessions", label: "Sessions", value: (r) => r.sessions, numeric: true },
 ];
 
-const last: Column<GateBreakdownRow> = { key: "last", label: "Last", value: (r) => r.last, render: (r) => <span className="whitespace-nowrap">{fmtTime(r.last)}</span> };
+const last: Column<GateBreakdownRow> = { key: "last", label: "Last", value: (r) => r.last, render: (r) => <span className="whitespace-nowrap"><Time at={r.last} /></span> };
 
 function ClassDot({ cls, classes }: { cls: string; classes: string[] }) {
   return <span aria-hidden className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: classColor(cls, classes) }} />;
@@ -100,7 +100,7 @@ export function ObservationList({
             ) : (
               rows.map((o) => (
                 <tr key={o.seq} className="border-t border-[var(--border-subtle)] align-top hover:bg-[var(--surface-2)]">
-                  <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums">{fmtTime(o.timestamp)}</td>
+                  <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums"><Time at={o.timestamp} /></td>
                   {showSession && (
                     <td className="px-3 py-1.5 font-mono">
                       <Link href={`/gate/sessions/${encodeURIComponent(o.sessionId)}`} className="text-[var(--accent)] underline" title={o.sessionId}>
@@ -205,7 +205,7 @@ export function GateBreakdowns({ initial }: { initial: GateBreakdownData }) {
     { key: "project", label: "Project", value: (r) => r.cols.project },
     { key: "branch", label: "Branch", value: (r) => r.cols.branch, render: (r) => <span className="font-mono">{r.cols.branch || "—"}</span> },
     ...figures.filter((c) => c.key !== "sessions" && c.key !== "deny"),
-    { key: "first", label: "Started", value: (r) => r.first, render: (r) => <span className="whitespace-nowrap">{fmtTime(r.first)}</span> },
+    { key: "first", label: "Started", value: (r) => r.first, render: (r) => <span className="whitespace-nowrap"><Time at={r.first} /></span> },
     {
       key: "span",
       label: "Span",

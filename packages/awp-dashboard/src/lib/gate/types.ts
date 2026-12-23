@@ -54,6 +54,11 @@ export interface GateChain {
   progress?: number;
   firstBrokenSeq?: number;
   reason?: string;
+  /** How far the last verification from the first event got (its last valid seq), and when it ended */
+  fullSeq?: number;
+  fullAt?: string | null;
+  /** A verification of the whole chain runs now */
+  fullPending?: boolean;
 }
 
 /** What the reader knows about the event log file */
