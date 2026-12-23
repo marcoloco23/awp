@@ -86,7 +86,7 @@ describe("findCriticalPath", () => {
       t("task:p/x"), // isolated
     ]);
     const cp = findCriticalPath(g);
-    expect(cp.length).toBeGreaterThanOrEqual(3);
+    expect(cp).toEqual(["task:p/a", "task:p/b", "task:p/c"]);
   });
 });
 
@@ -145,5 +145,41 @@ describe("slug helpers", () => {
   it("getProjectSlug pulls project prefix", () => {
     expect(getProjectSlug("task:q3-launch/research")).toBe("q3-launch");
     expect(getProjectSlug("not-a-task-id")).toBe("");
+  });
+});
+
+describe("blockedBy resolution", () => {
+  it("resolves a bare slug within the same project", () => {
+    const r = analyzeGraph([
+      t("task:p/a"),
+      t("task:p/b", ["a"]),
+      t("task:p/c", ["b", "task:p/a"]),
+    ]);
+    expect(r.sorted).toEqual(["task:p/a", "task:p/b", "task:p/c"]);
+    expect(r.criticalPath).toEqual(["task:p/a", "task:p/b", "task:p/c"]);
+    expect(r.blocked.get("task:p/b")).toEqual(["task:p/a"]);
+    expect(r.unresolved).toEqual([]);
+  });
+
+  it("reports every entry it cannot resolve instead of dropping it", () => {
+    const r = analyzeGraph([
+      t("task:p/a"),
+      t("task:p/b", ["missing", "task:p/gone", "p:a", "task:other/a", "task:p", ""]),
+    ]);
+    expect(r.unresolved).toEqual([
+      { taskId: "task:p/b", dependency: "missing", reason: "no task with this slug in project p" },
+      { taskId: "task:p/b", dependency: "task:p/gone", reason: "no task with this id in project p" },
+      { taskId: "task:p/b", dependency: "p:a", reason: "not a task id (task:<project>/<slug>) or a task slug" },
+      { taskId: "task:p/b", dependency: "task:other/a", reason: "no task with this id in project p" },
+      { taskId: "task:p/b", dependency: "task:p", reason: "not a task id (task:<project>/<slug>) or a task slug" },
+      { taskId: "task:p/b", dependency: "", reason: "not a task id (task:<project>/<slug>) or a task slug" },
+    ]);
+    expect(r.blocked.size).toBe(0);
+  });
+
+  it("does not resolve a bare slug against another project", () => {
+    const r = analyzeGraph([t("task:q/a"), t("task:p/b", ["a"])]);
+    expect(r.blocked.size).toBe(0);
+    expect(r.unresolved).toHaveLength(1);
   });
 });

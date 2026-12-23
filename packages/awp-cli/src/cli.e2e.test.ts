@@ -549,6 +549,36 @@ describe("CLI E2E — project + task", () => {
     expect(graph.code).toBe(0);
   });
 
+  it("task graph resolves bare blockedBy slugs and reports entries it cannot resolve", async () => {
+    await runCli(["project", "create", "p1", "--title", "P1"], WS);
+    await runCli(["task", "create", "p1", "a"], WS);
+    await runCli(["task", "create", "p1", "b", "--blocked-by", "a"], WS);
+    await runCli(["task", "create", "p1", "c", "--blocked-by", "b,task:p1/a,nope,p1:a"], WS);
+
+    const json = await runCli(["task", "graph", "p1", "--json"], WS);
+    expect(json.code).toBe(0);
+    const graph = JSON.parse(json.stdout);
+    expect(graph.sorted).toEqual(["task:p1/a", "task:p1/b", "task:p1/c"]);
+    expect(graph.criticalPath).toEqual(["task:p1/a", "task:p1/b", "task:p1/c"]);
+    expect(graph.blocked).toEqual({
+      "task:p1/b": ["task:p1/a"],
+      "task:p1/c": ["task:p1/b", "task:p1/a"],
+    });
+    expect(graph.unresolved.map((u: { dependency: string }) => u.dependency)).toEqual([
+      "nope",
+      "p1:a",
+    ]);
+
+    const text = await runCli(["task", "graph", "p1"], WS);
+    expect(text.stdout).toContain('c: blockedBy "nope" ignored');
+    expect(text.stdout).toContain('c: blockedBy "p1:a" ignored');
+    expect(text.stdout).toContain("a → b → c (3 tasks)");
+
+    const check = await runCli(["task", "graph", "p1", "--check"], WS);
+    expect(check.code).toBe(0);
+    expect(check.stderr).toContain('WARNING: c: blockedBy "nope" ignored');
+  });
+
   it("project create and task create refuse to overwrite an existing item", async () => {
     await runCli(["project", "create", "p1", "--title", "P1"], WS);
     await runCli(["task", "create", "p1", "t1", "--title", "Task 1"], WS);
