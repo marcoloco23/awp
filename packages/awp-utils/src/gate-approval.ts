@@ -30,6 +30,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -40,7 +41,56 @@ import { stableJson } from "./gate-digest.js";
 export const SYSTEM_TRUST_FILE = "/etc/awp/gate-approver.json";
 
 /** Shortest passphrase `createApproverKey` accepts */
-export const PASSPHRASE_MIN = 8;
+export const PASSPHRASE_MIN = 12;
+
+/** Words a passphrase must not be made of alone */
+const COMMON_WORDS = [
+  "password",
+  "passphrase",
+  "passwort",
+  "qwerty",
+  "qwertz",
+  "asdf",
+  "uiop",
+  "zxcv",
+  "letmein",
+  "welcome",
+  "admin",
+  "changeme",
+  "secret",
+  "iloveyou",
+  "monkey",
+  "dragon",
+  "master",
+  "login",
+  "abc",
+  "test",
+  "gate",
+  "awp",
+  "approve",
+  "approver",
+];
+
+/**
+ * Why a passphrase is not accepted; undefined when it is. The private key is
+ * a file a session can read, so the passphrase is all that protects it: short
+ * ones, one repeated character, digits only, runs of the alphabet and common
+ * words (with digits or signs around them) are refused.
+ */
+export function passphraseProblem(passphrase: string): string | undefined {
+  if (passphrase.length < PASSPHRASE_MIN)
+    return `The passphrase needs at least ${PASSPHRASE_MIN} characters.`;
+  const trivial = "This passphrase is too easy to guess. Use several unrelated words.";
+  if (new Set(passphrase).size < 5) return trivial;
+  if (/^\d+$/.test(passphrase)) return trivial;
+  let rest = passphrase.toLowerCase().replace(/[^a-z]/g, "");
+  if ("abcdefghijklmnopqrstuvwxyz".includes(rest) || "zyxwvutsrqponmlkjihgfedcba".includes(rest))
+    return trivial;
+  // What is left after taking the common words out, longest first
+  for (const word of [...COMMON_WORDS].sort((a, b) => b.length - a.length))
+    rest = rest.split(word).join("");
+  return rest.length < 4 ? trivial : undefined;
+}
 
 /** Largest scope a grant can have */
 export const GRANT_MAX_MINUTES = 24 * 60;
@@ -122,8 +172,8 @@ export function createApproverKey(
   passphrase: string,
   options: { now?: Date; replaces?: string[] } = {}
 ): TrustedKey {
-  if (passphrase.length < PASSPHRASE_MIN)
-    throw new ApproverKeyError(`The passphrase needs at least ${PASSPHRASE_MIN} characters.`);
+  const problem = passphraseProblem(passphrase);
+  if (problem) throw new ApproverKeyError(problem);
   const pair = generateKeyPairSync("ed25519");
   const publicKey = pair.publicKey.export({ type: "spki", format: "der" });
   const privateKey = pair.privateKey.export({ type: "pkcs8", format: "der" });
@@ -201,6 +251,19 @@ export interface TrustAnchor {
   /** `system`: a root-owned file a session cannot replace. `fleet`: a file in the fleet workspace. */
   source: "system" | "fleet";
   file: string;
+  /** Set for a system file a session could change: it is then no better than the fleet copy */
+  problem?: string;
+}
+
+/**
+ * Why a system trust file does not protect the key; undefined when it does.
+ * The file is worth something only if the user's own processes cannot write
+ * it: owned by root, and not writable by group or others.
+ */
+export function trustFileProblem(stat: { uid: number; mode: number }): string | undefined {
+  if (stat.uid !== 0) return "it is not owned by root";
+  if ((stat.mode & 0o022) !== 0) return "group or others can write it";
+  return undefined;
 }
 
 /**
@@ -210,7 +273,8 @@ export interface TrustAnchor {
  */
 export function loadTrustAnchor(
   fleet: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  stat: (file: string) => { uid: number; mode: number } = statSync
 ): TrustAnchor | undefined {
   const system = env.AWP_GATE_TRUST_FILE || SYSTEM_TRUST_FILE;
   for (const [source, file] of [
@@ -227,7 +291,15 @@ export function loadTrustAnchor(
       keyIdOf(Buffer.from(key.publicKey, "base64")) === key.keyId;
     // A system file that cannot be read is not skipped: the fleet copy must not take its place
     if (!valid) return undefined;
-    return { key, source, file };
+    let problem: string | undefined;
+    if (source === "system" && process.platform !== "win32") {
+      try {
+        problem = trustFileProblem(stat(file));
+      } catch {
+        problem = "its owner and mode cannot be read";
+      }
+    }
+    return { key, source, file, ...(problem !== undefined ? { problem } : {}) };
   }
   return undefined;
 }
@@ -273,8 +345,10 @@ export interface GrantBody {
   target?: string | null;
   /** `once` and `session`: the session that may run them */
   session?: string;
-  /** `repo`: the repository they may run in */
+  /** `session` and `repo`: the repository they may run in */
   repoId?: string;
+  /** For a push: where it goes (the remote's push URL and push refspecs) when the grant was given */
+  dest?: string;
   harness: string;
   issuedAt: string;
   notAfter: string;
@@ -376,6 +450,11 @@ export interface PolicySignature {
   /** SHA-256 of the policy with sorted keys */
   policySha256: string;
   signedAt: string;
+  /**
+   * Counts up with every signature. The event log records the highest one, so
+   * an earlier signed policy that is put back is recognised.
+   */
+  version: number;
   keyId: string;
   signature: string;
 }
@@ -388,19 +467,35 @@ export function signPolicy(
   fleet: string,
   key: UnlockedKey,
   policy: unknown,
-  now: Date = new Date()
+  now: Date = new Date(),
+  version = 1
 ): PolicySignature {
-  const body = { v: 1 as const, policySha256: policySha256(policy), signedAt: now.toISOString() };
+  const body = {
+    v: 1 as const,
+    policySha256: policySha256(policy),
+    signedAt: now.toISOString(),
+    version,
+  };
   const signed: PolicySignature = { ...body, keyId: key.keyId, signature: key.sign(body) };
   writeAtomic(approvalPaths(fleet).policySignature, JSON.stringify(signed, null, 2) + "\n", 0o644);
   return signed;
 }
 
-/** Why the policy's signature is not accepted; undefined when it is */
+/** The version of the policy signature on disk; 0 when there is none or it has none */
+export function signedPolicyVersion(fleet: string): number {
+  const version = readJson<PolicySignature>(approvalPaths(fleet).policySignature)?.version;
+  return typeof version === "number" && Number.isFinite(version) ? version : 0;
+}
+
+/**
+ * Why the policy's signature is not accepted; undefined when it is.
+ * `minVersion` is the highest version the event log has seen signed.
+ */
 export function policySignatureProblem(
   fleet: string,
   policy: unknown,
-  anchor: TrustAnchor | undefined
+  anchor: TrustAnchor | undefined,
+  minVersion = 0
 ): string | undefined {
   if (!anchor) return "no trusted approver key";
   const signed = readJson<PolicySignature>(approvalPaths(fleet).policySignature);
@@ -410,5 +505,7 @@ export function policySignatureProblem(
   if (!verifySignature(anchor.key, body, signature)) return "the policy signature does not verify";
   if (body.policySha256 !== policySha256(policy))
     return "the policy was changed after it was signed";
+  if ((typeof body.version === "number" ? body.version : 0) < minVersion)
+    return `an older signed policy was put back (version ${body.version ?? 0}, the event log has ${minVersion})`;
   return undefined;
 }

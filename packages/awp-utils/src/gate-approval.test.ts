@@ -65,7 +65,7 @@ describe("approver key", () => {
   });
 
   it("refuses a short passphrase and reports a missing key", () => {
-    expect(() => createApproverKey(fleet, "short")).toThrow("at least 8 characters");
+    expect(() => createApproverKey(fleet, "short")).toThrow("at least 12 characters");
     expect(() => unlockApproverKey(fleet, PASS)).toThrow("There is no approver key");
   });
 

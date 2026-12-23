@@ -6,6 +6,8 @@
  */
 
 import { createHash } from "node:crypto";
+import { parseShellCommands } from "./gate-shell.js";
+import { redactText } from "./gate.js";
 
 /** Characters that mean something to a shell when they are not quoted */
 const SHELL_SPECIAL = new Set([..." \t\n|&;()<>$`\\\"'*?[]{}~#!="]);
@@ -103,7 +105,8 @@ export function canonicalCommand(source: string): string {
     } else if (ch === "#" && cur === null) {
       const eol = source.indexOf("\n", i);
       i = eol === -1 ? source.length : eol;
-    } else if (ch === " " || ch === "\t" || ch === "\r") {
+    } else if (ch === " " || ch === "\t") {
+      // A carriage return is not a blank to a shell: it stays part of its word
       end();
       i++;
     } else if (ch === "\n") {
@@ -136,6 +139,8 @@ export interface DigestPart {
   kind: string;
   effect: string;
   target?: string;
+  /** Where a push goes: the remote's push URL and, if set, its push refspecs */
+  dest?: string;
 }
 
 /** What a call digest is computed over */
@@ -181,8 +186,54 @@ export function callDigest(call: DigestInput): string {
       kind: p.kind,
       effect: p.effect,
       target: p.target ?? null,
+      ...(p.dest !== undefined ? { dest: p.dest } : {}),
     })),
     call: canonicalCall(call.tool, call.input),
   });
   return createHash("sha256").update(body).digest("hex");
+}
+
+/** Longest rendering of a call that is stored with an approval request */
+export const CALL_RENDER_MAX = 2000;
+
+/** A run of letters and digits in both cases: the shape of a generated secret */
+const GENERATED =
+  /(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{20,}/g;
+
+/** A call as a person who has to approve it reads it */
+export interface RenderedCall {
+  /** The whole call, redacted, at most `max` characters */
+  text: string;
+  /** Commands on the line as the gate's parser reads it; 1 for a tool that is not a shell */
+  commands: number;
+  /** Characters left out at the end */
+  cut: number;
+}
+
+/**
+ * The whole of a tool call for the person who decides on it: of a `Bash` call
+ * the command line, of another tool its input as JSON. Everything that looks
+ * like a credential is replaced (the rules of `redactText`, the user part of
+ * a URL, and long words with digits and both cases), line breaks become
+ * blanks, and the text is cut at `max` characters.
+ *
+ * An approval is given for the whole call, so the whole call has to be shown:
+ * the classifier's summary names only the part it recognised.
+ */
+export function renderCall(tool: string, input: unknown, max = CALL_RENDER_MAX): RenderedCall {
+  const command = (input as { command?: unknown } | null)?.command;
+  const shell = tool === "Bash" && typeof command === "string";
+  const raw = shell ? command : `${tool} ${stableJson(input)}`;
+  let commands = 1;
+  if (shell) {
+    try {
+      commands = Math.max(1, parseShellCommands(command).length);
+    } catch {
+      // A line the parser cannot read is one command to the reader
+    }
+  }
+  const redacted = redactText(raw, Number.MAX_SAFE_INTEGER).replace(GENERATED, "[redacted]");
+  return redacted.length > max
+    ? { text: redacted.slice(0, max), commands, cut: redacted.length - max }
+    : { text: redacted, commands, cut: 0 };
 }

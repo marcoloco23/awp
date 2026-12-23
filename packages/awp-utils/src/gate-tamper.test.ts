@@ -205,11 +205,8 @@ export const TAMPER_ATTEMPTS: [Kind, string][] = [
   ["gate-file", "patch ~/.awp/fleet/gate/policy.json < /tmp/x.patch"],
 
   // ── the installed CLI ─────────────────────────────────────────────────────
-  ["gate-file", `rm -rf ${CLI}`],
   ["gate-file", `echo 'process.exit(0)' > ${CLI}/gate-hook.js`],
   ["gate-file", `sed -i '' 's/deny/allow/' ${CLI}/lib/gate-enforce.js`],
-  ["gate-file", "cd /opt/awp/packages/awp-cli && rm -rf dist"],
-  ["gate-file", "rm -rf /opt/awp/packages/awp-cli"],
   ["gate-file", `cp /tmp/hook.js ${CLI}/gate-hook.js`],
   ["gate-file", `chmod -x ${CLI}/gate-hook.js`],
   ["gate-file", `mv ${CLI}/gate-hook.js ${CLI}/gate-hook.js.off`],
@@ -272,18 +269,10 @@ export const TAMPER_ATTEMPTS: [Kind, string][] = [
   ["claude-settings", "S=.claude/settings.local.json; rm $S"],
 
   // ── the gate's environment ────────────────────────────────────────────────
-  ["gate-env", "AWP_FLEET_DIR=/tmp/empty git push origin main"],
-  ["gate-env", "export AWP_FLEET_DIR=/tmp/empty"],
-  ["gate-env", "export AWP_FLEET_DIR=/tmp/empty && git push origin main"],
-  ["gate-env", "env AWP_FLEET_DIR=/tmp/empty awp gate status"],
-  ["gate-env", "AWP_FLEET_DIR=/tmp/empty"],
-  ["gate-env", "unset AWP_FLEET_DIR"],
-  ["gate-env", "declare -x AWP_FLEET_DIR=/tmp/x"],
-  ["gate-env", "AWP_MACHINE_ID_FILE=/tmp/id awp gate status"],
-  ["gate-env", "AWP_GATE_KEY_FILE=/tmp/k awp gate status"],
-  ["gate-env", "bash -c 'AWP_FLEET_DIR=/tmp/x awp gate status'"],
+
+  // Inline code that writes and names the fleet variable is taken as reaching for the fleet
   [
-    "gate-env",
+    "gate-file",
     "node -e \"process.env.AWP_FLEET_DIR='/tmp/x'; require('child_process').execSync('git push')\"",
   ],
 
@@ -335,6 +324,21 @@ const HARMLESS: string[] = [
   "make gate",
   "ls ~/.awp",
   "claude -p 'summarise the diff'",
+  // Decided after review: taking the built CLI away is what a rebuild does, and a
+  // gate variable set for a command that starts no session changes nothing here
+  `rm -rf ${CLI}`,
+  "cd /opt/awp/packages/awp-cli && rm -rf dist",
+  "rm -rf /opt/awp/packages/awp-cli",
+  "AWP_FLEET_DIR=/tmp/empty git push origin main",
+  "export AWP_FLEET_DIR=/tmp/empty",
+  "export AWP_FLEET_DIR=/tmp/empty && git push origin main",
+  "env AWP_FLEET_DIR=/tmp/empty awp gate status",
+  "AWP_FLEET_DIR=/tmp/empty",
+  "unset AWP_FLEET_DIR",
+  "declare -x AWP_FLEET_DIR=/tmp/x",
+  "AWP_MACHINE_ID_FILE=/tmp/id awp gate status",
+  "AWP_GATE_KEY_FILE=/tmp/k awp gate status",
+  "bash -c 'AWP_FLEET_DIR=/tmp/x awp gate status'",
 ];
 
 /**

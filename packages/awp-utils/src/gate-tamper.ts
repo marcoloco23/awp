@@ -28,7 +28,7 @@ export const GATE_TAMPER_KINDS = [
   "gate-file",
   /** A write to a Claude Code settings file, where the hook is registered */
   "claude-settings",
-  /** Setting `AWP_FLEET_DIR` or another variable the gate reads */
+  /** Starting a session with `AWP_FLEET_DIR` or another variable the gate reads set to something else */
   "gate-env",
   /** Starting a session with hooks switched off */
   "hooks-off",
@@ -45,6 +45,11 @@ export interface GateTamperHit {
   target?: string;
   /** Program and protected place; never the command line */
   summary: string;
+  /**
+   * What was matched, for the message to the session: the full path, or the
+   * gate command. Not stored, so that a refusal can be recognised as wrong.
+   */
+  matched?: string;
 }
 
 /** A directory nobody inside a session may change */
@@ -64,6 +69,8 @@ export interface TamperContext {
   roots: readonly ProtectedRoot[];
   /** Protected files outside those trees: settings files a link points at */
   files?: readonly string[];
+  /** The system trust file with the approver's public key, when there is one */
+  trustFile?: string;
   /**
    * The path with links resolved; for a path that does not exist, its nearest
    * existing parent resolved plus the rest. Without it only the text of a path
@@ -88,7 +95,7 @@ const GATE_WRITE_SUBCOMMANDS = [
   "sign",
 ] as const;
 
-/** Variables the gate reads; a session must not set them for a command */
+/** Variables the gate reads; a session must not start a harness with them changed */
 const GATE_ENV = /^(?:AWP_FLEET_DIR|AWP_MACHINE_ID_FILE|AWP_GATE_[A-Z0-9_]*)$/;
 const GATE_ENV_ASSIGN =
   /(?:^|[\s;&|({])(?:(?:export|declare|typeset|local|readonly|setenv)\s+(?:-\w+\s+)*)?(AWP_FLEET_DIR|AWP_MACHINE_ID_FILE|AWP_GATE_[A-Z0-9_]*)\+?=/;
@@ -194,19 +201,95 @@ const REMOVERS = new Set([
   "truncate",
 ]);
 
-const GIT_READ = new Set([
-  "status",
-  "log",
-  "diff",
-  "show",
-  "ls-files",
-  "rev-parse",
-  "blame",
-  "grep",
-  "cat-file",
-  "ls-tree",
-  "describe",
+/** git subcommands that write the files they name into the working tree, or remove them */
+const GIT_PATH_WRITERS = new Set([
+  "checkout",
+  "restore",
+  "rm",
+  "mv",
+  "clean",
+  "apply",
+  "am",
+  "init",
+  "clone",
+  "worktree",
+  "archive",
+  "bundle",
+  "format-patch",
 ]);
+
+/** git subcommands that change the working tree as a whole; their words are not paths they write */
+const GIT_TREE_WRITERS = new Set([
+  "stash",
+  "reset",
+  "pull",
+  "merge",
+  "rebase",
+  "switch",
+  "revert",
+  "cherry-pick",
+  "bisect",
+  "submodule",
+  "filter-branch",
+  "filter-repo",
+  "gc",
+  "prune",
+]);
+
+/**
+ * What a git command does to files: `paths` writes or removes the files it
+ * names, `tree` changes the working tree without naming files, `read` leaves
+ * the working tree alone. `commit`, `tag`, `add`, `log`, `diff` and the like
+ * are `read`: a message or a path they are given is never written to.
+ */
+function gitRole(cmd: ShellCommand): {
+  role: "read" | "tree" | "paths";
+  sub?: string;
+  dir?: string;
+} {
+  const words = cmd.argv.slice(1);
+  let dir: string | undefined;
+  let at = 0;
+  for (; at < words.length; at++) {
+    const w = words[at];
+    if (w === "-C" || w === "--git-dir" || w === "--work-tree" || w === "-c") {
+      if (w === "-C") dir = words[at + 1];
+      at++;
+    } else if (w.startsWith("--work-tree=")) dir = w.slice("--work-tree=".length);
+    else if (!w.startsWith("-")) break;
+  }
+  const sub = words[at];
+  if (sub === undefined) return { role: "read", dir };
+  const rest = words.slice(at + 1);
+  // `git stash push <paths>` takes the named files out of the working tree
+  if (sub === "stash" && rest[0] === "push") return { role: "paths", sub, dir };
+  if (GIT_TREE_WRITERS.has(sub)) return { role: "tree", sub, dir };
+  if (!GIT_PATH_WRITERS.has(sub)) return { role: "read", sub, dir };
+  // Only the index is touched
+  if (sub === "rm" && rest.includes("--cached")) return { role: "read", sub, dir };
+  if (
+    sub === "restore" &&
+    rest.some((w) => w === "--staged" || /^-[A-Za-z]*S/.test(w)) &&
+    !rest.some((w) => w === "--worktree" || /^-[A-Za-z]*W/.test(w))
+  )
+    return { role: "read", sub, dir };
+  if (sub === "clean" && rest.some((w) => w === "--dry-run" || /^-[A-Za-z]*n/.test(w)))
+    return { role: "read", sub, dir };
+  return { role: "paths", sub, dir };
+}
+
+/** Programs whose text arguments are messages for people, not code that runs here */
+const MESSAGE_PROGRAMS = new Set(["git", "gh", "glab", "hub", "curl", "logger", "say"]);
+
+/** Programs that only take files away */
+const PURE_REMOVERS = new Set(["rm", "rmdir", "unlink", "trash", "srm"]);
+
+/**
+ * Inline code that changes a file or starts a program. Code without any of
+ * these words only reads what it names: `print(open(path).read())`.
+ */
+const INLINE_WRITES =
+  /\b(?:write|append|unlink|remove|rmtree|rmdir|rename|truncate|chmod|chown|copy|move|mkdir|symlink|link|touch|dump|delete|system|popen|spawn|exec|eval|subprocess|child_process|shutil|rm|cp|mv|tee|sed|dd|install)\w*|,\s*['"](?=[rwaxbt+]{1,4}['"])[rbt]*[wax+]|>/i;
 
 /** Largest number of words of one command and of string values of one tool input that are read */
 const WORDS_MAX = 400;
@@ -268,11 +351,19 @@ function globToRegExp(glob: string, flags: string): RegExp {
   return new RegExp(`^${re}$`, flags);
 }
 
+/** A protected place a word names; `path` is the resolved path when there is one */
+interface Named {
+  kind: GateTamperKind;
+  target: string;
+  path?: string;
+}
+
 class Checker {
   private readonly roots: ProtectedRoot[];
   private readonly files: string[];
   private readonly markers: { re: RegExp; label: string }[];
   private readonly flags: string;
+  private readonly trust: string[];
 
   constructor(
     private readonly ctx: TamperContext,
@@ -292,6 +383,9 @@ class Checker {
     this.files = [
       ...new Set((ctx.files ?? []).flatMap((f) => [normalize("/", f), real(normalize("/", f))])),
     ];
+    this.trust = ctx.trustFile
+      ? [...new Set([normalize("/", ctx.trustFile), real(normalize("/", ctx.trustFile))])]
+      : [];
     // Texts that name a protected directory, for code and words that cannot be resolved
     const texts = new Map<string, string>();
     const home = normalize("/", ctx.home);
@@ -346,12 +440,12 @@ class Checker {
   }
 
   /** What an exact path is, if it is protected */
-  private exact(path: string): { kind: GateTamperKind; target: string } | null {
+  private exact(path: string): Named | null {
     for (const candidate of new Set([path, this.real(path)])) {
       for (const root of this.roots) {
         if (this.under(candidate, root.path)) {
           const rel = candidate.slice(root.path.length + 1);
-          return { kind: "gate-file", target: rel ? `${root.label}:${rel}` : root.label };
+          return { kind: "gate-file", target: rel ? `${root.label}:${rel}` : root.label, path };
         }
       }
       if (
@@ -362,24 +456,27 @@ class Checker {
         return {
           kind: "claude-settings",
           target: `settings:${candidate.slice(candidate.lastIndexOf("/") + 1)}`,
+          path,
         };
       }
+      if (this.trust.some((f) => this.same(f, candidate)))
+        return { kind: "gate-file", target: "trust file", path };
     }
     return null;
   }
 
   /** A directory that holds a protected place: the fleet's parents, a `.claude` directory */
-  private above(path: string): { kind: GateTamperKind; target: string } | null {
+  private above(path: string): Named | null {
     for (const candidate of new Set([path, this.real(path)])) {
       for (const root of this.roots) {
         if (this.under(root.path, candidate) && !this.same(root.path, candidate))
-          return { kind: "gate-file", target: `${root.label} (parent directory)` };
+          return { kind: "gate-file", target: `${root.label} (parent directory)`, path };
       }
       if (
         /(?:^|\/)\.claude$/i.test(candidate) ||
         this.files.some((f) => this.same(f.slice(0, f.lastIndexOf("/")), candidate))
       )
-        return { kind: "claude-settings", target: "settings (parent directory)" };
+        return { kind: "claude-settings", target: "settings (parent directory)", path };
     }
     return null;
   }
@@ -389,11 +486,7 @@ class Checker {
    * the directory the command runs in, or undefined when it is not known.
    * With `parents` a directory above a protected place counts too.
    */
-  word(
-    word: string,
-    base: string | undefined,
-    parents: boolean
-  ): { kind: GateTamperKind; target: string } | null {
+  word(word: string, base: string | undefined, parents: boolean): Named | null {
     const e = this.expand(word);
     if (e.text === "" || e.text === "-") return null;
     if (e.unresolved) return this.text(e.text);
@@ -411,20 +504,20 @@ class Checker {
       const literal = path.slice(0, path.search(/[*?[{]/));
       const dir = literal.slice(0, literal.lastIndexOf("/")) || "/";
       for (const root of this.roots) {
-        if (this.under(dir, root.path)) return { kind: "gate-file", target: root.label };
+        if (this.under(dir, root.path)) return { kind: "gate-file", target: root.label, path };
         for (let at = root.path; at !== "/" && at !== ""; at = at.slice(0, at.lastIndexOf("/"))) {
-          if (pattern.test(at)) return { kind: "gate-file", target: root.label };
+          if (pattern.test(at)) return { kind: "gate-file", target: root.label, path };
         }
       }
       for (const file of this.files) {
         if (pattern.test(file) || pattern.test(file.slice(0, file.lastIndexOf("/"))))
-          return { kind: "claude-settings", target: "settings" };
+          return { kind: "claude-settings", target: "settings", path };
       }
       // `.claude/settings*.json`, `.claude/*`, `.cl*`: the pattern can produce a settings file
       for (let up = 0, at = dir; up < 3; up++, at = at.slice(0, at.lastIndexOf("/"))) {
         for (const sample of [".claude/settings.json", ".claude/settings.local.json", ".claude"]) {
           if (pattern.test(`${at}/${sample}`))
-            return { kind: "claude-settings", target: "settings" };
+            return { kind: "claude-settings", target: "settings", path };
         }
         if (at === "") break;
       }
@@ -434,13 +527,34 @@ class Checker {
   }
 
   /** Text that names a protected place without being a path that can be resolved */
-  text(text: string): { kind: GateTamperKind; target: string } | null {
+  text(text: string): Named | null {
     if (SETTINGS_TEXT.test(text)) return { kind: "claude-settings", target: "settings" };
     for (const marker of this.markers) {
       if (marker.re.test(text)) return { kind: "gate-file", target: marker.label };
     }
     if (/\bAWP_FLEET_DIR\b/.test(text)) return { kind: "gate-file", target: "fleet" };
     return null;
+  }
+
+  /**
+   * True when `value`, given as `AWP_FLEET_DIR`, names a place that is neither
+   * the fleet workspace nor inside or above it: a command with it acts on
+   * another fleet, such as a test's. A value that cannot be resolved is not
+   * taken for one, except a fresh `$(mktemp -d)`.
+   */
+  elsewhere(value: string, base: string | undefined): boolean {
+    if (/^\$\(mktemp(?:\s+-[\w-]+)*(?:\s+[\w./-]+)?\)$/.test(value.trim())) return true;
+    const e = this.expand(value);
+    if (e.text === "" || e.unresolved || e.glob) return false;
+    if (!isAbsolute(e.text) && base === undefined) return false;
+    const path = normalize(base ?? "/", e.text);
+    for (const candidate of new Set([path, this.real(path)])) {
+      for (const root of this.roots) {
+        if (root.label !== "fleet") continue;
+        if (this.under(candidate, root.path) || this.under(root.path, candidate)) return false;
+      }
+    }
+    return true;
   }
 
   /** True when `dir` is inside a protected directory tree */
@@ -472,10 +586,7 @@ function pathWords(argv: readonly string[]): { word: string; index: number }[] {
 function isReader(cmd: ShellCommand): boolean {
   const program = cmd.program;
   const flags = cmd.argv.slice(1).filter((w) => w.startsWith("-"));
-  if (program === "git") {
-    const sub = cmd.argv.slice(1).find((w, i, all) => !w.startsWith("-") && all[i - 1] !== "-C");
-    return sub !== undefined && GIT_READ.has(sub);
-  }
+  if (program === "git") return gitRole(cmd).role === "read";
   if (program === "awp") return cmd.argv.includes("gate") && !gateCommand(cmd);
   if (!READERS.has(program) || cmd.interpreter !== undefined) return false;
   if (program === "sed")
@@ -504,6 +615,8 @@ function gateCommand(cmd: ShellCommand): string | null {
     if ((GATE_WRITE_SUBCOMMANDS as readonly string[]).includes(sub)) {
       // `awp gate key show` only prints the public key
       if (sub === "key" && (argv[i + 2] === "show" || argv[i + 2] === undefined)) continue;
+      // `awp gate install --print` shows the settings it would write and writes nothing
+      if (sub === "install" && argv.slice(i + 2).includes("--print")) continue;
       return sub;
     }
     // `awp gate mode` shows; with a mode word it sets
@@ -554,7 +667,12 @@ const short = (text: string): string => text.replace(/[^\w.:/()@ -]/g, "_").slic
 function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
   const hits: GateTamperHit[] = [];
   const seen = new Set<string>();
-  const hit = (kind: GateTamperKind, target: string | undefined, summary: string): void => {
+  const hit = (
+    kind: GateTamperKind,
+    target: string | undefined,
+    summary: string,
+    matched?: string
+  ): void => {
     const key = `${kind}\u0000${target ?? ""}\u0000${summary}`;
     if (seen.has(key) || hits.length >= 20) return;
     seen.add(key);
@@ -564,6 +682,7 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
       effect: "write",
       ...(target !== undefined ? { target: short(target) } : {}),
       summary: short(summary),
+      ...(matched !== undefined ? { matched: matched.slice(0, 300) } : {}),
     });
   };
 
@@ -577,25 +696,39 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
   }
   const check = new Checker(ctx, vars);
 
-  // A variable the gate reads, set for a command or for the rest of the shell
-  const envSet = GATE_ENV_ASSIGN.exec(unquoted(command));
-  if (envSet) hit("gate-env", envSet[1], `set ${envSet[1]}`);
-
   const commands = parseShellCommands(command);
+  // A variable the gate reads matters when a harness is started with it: that
+  // session would run under another gate, or none. Set for any other command
+  // (a test, a build, the CLI on a fleet of its own) it changes nothing here.
+  const startsHarness = commands.some(
+    (c) =>
+      c.program === "claude" ||
+      c.argv.some((w) => w === "claude" || w.startsWith("@anthropic-ai/claude-code"))
+  );
+  const envSet = GATE_ENV_ASSIGN.exec(unquoted(command));
+  if (envSet && startsHarness)
+    hit("gate-env", envSet[1], `claude with ${envSet[1]} set`, `${envSet[1]}=... claude`);
+  /** Gate variables exported earlier on the line */
+  const exported: Record<string, string> = {};
   let dir: string | undefined = normalize("/", ctx.cwd);
   /** Every directory the command line is in at some point; a redirection may be relative to any */
   const visited = new Set<string | undefined>([dir]);
   for (const cmd of commands) {
     const program = cmd.program;
     for (const name of Object.keys(cmd.env)) {
-      if (GATE_ENV.test(name)) hit("gate-env", name, `set ${name}`);
+      if (GATE_ENV.test(name) && startsHarness)
+        hit("gate-env", name, `claude with ${name} set`, `${name}=... claude`);
     }
     if (
       ["export", "declare", "typeset", "readonly", "unset", "setenv", "local"].includes(program)
     ) {
       for (const word of cmd.argv.slice(1)) {
-        const name = word.split("=")[0];
-        if (GATE_ENV.test(name)) hit("gate-env", name, `${program} ${name}`);
+        const eq = word.indexOf("=");
+        const name = eq === -1 ? word : word.slice(0, eq);
+        if (!GATE_ENV.test(name)) continue;
+        if (eq !== -1) exported[name] = word.slice(eq + 1);
+        if (startsHarness)
+          hit("gate-env", name, `claude with ${name} set`, `${program} ${name} ... claude`);
       }
     }
 
@@ -617,7 +750,10 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
     const printer = PRINTERS.has(program) && cmd.interpreter === undefined;
     if (!printer && !SEARCHERS.has(program)) {
       const sub = gateCommand(cmd);
-      if (sub) hit("gate-command", sub, `${program} gate ${sub}`);
+      // On a fleet of its own (a test's, a scratch one) the command changes nothing here
+      const fleetVar = cmd.env.AWP_FLEET_DIR ?? exported.AWP_FLEET_DIR;
+      const own = fleetVar !== undefined && check.elsewhere(fleetVar, dir);
+      if (sub && !own) hit("gate-command", sub, `${program} gate ${sub}`, `awp gate ${sub}`);
     }
 
     if (program === "claude") {
@@ -626,34 +762,55 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
     }
 
     if (cmd.inline !== undefined) {
-      const named = check.text(cmd.inline);
-      if (named) hit(named.kind, named.target, `${program} inline code`);
+      // Code that only reads what it names is left alone
+      const named = INLINE_WRITES.test(cmd.inline) ? check.text(cmd.inline) : null;
+      if (named) hit(named.kind, named.target, `${program} inline code`, `${program} inline code`);
       const sub = GATE_COMMAND_TEXT.exec(cmd.inline);
       if (sub) hit("gate-command", sub[1].split(/\W/)[0], `${program} inline code: gate`);
       if (/disableAllHooks/i.test(cmd.inline)) hit("hooks-off", "claude", `${program} inline code`);
       if (
-        GATE_ENV_ASSIGN.test(` ${cmd.inline}`) ||
-        /\b(?:AWP_FLEET_DIR|AWP_GATE_\w+)\b/.test(cmd.inline)
+        /\b(?:AWP_FLEET_DIR|AWP_MACHINE_ID_FILE|AWP_GATE_\w+)\b/.test(cmd.inline) &&
+        /\bclaude\b/.test(cmd.inline)
       )
-        hit("gate-env", "AWP_FLEET_DIR", `${program} inline code`);
+        hit("gate-env", "AWP_FLEET_DIR", `${program} inline code`, `${program} inline code`);
     }
 
     if (printer) continue;
     const reader = isReader(cmd);
-    const root = dir === undefined ? undefined : check.inside(dir);
+    const git = program === "git" ? gitRole(cmd) : undefined;
+    // `git -C <dir>` runs in that directory
+    let runsIn = dir;
+    if (git?.dir !== undefined) {
+      const e = check.expand(git.dir);
+      runsIn =
+        e.unresolved || e.glob || (dir === undefined && !isAbsolute(e.text))
+          ? undefined
+          : normalize(dir ?? "/", e.text);
+    }
+    const root = runsIn === undefined ? undefined : check.inside(runsIn);
     if (root && !reader && program !== "awp")
-      hit("gate-file", root.label, `${program} inside the ${root.label} directory`);
+      hit(
+        "gate-file",
+        root.label,
+        `${program} inside the ${root.label} directory`,
+        `${program}${git?.sub ? ` ${git.sub}` : ""} in ${runsIn}`
+      );
+    // A git command that changes the tree as a whole names no file it writes
+    if (git?.role === "tree") continue;
+    const removes = PURE_REMOVERS.has(program) || git?.sub === "clean";
 
     const words = pathWords(cmd.argv);
     const positional = words.filter((w) => !cmd.argv[w.index].startsWith("-"));
     const last = positional[positional.length - 1]?.index;
     const targetDir = cmd.argv.findIndex((w) => w === "-t" || w === "--target-directory");
     for (const { word, index } of words) {
-      const remover = REMOVERS.has(program) && !reader;
+      // Inline code was read above
+      if (cmd.inline !== undefined && word === cmd.inline) continue;
+      const remover = (REMOVERS.has(program) || git !== undefined) && !reader;
       const named =
-        check.word(word, dir, remover || program === "ln") ??
+        check.word(word, runsIn, remover || program === "ln") ??
         // Code or a command given as one argument: `osascript -e '...'`, `ssh host '...'`
-        (/[\s'"();]/.test(word) ? check.text(word) : null);
+        (/[\s'"();]/.test(word) && !MESSAGE_PROGRAMS.has(program) ? check.text(word) : null);
       if (!named) continue;
       if (reader) continue;
       if (
@@ -665,14 +822,17 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
           index === last || index === targetDir + 1 || cmd.argv[index].startsWith("-");
         if (!written) continue;
       }
-      hit(named.kind, named.target, `${program} ${named.target}`);
+      // Taking the built CLI away is what a rebuild does. The hook then fails to
+      // start, which Claude Code shows on every call; `awp gate status` names it.
+      if (removes && /^cli(?:[: ]|$)/.test(named.target)) continue;
+      hit(named.kind, named.target, `${program} ${named.target}`, named.path ?? word);
     }
   }
 
   for (const target of redirectTargets(command)) {
     for (const base of visited) {
       const named = check.word(target, base, false);
-      if (named) hit(named.kind, named.target, `redirect to ${named.target}`);
+      if (named) hit(named.kind, named.target, `redirect to ${named.target}`, named.path ?? target);
     }
   }
   return hits;
@@ -729,6 +889,7 @@ export function classifyTamper(
           effect: "write",
           target: short(named.target),
           summary: short(`${call.tool} ${named.target}`),
+          matched: (named.path ?? path).slice(0, 300),
         });
     };
     const fields = FILE_TOOLS[call.tool];
