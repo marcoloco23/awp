@@ -92,6 +92,7 @@ export {
   UnreadableFileError,
   listUnloadableFiles,
   describeUnloadableFiles,
+  type AppendEventsOptions,
 } from "./markdown-snapshot.js";
 
 export {

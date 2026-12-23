@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withStoreLock, type FileLockOptions } from "@agent-workspace/utils";
 import {
   appendEventLogFile,
+  type AppendEventsOptions,
   importMarkdown,
   openMarkdownSession,
   type SnapshotSection,
@@ -211,11 +212,17 @@ export async function withWorkspaceStore<T>(
  * cheap however long the log is: a `withWorkspaceStore` session reads, verifies and
  * rewrites the whole log. `lock.timeout` bounds the wait for the lock; the call
  * throws `File lock timeout ...` when it runs out, and nothing is written.
+ * With `options.repairTornTail` a last line cut off by a crash is set aside.
  */
 export function appendWorkspaceEvents(
   workspaceRoot: string,
   inputs: EventInput[],
-  lock?: FileLockOptions
+  lock?: FileLockOptions,
+  options?: AppendEventsOptions
 ): Promise<EventRecord[]> {
-  return withStoreLock(workspaceRoot, () => appendEventLogFile(workspaceRoot, inputs), lock);
+  return withStoreLock(
+    workspaceRoot,
+    () => appendEventLogFile(workspaceRoot, inputs, options),
+    lock
+  );
 }

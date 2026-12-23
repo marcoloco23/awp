@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -94,6 +94,79 @@ describe("appendWorkspaceEvents", () => {
       /last line is not an intact event/
     );
     expect(await readFile(logPath(), "utf-8")).toBe(before);
+  });
+
+  describe("with repairTornTail", () => {
+    const CUT = '{"seq":3,"timestamp":"2026-01-01T00:00:00.000Z","ty';
+    const tornFiles = async (): Promise<string[]> =>
+      (await readdir(join(root, ".awp", "store"))).filter((n) => n.includes(".torn-"));
+
+    it("sets a cut-off last line aside, continues the chain after the last whole event, and says so", async () => {
+      await appendWorkspaceEvents(root, [event(1), event(2)]);
+      await appendFile(logPath(), CUT);
+      const repaired: string[] = [];
+      const [next] = await appendWorkspaceEvents(root, [event(3)], undefined, {
+        repairTornTail: true,
+        onRepair: (savedTo) => repaired.push(savedTo),
+      });
+      expect(next.seq).toBe(3);
+      const log = await logOnDisk();
+      expect(log.map((e) => e.payload.n)).toEqual([1, 2, 3]);
+      expect(verifyEventChain(log).valid).toBe(true);
+      const saved = await tornFiles();
+      expect(saved).toHaveLength(1);
+      expect(repaired).toEqual([join(root, ".awp", "store", saved[0])]);
+      expect(await readFile(repaired[0], "utf-8")).toBe(CUT);
+      // A store session reads and verifies the repaired log
+      const count = await withWorkspaceStore(
+        root,
+        async (store) => (await store.events.list()).length
+      );
+      expect(count).toBe(3);
+    });
+
+    it("repairs a log whose only line is cut off", async () => {
+      await mkdir(join(root, ".awp", "store"), { recursive: true });
+      await writeFile(logPath(), CUT);
+      const [first] = await appendWorkspaceEvents(root, [event(1)], undefined, {
+        repairTornTail: true,
+      });
+      expect(first.seq).toBe(1);
+      expect(verifyEventChain(await logOnDisk()).valid).toBe(true);
+      expect(await tornFiles()).toHaveLength(1);
+    });
+
+    it("completes a whole last event that only lacks its line end, and loses nothing", async () => {
+      await appendWorkspaceEvents(root, [event(1)]);
+      await writeFile(logPath(), (await readFile(logPath(), "utf-8")).trimEnd());
+      await appendWorkspaceEvents(root, [event(2)], undefined, { repairTornTail: true });
+      const log = await logOnDisk();
+      expect(log.map((e) => e.payload.n)).toEqual([1, 2]);
+      expect(verifyEventChain(log).valid).toBe(true);
+      expect(await tornFiles()).toEqual([]);
+    });
+
+    it("still refuses a last line that was edited: that is not a crash", async () => {
+      await appendWorkspaceEvents(root, [event(1)]);
+      await writeFile(logPath(), (await readFile(logPath(), "utf-8")).replace('"n":1', '"n":7'));
+      const before = await readFile(logPath(), "utf-8");
+      await expect(
+        appendWorkspaceEvents(root, [event(2)], undefined, { repairTornTail: true })
+      ).rejects.toThrow(/last line is not an intact event/);
+      expect(await readFile(logPath(), "utf-8")).toBe(before);
+      expect(await tornFiles()).toEqual([]);
+    });
+
+    it("refuses when the event in front of the cut-off line is damaged too", async () => {
+      await appendWorkspaceEvents(root, [event(1)]);
+      await writeFile(
+        logPath(),
+        (await readFile(logPath(), "utf-8")).replace('"n":1', '"n":7') + CUT
+      );
+      await expect(
+        appendWorkspaceEvents(root, [event(2)], undefined, { repairTornTail: true })
+      ).rejects.toThrow(/last line is not an intact event/);
+    });
   });
 
   it("gives up with a lock timeout when another process keeps the workspace lock, and writes nothing", async () => {
