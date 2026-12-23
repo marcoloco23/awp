@@ -1982,8 +1982,9 @@ export class PolicyEngine {
 
     // One pending request per call: the same call made again while a request for it is
     // open (calls that lost the race for an approval, an agent retrying) waits on that one.
-    // Looked up and created in one transaction, so concurrent calls open one request.
-    const open = await this.store.withTransaction(async (tx) => {
+    // Looked up and created in one write transaction (serialized on SQLite and, through
+    // its advisory lock, on PostgreSQL), so concurrent calls open one request.
+    const open = await this.withWriteTransaction(async (tx) => {
       if (this.mode === "enforced") {
         const pending = await tx.approvals.list({ status: "pending", actorDid: request.actorDid });
         // The same call in the same context, routed to the same people
@@ -2245,6 +2246,13 @@ export class PolicyEngine {
       recorded.approval = approval;
     }
     return decision === approvalCheck ? recorded : decision;
+  }
+
+  /** A write transaction that excludes other writers from its first read on. */
+  private withWriteTransaction<T>(fn: (tx: SocietyStore) => Promise<T>): Promise<T> {
+    return this.store.withWriteTransaction
+      ? this.store.withWriteTransaction(fn)
+      : this.store.withTransaction(fn);
   }
 
   /** Give back the `toolCalls: 1` debit of a call that was refused after it was charged. */
