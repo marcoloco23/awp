@@ -1857,19 +1857,23 @@ export class PolicyEngine {
         });
       }
 
-      // Bind approval strictly to actor, tool, and exact parsed tool arguments
+      // Bind approval strictly to actor, tool, exact parsed tool arguments, and the
+      // org, capability and irreversibility it was requested for
       if (
         existing.actorDid !== request.actorDid ||
         existing.toolName !== request.toolName ||
-        canonicalJson(existing.toolArgs) !== canonicalRequestedArgs
+        canonicalJson(existing.toolArgs) !== canonicalRequestedArgs ||
+        existing.orgId !== orgId ||
+        existing.capability !== capability ||
+        existing.irreversible !== irreversible
       ) {
         return this.emitDecision({
           allowed: false,
           outcome: "deny",
           rule: "capability_approval",
           reason:
-            `Approval "${existing.id}" does not match actor, tool, or parsed arguments — ` +
-            `refusing mismatched execution`,
+            `Approval "${existing.id}" does not match actor, tool, parsed arguments, org, ` +
+            `capability or irreversibility — refusing mismatched execution`,
           actorDid: request.actorDid,
           orgId,
           approval: existing,
@@ -1982,10 +1986,16 @@ export class PolicyEngine {
     const open = await this.store.withTransaction(async (tx) => {
       if (this.mode === "enforced") {
         const pending = await tx.approvals.list({ status: "pending", actorDid: request.actorDid });
+        // The same call in the same context, routed to the same people
         const match = pending.find(
           (a) =>
-            a.toolName === request.toolName &&
+            a.toolName === approval.toolName &&
             canonicalJson(a.toolArgs) === canonicalRequestedArgs &&
+            a.orgId === approval.orgId &&
+            a.capability === approval.capability &&
+            a.irreversible === approval.irreversible &&
+            a.approver === approval.approver &&
+            canonicalJson(a.escalationPath) === canonicalJson(approval.escalationPath) &&
             (a.expiresAt === undefined || new Date(a.expiresAt).getTime() > now.getTime())
         );
         if (match) return match;

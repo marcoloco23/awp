@@ -924,6 +924,71 @@ describe("PolicyEngine", () => {
       expect(approvalAllows).toHaveLength(1);
     });
 
+    it("opens one request per call context, and an approval authorizes only its own context", async () => {
+      for (const [slug, owner] of [["team-a", "user:alice"], ["team-b", "user:bob"]]) {
+        await store.orgs.upsert({
+          slug,
+          frontmatter: makeOrg(slug, { humanOwner: owner }),
+          body: "",
+          updatedAt: currentTime.toISOString(),
+        });
+      }
+      const did = await seedAgent(store, "treasurer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const base = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const request = async (extra: Record<string, unknown>) =>
+        (await engine.authorizeToolCall({ ...base, ...extra })).approval!;
+
+      const a = await request({ orgId: "org:team-a", capability: "pay:small" });
+      expect(a.approver).toBe("user:alice");
+      // Identical context: the open request
+      expect((await request({ orgId: "org:team-a", capability: "pay:small" })).id).toBe(a.id);
+      // Another org, capability or irreversibility: a request of its own
+      const others = [
+        await request({ orgId: "org:team-b", capability: "pay:small" }),
+        await request({ orgId: "org:team-a", capability: "pay:large" }),
+        await request({ orgId: "org:team-a", capability: "pay:small", irreversible: true }),
+      ];
+      expect(new Set([a.id, ...others.map((o) => o.id)]).size).toBe(4);
+      expect(others[0].approver).toBe("user:bob");
+
+      // Another approver for the same context (the org changed owner): a request of its own
+      await store.orgs.upsert({
+        slug: "team-a",
+        frontmatter: makeOrg("team-a", { humanOwner: "user:carol" }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const reassigned = await request({ orgId: "org:team-a", capability: "pay:small" });
+      expect(reassigned.id).not.toBe(a.id);
+      expect(reassigned.approver).toBe("user:carol");
+
+      // An approval granted in team-a does not authorize the call in team-b, for another
+      // capability or as an irreversible call; it still works in its own context
+      await engine.decideApproval(a.id, { status: "approved", decisionBy: "user:alice" });
+      for (const extra of [
+        { orgId: "org:team-b", capability: "pay:small" },
+        { orgId: "org:team-a", capability: "pay:large" },
+        { orgId: "org:team-a", capability: "pay:small", irreversible: true },
+      ]) {
+        const refused = await engine.authorizeToolCall({ ...base, ...extra, approvalId: a.id });
+        expect(refused, JSON.stringify(extra)).toMatchObject({ allowed: false, outcome: "deny" });
+      }
+      expect((await store.approvals.get(a.id))?.status).toBe("approved");
+      const own = await engine.authorizeToolCall({
+        ...base,
+        orgId: "org:team-a",
+        capability: "pay:small",
+        approvalId: a.id,
+      });
+      expect(own.allowed).toBe(true);
+    });
+
     it("keeps the approval when its consumption event cannot be written", async () => {
       const did = await seedAgent(store, "treasurer");
       const engine = new PolicyEngine({
