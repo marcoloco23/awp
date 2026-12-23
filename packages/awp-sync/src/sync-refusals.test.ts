@@ -347,7 +347,7 @@ describe("signal sync with a reputation profile that is not readable", () => {
     expect((await engine.pullSignals("peer")).imported).toBe(0);
     expect((await engine.pushSignals("peer")).imported).toBe(0);
     const after = (await loadSyncState(local, "peer")).signals;
-    expect(after.pulledThrough! > LATER).toBe(true);
+    expect(after.pulledThrough && after.pulledThrough > LATER).toBe(true);
     // An empty push leaves its watermark where it was
     expect(after.pushedThrough).toBe(LATER);
     // Kept for older versions reading the same file: the earlier of the two

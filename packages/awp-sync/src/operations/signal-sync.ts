@@ -161,6 +161,15 @@ async function importSignalsLocked(
     const found = profiles.find((p) => p.data.agentDid === subjectDid);
 
     if (found) {
+      // Every signal already in the profile as read: nothing to import, nothing to re-read
+      const present = new Set(
+        ((found.data.signals as Array<Record<string, unknown>>) || []).map(
+          (s) => `${s.source}:${s.dimension}:${s.timestamp}`
+        )
+      );
+      if (signals.every((e) => present.has(`${e.signal.source}:${e.signal.dimension}:${e.signal.timestamp}`))) {
+        continue;
+      }
       // Update existing profile
       const imported = await updateExistingProfile(join(repDir, found.file), signals);
       totalImported += imported;
