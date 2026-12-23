@@ -1,0 +1,154 @@
+// @vitest-environment node
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { withWorkspaceStore, type ApprovalRecord } from "@agent-workspace/store";
+import { CLI } from "../../../../../scripts/gate-fixture.mjs";
+import { gateApprovals, toGateItem } from "@/lib/gate/approvals";
+import { groupPending } from "@/lib/gate/queue";
+import { GET, POST } from "./route";
+
+const saved = { fleet: process.env.AWP_FLEET_DIR, url: process.env.AWP_STORE_URL };
+let root: string;
+let fleet: string;
+
+beforeAll(async () => {
+  root = await mkdtemp(join(tmpdir(), "awp-dashboard-gate-queue-"));
+});
+
+afterAll(async () => {
+  for (const [key, value] of [
+    ["AWP_FLEET_DIR", saved.fleet],
+    ["AWP_STORE_URL", saved.url],
+  ] as const)
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  await rm(root, { recursive: true, force: true });
+});
+
+let count = 0;
+beforeEach(async () => {
+  fleet = join(root, `fleet-${++count}`);
+  execFileSync(process.execPath, [CLI, "gate", "init"], {
+    env: { ...process.env, AWP_FLEET_DIR: fleet },
+    stdio: "ignore",
+  });
+  process.env.AWP_FLEET_DIR = fleet;
+  // The fleet workspace is its own files: a store URL for the project must not redirect the queue
+  process.env.AWP_STORE_URL = `sqlite://${join(root, "elsewhere.db")}`;
+});
+
+const gateRecord = (id: string, over: Partial<ApprovalRecord> = {}): ApprovalRecord => ({
+  id,
+  status: "pending",
+  actorDid: "session:claude-code:sess-1",
+  capability: "gate:cloud-prod",
+  toolName: "Bash",
+  toolArgs: {
+    class: "cloud-prod",
+    kind: "aws",
+    effect: "write",
+    classKind: "cloud-prod/aws",
+    classEffect: "cloud-prod/write",
+    target: "ecs update-service @prod",
+    summary: "aws ecs update-service --cluster --service --profile prod",
+    repo: "infra",
+  },
+  irreversible: false,
+  approver: "human:owner",
+  escalationPath: ["human:owner"],
+  reason: "Write to cloud or production",
+  createdAt: new Date(Date.now() - 60_000).toISOString(),
+  ...over,
+});
+
+async function seed(records: ApprovalRecord[]) {
+  await withWorkspaceStore(
+    fleet,
+    async (store) => {
+      for (const r of records) await store.approvals.create(r);
+    },
+    { mutate: true, sections: ["approvals"], ignoreEnvStore: true }
+  );
+}
+
+const decide = (body: object) =>
+  POST(new Request("http://localhost/api/gate/approvals", { method: "POST", body: JSON.stringify(body) }));
+
+it("is empty in shadow mode", async () => {
+  const res = await GET();
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ mode: "shadow", exists: true, items: [] });
+});
+
+it("lists gate requests with their class, target, project, session and summary, grouped", async () => {
+  await seed([gateRecord("approval:1"), gateRecord("approval:2", { actorDid: "session:claude-code:sess-2" })]);
+  const { items } = await (await GET()).json();
+  expect(items).toHaveLength(2);
+  expect(items[0]).toMatchObject({
+    class: "cloud-prod",
+    kind: "aws",
+    target: "ecs update-service @prod",
+    repo: "infra",
+    sessionId: "sess-1",
+    decider: "human:owner",
+    expired: false,
+  });
+  const groups = groupPending(items);
+  expect(groups).toHaveLength(1);
+  expect(groups[0].requests.map((r: { id: string }) => r.id).sort()).toEqual(["approval:1", "approval:2"]);
+});
+
+it("decides once through the policy engine and refuses what the Human oversight page refuses", async () => {
+  await seed([
+    gateRecord("approval:ok"),
+    gateRecord("approval:self", { approver: "session:claude-code:sess-1", escalationPath: [] }),
+  ]);
+  // A denial needs a reason; malformed decisions are refused before the store is touched
+  expect((await decide({ approvalId: "approval:ok", status: "denied" })).status).toBe(400);
+  expect((await decide({ approvalId: "approval:ok", status: "maybe" })).status).toBe(400);
+  expect((await decide({ status: "approved" })).status).toBe(400);
+
+  // decisionBy in the body is ignored: the request's approver decides, via the dashboard
+  const ok = await decide({ approvalId: "approval:ok", status: "approved", decisionBy: "session:claude-code:sess-1" });
+  expect(ok.status).toBe(200);
+  expect((await ok.json()).item).toMatchObject({
+    status: "approved",
+    decisionBy: "human:owner",
+    decidedVia: "dashboard",
+  });
+  // Single decision
+  const again = await decide({ approvalId: "approval:ok", status: "denied", reason: "changed my mind" });
+  expect(again.status).toBe(409);
+  // Routed only to the requester
+  expect((await decide({ approvalId: "approval:self", status: "approved" })).status).toBe(403);
+  expect((await decide({ approvalId: "approval:none", status: "approved" })).status).toBe(404);
+
+  const items = await gateApprovals(fleet).list();
+  expect(items.find((i) => i.id === "approval:self")).toMatchObject({ status: "pending", decider: null });
+  // Everything went to the fleet workspace's own files, not to the store URL of the environment
+  const { existsSync } = await import("node:fs");
+  expect(existsSync(join(root, "elsewhere.db"))).toBe(false);
+});
+
+it("records a denial with its reason", async () => {
+  await seed([gateRecord("approval:deny")]);
+  const res = await decide({ approvalId: "approval:deny", status: "denied", reason: "  not on a Friday " });
+  expect(res.status).toBe(200);
+  expect((await res.json()).item).toMatchObject({ status: "denied", decisionNote: "not on a Friday" });
+});
+
+it("shows a pending request past its expiry as expired", () => {
+  const item = toGateItem(gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() }));
+  expect(item.expired).toBe(true);
+});
+
+it("answers 404 without a fleet workspace, and creates none", async () => {
+  process.env.AWP_FLEET_DIR = join(root, "absent");
+  expect((await decide({ approvalId: "x", status: "approved" })).status).toBe(404);
+  expect(await (await GET()).json()).toMatchObject({ exists: false, items: [] });
+  const { existsSync } = await import("node:fs");
+  expect(existsSync(join(root, "absent"))).toBe(false);
+});

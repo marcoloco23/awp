@@ -61,6 +61,16 @@ function getWorkspaceRoot(): string {
 }
 
 /**
+ * Another workspace than `AWP_WORKSPACE` to read approvals from and decide
+ * them in, such as the gate's fleet workspace. With `ignoreEnvStore` its own
+ * files are used even when `AWP_STORE_URL` is set.
+ */
+export interface ApprovalWorkspace {
+  root: string;
+  ignoreEnvStore?: boolean;
+}
+
+/**
  * Report whether the dashboard is connected to a live `SocietyStore` URL or
  * file-backed workspace snapshots.
  */
@@ -78,12 +88,16 @@ export function getDashboardStoreMode(): DashboardStoreMode {
  */
 export async function readLiveApprovals(
   status?: ApprovalStatus,
-  storeOverride?: SocietyStore
+  storeOverride?: SocietyStore,
+  workspace?: ApprovalWorkspace
 ): Promise<ApprovalRecord[]> {
   return withWorkspaceStore(
-    getWorkspaceRoot(),
+    workspace?.root ?? getWorkspaceRoot(),
     (store) => store.approvals.list(status ? { status } : undefined),
-    { store: storeOverride }
+    workspace
+      ? // Only the approvals: the fleet workspace's event log can be long
+        { store: storeOverride, sections: ["approvals"], ignoreEnvStore: workspace.ignoreEnvStore }
+      : { store: storeOverride }
   );
 }
 
@@ -105,10 +119,11 @@ export async function decideLiveApproval(
     decisionBy?: string;
     decisionNote?: string;
   },
-  storeOverride?: SocietyStore
+  storeOverride?: SocietyStore,
+  workspace?: ApprovalWorkspace
 ): Promise<ApprovalRecord | null> {
   const outcome = await withWorkspaceStore(
-    getWorkspaceRoot(),
+    workspace?.root ?? getWorkspaceRoot(),
     async (store) => {
       const engine = new PolicyEngine({ store });
       try {
@@ -137,7 +152,12 @@ export async function decideLiveApproval(
       }
     },
     // File-backed workspaces only persist sessions opened with `mutate`
-    { store: storeOverride, mutate: true, sections: ["approvals", "events"] }
+    {
+      store: storeOverride,
+      mutate: true,
+      sections: ["approvals", "events"],
+      ignoreEnvStore: workspace?.ignoreEnvStore,
+    }
   );
   if ("error" in outcome) throw outcome.error;
   return outcome.approval;
