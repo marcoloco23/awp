@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { ApprovalDecisionError } from "@agent-workspace/agent";
+import { ApprovalDecisionError, ApprovalExpiredError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
 import {
-  ApprovalExpiredError,
   decideLiveApproval,
   LedgerIncompleteError,
   readLiveApprovals,

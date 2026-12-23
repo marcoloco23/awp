@@ -598,11 +598,17 @@ async function loadMetaMap<T>(path: string): Promise<Record<string, T>> {
   return Object.assign(Object.create(null), await loadJsonFile<Record<string, T>>(path));
 }
 
-function resolveSections(options?: MarkdownSnapshotOptions): ReadonlySet<SnapshotSection> {
-  if (!options?.sections || options.sections.length === 0) {
-    return ALL_SECTIONS;
-  }
-  return new Set(options.sections);
+/** Options a Markdown session passes on to its import and plans */
+interface SessionSnapshotOptions extends MarkdownSnapshotOptions {
+  /** Leave the event log out: the session loads it only when read, and appends to it */
+  withoutEvents?: boolean;
+}
+
+function resolveSections(options?: SessionSnapshotOptions): ReadonlySet<SnapshotSection> {
+  const sections =
+    !options?.sections || options.sections.length === 0 ? ALL_SECTIONS : new Set(options.sections);
+  if (!options?.withoutEvents) return sections;
+  return new Set([...sections].filter((section) => section !== "events"));
 }
 
 /**
@@ -962,11 +968,13 @@ export interface MarkdownSession {
   imported: SnapshotSummary;
   /**
    * Write what changed in the store since the import: the files of records that were
-   * created or modified, minus the files of records that were deleted. Every other
-   * file is left exactly as it is on disk. Before writing anything it throws
-   * `MarkdownConflictError` when one of those files changed on disk since the session
-   * first saw it, and `UnreadableFileError` when a file the import could not load is
-   * in the way. Call it once, at the end of the session.
+   * created or modified, minus the files of records that were deleted, and the events
+   * the session logged, appended to the end of the event log. Every other file is left
+   * exactly as it is on disk. Before writing anything it throws
+   * `MarkdownConflictError` when one of those files, or the end of the event log,
+   * changed on disk since the session first saw it, and `UnreadableFileError` when a
+   * file the import could not load is in the way. Call it once, at the end of the
+   * session.
    */
   commit(): Promise<{ written: string[]; deleted: string[] }>;
 }
@@ -1113,6 +1121,12 @@ async function readMetaMapStrict(path: string, label: string): Promise<Record<st
  * (`POLICY.md`, `docs/plan.md`) is not in the store, so the session wraps
  * `store.documents` to fingerprint such a file the first time its key is read or
  * written; from then on it is watched for changes like a loaded one.
+ *
+ * The event log is never rewritten: `commit()` appends the events the session logged.
+ * On a `SqliteStore` with an intact last event the log is not loaded either until the
+ * session reads it (`events.list`, `events.verifyChain`), so a session that only logs,
+ * such as an approval decision, costs the same however long the log is; the summary in
+ * `imported` then counts no events.
  */
 export async function openMarkdownSession(
   store: SocietyStore,
@@ -1126,12 +1140,24 @@ export async function openMarkdownSession(
     return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
   };
 
-  const seen = await fingerprintSectionFiles(workspaceRoot, sections, societiesDir);
-  const imported = await importMarkdown(workspaceRoot, store, options);
+  // The event log stays out of the plans: the session appends to it (see `commit`)
+  const withoutEvents: SessionSnapshotOptions = { ...options, withoutEvents: true };
+  const logPath = eventLogPath(workspaceRoot);
+  const withEvents = sectionEnabled(sections, "events");
+  const tail = withEvents ? await readLogTail(logPath) : undefined;
+  // Otherwise the import loads the whole log, and throws for one that does not verify
+  const lazyLog = tail !== undefined && store instanceof SqliteStore;
+
+  const seen = await fingerprintSectionFiles(
+    workspaceRoot,
+    resolveSections(withoutEvents),
+    societiesDir
+  );
+  const imported = await importMarkdown(workspaceRoot, store, lazyLog ? withoutEvents : options);
   // Both plans run the same guards with the same inputs: the files the import could
   // not load are protected, and only the documents it did load count as known
-  const planOptions: MarkdownSnapshotOptions = {
-    ...options,
+  const planOptions: SessionSnapshotOptions = {
+    ...withoutEvents,
     protectedFiles: imported.skipped,
     knownDocuments: (await store.documents.list()).map((doc) => doc.key),
   };
@@ -1139,6 +1165,33 @@ export async function openMarkdownSession(
   // A record loaded from a place the walk above does not cover is fingerprinted now
   for (const path of baseline.files.keys()) {
     if (!seen.has(path)) seen.set(path, await fingerprintOf(path));
+  }
+
+  // The last event on disk when the session opened: its own events come after it
+  const head = lazyLog ? tail.head : withEvents ? await store.events.latest() : null;
+  const events = store.events;
+  const listEvents = events.list;
+  if (lazyLog && head) {
+    insertVerifiedEvents(store, [head]);
+    // The rest of the log is loaded at the first read, under the session's own events.
+    // A read in a transaction that is rolled back loses the load, so look again each time.
+    let loading = Promise.resolve();
+    const loadLog = async (): Promise<void> => {
+      if (head.seq === 1 || (await listEvents.call(events, { toSeq: 1 })).length > 0) return;
+      const onDisk = await readEventLog(logPath);
+      if (onDisk[onDisk.length - 1]?.eventHash !== head.eventHash) {
+        throw new MarkdownConflictError(
+          label(logPath),
+          "the event log was changed on disk while the session was open."
+        );
+      }
+      insertVerifiedEvents(store, onDisk.slice(0, -1));
+    };
+    events.list = async (filter) => {
+      loading = loading.catch(() => undefined).then(loadLog);
+      await loading;
+      return listEvents.call(events, filter);
+    };
   }
 
   if (sectionEnabled(sections, "documents") || sectionEnabled(sections, "memory")) {
@@ -1165,6 +1218,20 @@ export async function openMarkdownSession(
 
   const commit = async (): Promise<{ written: string[]; deleted: string[] }> => {
     const current = await planExport(store, workspaceRoot, planOptions);
+
+    // The events the session logged, appended where the log ended when it opened
+    const logged = withEvents
+      ? await listEvents.call(events, { fromSeq: (head?.seq ?? 0) + 1 })
+      : [];
+    if (logged.length > 0) {
+      const now = await readLogTail(logPath);
+      if (!now || now.head?.eventHash !== head?.eventHash || now.lead !== (tail?.lead ?? "")) {
+        throw new MarkdownConflictError(
+          label(logPath),
+          "the event log was changed on disk while the session was open."
+        );
+      }
+    }
 
     // Decide everything before the first write, so a refusal leaves the workspace untouched.
     // Each file to be replaced or removed is read here and compared by content.
@@ -1243,7 +1310,13 @@ export async function openMarkdownSession(
       [societiesDir, "the societies folder"],
       [workspaceRoot, "the workspace"],
     ];
-    for (const path of [...writes.map(([p]) => p), ...deletes, ...merges.map(([p]) => p)]) {
+    const appended = logged.length > 0 ? [logPath] : [];
+    for (const path of [
+      ...writes.map(([p]) => p),
+      ...deletes,
+      ...merges.map(([p]) => p),
+      ...appended,
+    ]) {
       await assertWriteContained(path, roots, label(path));
     }
 
@@ -1256,8 +1329,12 @@ export async function openMarkdownSession(
     for (const [path, merged] of merges) {
       await safeWriteJson(path, merged);
     }
+    if (logged.length > 0) {
+      await mkdir(dirname(logPath), { recursive: true });
+      appendEventLines(logPath, tail?.lead ?? "", logged);
+    }
     return {
-      written: [...writes.map(([path]) => path), ...merges.map(([path]) => path)],
+      written: [...writes.map(([path]) => path), ...merges.map(([path]) => path), ...appended],
       deleted: deletes,
     };
   };
@@ -1692,35 +1769,17 @@ export async function importMarkdown(
   }
 
   if (sectionEnabled(sections, "events")) {
-    try {
-      const raw = await readFile(join(metaDir, "events.jsonl"), "utf-8");
-      const lines = raw
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const parsedEvents = lines.map((line) => JSON.parse(line) as EventRecord);
-      if (parsedEvents.length > 0) {
-        const verification = verifyEventChain(parsedEvents);
-        if (!verification.valid) {
-          throw new Error(
-            `EventLog integrity check failed during Markdown import: ${verification.reason}`
-          );
-        }
-        const appended = await store.events.appendBatch(
-          parsedEvents.map((e) => ({
-            type: e.type,
-            actorDid: e.actorDid,
-            payload: e.payload,
-            timestamp: e.timestamp,
-          }))
-        );
-        summary.events = appended.length;
-      }
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT") {
-        throw err;
-      }
+    const parsedEvents = await readEventLog(join(metaDir, "events.jsonl"));
+    if (parsedEvents.length > 0) {
+      const appended = await store.events.appendBatch(
+        parsedEvents.map((e) => ({
+          type: e.type,
+          actorDid: e.actorDid,
+          payload: e.payload,
+          timestamp: e.timestamp,
+        }))
+      );
+      summary.events = appended.length;
     }
   }
 
@@ -1856,6 +1915,105 @@ async function readLastLine(
   }
 }
 
+/** The path of a workspace's event log */
+function eventLogPath(workspaceRoot: string): string {
+  return join(workspaceRoot, STORE_META_DIR, "events.jsonl");
+}
+
+/**
+ * The events of a log, parsed and verified; none when there is no log. Throws
+ * when a line is not JSON or the chain does not verify.
+ */
+async function readEventLog(path: string): Promise<EventRecord[]> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf-8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw err;
+  }
+  const events = raw
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as EventRecord);
+  if (events.length > 0) {
+    const verification = verifyEventChain(events);
+    if (!verification.valid) {
+      throw new Error(`EventLog integrity check failed during Markdown import: ${verification.reason}`);
+    }
+  }
+  return events;
+}
+
+/** Is `value`, parsed from a line of the log, an event whose hash matches its fields? */
+function isIntactEvent(value: unknown): value is EventRecord {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as EventRecord).eventHash === computeEventHash(value as EventRecord)
+  );
+}
+
+/**
+ * The last event of a log (null for a log without events) and the line end it
+ * lacks, if any; undefined when the last line is not an intact event.
+ */
+async function readLogTail(
+  path: string
+): Promise<{ head: EventRecord | null; lead: string } | undefined> {
+  const last = await readLastLine(path);
+  if (last === null || last.line === "") return { head: null, lead: "" };
+  let event: unknown;
+  try {
+    event = JSON.parse(last.line);
+  } catch {
+    return undefined;
+  }
+  return isIntactEvent(event) ? { head: event, lead: last.terminated ? "" : "\n" } : undefined;
+}
+
+/**
+ * Write events at the end of the log, after `lead`. One write in append mode: the
+ * lines land whole or not at all. Synchronous, so that no timer of the caller runs
+ * between the write and the code that follows this call.
+ */
+function appendEventLines(path: string, lead: string, records: EventRecord[]): void {
+  appendFileSync(path, lead + records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+}
+
+/**
+ * Put events of a verified log into a session's store as they are, seq and hashes
+ * included: all of them or, when an insert fails, none. A savepoint works inside and
+ * outside a transaction of the store.
+ */
+function insertVerifiedEvents(store: SqliteStore, records: EventRecord[]): void {
+  const db = store.getRawDatabase();
+  const insert = db.prepare(
+    `INSERT INTO awp_events (seq, timestamp, type, actor_did, payload_json, prev_hash, event_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  db.exec("SAVEPOINT awp_event_log;");
+  try {
+    for (const r of records) {
+      insert.run(
+        r.seq,
+        r.timestamp,
+        r.type,
+        r.actorDid,
+        JSON.stringify(r.payload),
+        r.prevHash,
+        r.eventHash
+      );
+    }
+    db.exec("RELEASE SAVEPOINT awp_event_log;");
+  } catch (err) {
+    db.exec("ROLLBACK TO SAVEPOINT awp_event_log;");
+    db.exec("RELEASE SAVEPOINT awp_event_log;");
+    throw err;
+  }
+}
+
 /**
  * Append events at the end of a workspace's event log, continuing its hash
  * chain. Only the last line of the log is read, so the cost of an append does
@@ -1870,7 +2028,7 @@ export async function appendEventLogFile(
   options: AppendEventsOptions = {}
 ): Promise<EventRecord[]> {
   if (inputs.length === 0) return [];
-  const path = join(workspaceRoot, STORE_META_DIR, "events.jsonl");
+  const path = eventLogPath(workspaceRoot);
   const refuse = (): never => {
     throw new Error(`Cannot append to ${path}: its last line is not an intact event`);
   };
@@ -1882,18 +2040,13 @@ export async function appendEventLogFile(
   for (let repairs = 0; ; repairs++) {
     const last = await readLastLine(path);
     if (last === null || last.line === "") break;
-    let event: EventRecord | undefined;
+    let event: unknown;
     try {
-      event = JSON.parse(last.line) as EventRecord;
+      event = JSON.parse(last.line);
     } catch {
       // Not an event: handled below
     }
-    const intact =
-      event !== undefined &&
-      event !== null &&
-      typeof event === "object" &&
-      event.eventHash === computeEventHash(event);
-    if (intact && event) {
+    if (isIntactEvent(event)) {
       if (!last.terminated) {
         if (!options.repairTornTail) refuse();
         lead = "\n";
@@ -1924,8 +2077,6 @@ export async function appendEventLogFile(
     records.push({ ...fields, eventHash: prevHash });
   }
   await mkdir(dirname(path), { recursive: true });
-  // One write in append mode: the lines land whole or not at all. Synchronous, so that no
-  // timer of the caller runs between the write and the code that follows this call.
-  appendFileSync(path, lead + records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  appendEventLines(path, lead, records);
   return records;
 }

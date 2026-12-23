@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresStore } from "@agent-workspace/store";
-import { PolicyEngine } from "./policy-engine.js";
+import { ApprovalExpiredError, PolicyEngine } from "./policy-engine.js";
 
 const url = process.env.AWP_TEST_POSTGRES_URL;
 
@@ -63,6 +63,27 @@ describe.runIf(url)("PolicyEngine approvals on a real PostgreSQL server", () => 
       expect(await consumedEvents(call.approvalId)).toHaveLength(1);
     }
     expect((await store.events.verifyChain()).valid).toBe(true);
+  });
+
+  it("refuses a decision on a request past its expiry and writes nothing", async () => {
+    let at = new Date();
+    const timed = new PolicyEngine({
+      store,
+      mode: "enforced",
+      policy: { approvals: { highBlastRadiusTools: ["wire_money"], approvalTtlMs: 60_000 } },
+      now: () => at,
+    });
+    const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 300, run: id } };
+    const approval = (await timed.authorizeToolCall(call)).approval!;
+    at = new Date(Date.parse(approval.expiresAt!));
+    await expect(
+      timed.decideApproval(approval.id, { status: "approved", decisionBy: "user:owner" })
+    ).rejects.toBeInstanceOf(ApprovalExpiredError);
+    expect((await store.approvals.get(approval.id))?.status).toBe("pending");
+    const decided = (await store.events.list({ type: "APPROVAL_DECIDED" })).filter(
+      (e) => e.payload.approvalId === approval.id
+    );
+    expect(decided).toHaveLength(0);
   });
 
   it("opens one pending request for concurrent identical calls", async () => {
