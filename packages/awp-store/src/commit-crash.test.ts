@@ -199,6 +199,43 @@ describe("a store session killed while it commits", () => {
     expect(await stateAfterRecovery()).toMatchObject({ status: "approved", decided: 1 });
   });
 
+  it("writes nothing of the commit when one of its files was changed by a writer outside any session", async () => {
+    expect(await killedSession("approvals.json")).toBe("SIGKILL");
+    const direct = JSON.stringify([{ ...agent, status: "active", name: "written directly" }]);
+    await writeFile(store("agents.json"), direct);
+    const err = await withWorkspaceStore(root, async () => undefined, {
+      mutate: true,
+      sections: ["approvals"],
+    }).catch((e: unknown) => e as Error);
+    expect(err?.message).toMatch(explainsRecord);
+    expect(err?.message).toMatch(
+      /agents\.json is [0-9a-f]{64}, the commit found absent and writes [0-9a-f]{64}/
+    );
+    expect(await readFile(store("agents.json"), "utf-8")).toBe(direct);
+    const approvals = JSON.parse(
+      await readFile(store("approvals.json"), "utf-8")
+    ) as ApprovalRecord[];
+    expect(approvals.find((a) => a.id === pending.id)?.status).toBe("pending");
+    expect(await recordLeft()).toBe(true);
+
+    // The file the commit found was absent: removing it lets the commit finish
+    await rm(store("agents.json"));
+    expect(await stateAfterRecovery()).toMatchObject({ status: "approved", agent: "quarantined" });
+    expect(await recordLeft()).toBe(false);
+  });
+
+  it("refuses to finish a commit into another societies folder", async () => {
+    const elsewhere = join(root, "..", `${root.split("/").pop()}-societies`);
+    await plantRecord([{ in: "societies", path: "s1/society.json", content: "{}" }], {
+      societiesRoot: elsewhere,
+    });
+    await expect(
+      withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] })
+    ).rejects.toThrow(new RegExp(`societies folder[^]*${elsewhere}[^]*${join(root, "societies")}`));
+    await expect(readdir(join(root, "societies"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await recordLeft()).toBe(true);
+  });
+
   it("does not undo a later change once it finished a commit", async () => {
     const other = { ...pending, id: "approval:other" };
     await withWorkspaceStore(root, (s) => s.approvals.create(other), {
@@ -349,13 +386,19 @@ describe("a commit that cannot be finished", () => {
 });
 
 /** Write a commit record whose last event is the log's last event */
-async function plantRecord(write: unknown[], extra: Record<string, unknown> = {}): Promise<void> {
+async function plantRecord(write: object[], extra: Record<string, unknown> = {}): Promise<void> {
   await mkdir(store(), { recursive: true });
   const lines = (await readFile(store("events.jsonl"), "utf-8")).trimEnd().split("\n");
   const { seq, eventHash } = JSON.parse(lines[lines.length - 1]) as EventRecord;
   await writeFile(
     store("commit.json"),
-    JSON.stringify({ lastEvent: { seq, eventHash }, write, delete: [], ...extra })
+    JSON.stringify({
+      lastEvent: { seq, eventHash },
+      societiesRoot: join(root, "societies"),
+      write: write.map((file) => ({ before: "absent", ...file })),
+      delete: [],
+      ...extra,
+    })
   );
 }
 

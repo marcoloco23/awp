@@ -1151,12 +1151,13 @@ export async function openMarkdownSession(
   };
 
   /** A path the commit writes, relative to the root it is in, with `/` between segments */
-  const commitFile = (path: string): CommitFile => {
+  const commitFile = async (path: string): Promise<CommitFile> => {
     const rel = relative(workspaceRoot, path);
     const inWorkspace = !rel.startsWith("..") && !isAbsolute(rel);
     return {
       in: inWorkspace ? "workspace" : "societies",
       path: (inWorkspace ? rel : relative(societiesDir, path)).split(sep).join("/"),
+      before: await contentHash(path),
     };
   };
   const roots: [string, string][] = [
@@ -1353,9 +1354,13 @@ export async function openMarkdownSession(
       const last = logged[logged.length - 1];
       const record: CommitRecord = {
         lastEvent: { seq: last.seq, eventHash: last.eventHash },
-        write: files.map(([path, content]) => ({ ...commitFile(path), content })),
-        delete: deletes.map(commitFile),
+        societiesRoot: resolve(societiesDir),
+        write: [],
+        delete: [],
       };
+      for (const [path, content] of files)
+        record.write.push({ ...(await commitFile(path)), content });
+      for (const path of deletes) record.delete.push(await commitFile(path));
       // A record the next session would refuse is not written, and neither is anything else
       for (const file of [...record.write, ...record.delete]) {
         try {
@@ -1966,11 +1971,15 @@ async function readLastLine(
 /**
  * What a commit that logged events still has to write. It is written before the
  * events are appended and removed once every file is written; a session that finds
- * it finishes the commit when the events are in the log, and drops it when not.
+ * it finishes the commit when the events are in the log, and drops it when not. A
+ * file that changed since the commit started (neither its content then nor the
+ * commit's) holds the whole commit back: see `finishInterruptedCommit`.
  */
 interface CommitRecord {
   /** The last event the commit appended */
   lastEvent: { seq: number; eventHash: string };
+  /** The societies folder of the session, absolute */
+  societiesRoot: string;
   write: (CommitFile & { content: string })[];
   delete: CommitFile[];
 }
@@ -1979,7 +1988,23 @@ interface CommitRecord {
 interface CommitFile {
   in: "workspace" | "societies";
   path: string;
+  /** The file's content hash when the commit started (`contentHash`) */
+  before: string;
 }
+
+/** The SHA-256 of a file's bytes, hex; `ABSENT` when there is no such file */
+async function contentHash(path: string): Promise<string> {
+  try {
+    return createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return ABSENT;
+    throw err;
+  }
+}
+
+const ABSENT = "absent";
 
 function commitRecordPath(workspaceRoot: string): string {
   return join(workspaceRoot, STORE_META_DIR, "commit.json");
@@ -2097,10 +2122,22 @@ async function finishInterruptedCommit(
     if (
       typeof lastEvent?.seq !== "number" ||
       typeof lastEvent.eventHash !== "string" ||
-      !Array.isArray(record?.write) ||
-      !Array.isArray(record?.delete)
+      typeof record?.societiesRoot !== "string" ||
+      !Array.isArray(record.write) ||
+      !Array.isArray(record.delete) ||
+      ![...record.write, ...record.delete].every((file) => typeof file?.before === "string")
     ) {
       return refuse("it is not a commit record");
+    }
+    const societiesRoot = resolve(societiesDir);
+    if (
+      record.societiesRoot !== societiesRoot &&
+      [...record.write, ...record.delete].some((file) => file.in === "societies")
+    ) {
+      refuse(
+        `it writes into the societies folder ${record.societiesRoot}, but this session's ` +
+          `societies folder is ${societiesRoot}; open a writing session with that societies folder`
+      );
     }
     const target = (file: unknown): string => {
       try {
@@ -2109,11 +2146,12 @@ async function finishInterruptedCommit(
         return refuse(errorText(err));
       }
     };
-    const files = record.write.map((file): [string, string] => {
-      if (typeof file?.content !== "string") refuse("an entry has no content");
+    const { write, delete: remove } = record;
+    const files = write.map((file): [string, string] => {
+      if (typeof file.content !== "string") refuse("an entry has no content");
       return [target(file), file.content];
     });
-    const deletes = record.delete.map(target);
+    const deletes = remove.map(target);
     for (const path of [...files.map(([p]) => p), ...deletes]) {
       await assertWriteContained(path, roots, label(path));
     }
@@ -2134,6 +2172,33 @@ async function finishInterruptedCommit(
       }
     });
     if (logged) {
+      // A file that is neither as the commit found it nor as the commit writes it was
+      // changed by someone else since: then nothing of the commit is written
+      const changed: string[] = [];
+      const expect = [
+        ...files.map(([path, content], i): [string, string, string] => [
+          path,
+          write[i].before,
+          createHash("sha256").update(content, "utf-8").digest("hex"),
+        ]),
+        ...deletes.map((path, i): [string, string, string] => [path, remove[i].before, ABSENT]),
+      ];
+      for (const [path, before, after] of expect) {
+        const now = await contentHash(path).catch((err: unknown) =>
+          refuse(`reading ${label(path)} failed: ${errorText(err)}`, err)
+        );
+        if (now !== before && now !== after) {
+          changed.push(`${label(path)} is ${now}, the commit found ${before} and writes ${after}`);
+        }
+      }
+      if (changed.length > 0) {
+        refuse(
+          `files changed since that commit started (SHA-256 of their content, or "${ABSENT}"): ` +
+            `${changed.join("; ")}. Nothing of the commit was written. To keep the commit, put ` +
+            "back what it found (remove a file it found absent); to keep the files as they are, " +
+            "move the record away"
+        );
+      }
       await applyCommit(files, deletes, (path, err) =>
         refuse(`writing ${label(path)} failed: ${errorText(err)}`, err)
       );
