@@ -4,7 +4,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -743,5 +743,51 @@ describe("sidecar metadata for names that shadow Object.prototype members", () =
     expect(o?.policy).toEqual({ maxSpawnDepth: 3 });
     expect(c?.societyId).toBe("soc-x");
     expect(r?.integrity ?? r?.reporterIntegrity).toEqual(integrity);
+  });
+});
+
+describe("record directories that are symbolic links", () => {
+  const CASES: [string, string, string, Write][] = [
+    ["artifacts", "artifacts", "artifacts", (store) => store.artifacts.upsert(artifact("planted"))],
+    ["contracts", "contracts", "contracts", (store) => store.contracts.upsert(contract("planted"))],
+    ["reputation", "reputation", "reputation", (store) => store.reputation.upsert(reputation("planted"))],
+    ["projects/x/tasks", "projects/x/tasks", "tasks", (store) => store.tasks.upsert(task("x", "planted"))],
+  ];
+
+  for (const [name, linkPath, section, write] of CASES) {
+    it(`a write is refused when ${name}/ leads outside the workspace, and nothing outside changes`, async () => {
+      const { outer, ws } = await makeWorkspace();
+      const elsewhere = join(outer, "elsewhere");
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(join(elsewhere, "keep.txt"), "keep\n");
+      await mkdir(join(ws, linkPath, ".."), { recursive: true });
+      if (name === "projects/x/tasks") {
+        await writeFile(
+          join(ws, "projects", "x.md"),
+          "---\ntype: project\nid: project:x\nstatus: active\n---\n\nx\n"
+        );
+      }
+      await symlink(elsewhere, join(ws, linkPath), "dir");
+      const before = await snapshotTree(elsewhere);
+
+      await expect(
+        withWorkspaceStore(ws, (store) => write(store, ""), {
+          mutate: true,
+          sections: [section as never, ...(section === "tasks" ? ["projects" as never] : [])],
+        })
+      ).rejects.toThrow(/symbolic link .*outside/);
+      expect(await snapshotTree(elsewhere)).toEqual(before);
+    });
+  }
+
+  it("a record directory linked to another place inside the workspace still works", async () => {
+    const { ws } = await makeWorkspace();
+    await mkdir(join(ws, "store", "artifacts-real"), { recursive: true });
+    await symlink(join(ws, "store", "artifacts-real"), join(ws, "artifacts"), "dir");
+    await withWorkspaceStore(ws, (store) => store.artifacts.upsert(artifact("kept")), {
+      mutate: true,
+      sections: ["artifacts"],
+    });
+    expect(existsSync(join(ws, "store", "artifacts-real", "kept.md"))).toBe(true);
   });
 });
