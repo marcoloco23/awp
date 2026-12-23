@@ -627,8 +627,10 @@ program
 // awp dashboard
 program
   .command("dashboard")
-  .description("Launch the governance dashboard (read-only web UI)")
+  .description("Launch the governance dashboard (web UI that shows the workspace and decides approval requests)")
   .option("-p, --port <port>", "Port number", "3000")
+  .option("--host <addr>", "Address to listen on (default 127.0.0.1; anything else is reachable from the network)")
+  .option("--dev", "Run the Next.js development server instead of the production build")
   .option("-w, --workspace <path>", "Path to AWP workspace (defaults to cwd)")
   .action(dashboardCommand);
 

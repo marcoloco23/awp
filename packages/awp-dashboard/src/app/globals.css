@@ -40,6 +40,13 @@
   --rep-mid: #fbbf24;
   --rep-low: #f87171;
 
+  /* Gate classes: categorical slots 1-3, validated for colour-vision deficiency on this surface */
+  --gate-c1: #338ced;
+  --gate-c2: #e76624;
+  --gate-c3: #00a888;
+  --gate-other: #7b8da4;
+  --gate-allow: #4b6584;
+
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
@@ -86,6 +93,12 @@
   --rep-high: #10b981;
   --rep-mid: #f59e0b;
   --rep-low: #ef4444;
+
+  --gate-c1: #257de0;
+  --gate-c2: #f47230;
+  --gate-c3: #00b894;
+  --gate-other: #94a3b8;
+  --gate-allow: #a9b8c9;
 
   color-scheme: light;
 }

@@ -30,9 +30,20 @@ export AWP_WORKSPACE=/path/to/your/workspace
 
 # Run the dashboard
 npm run dev --workspace=packages/awp-dashboard
+# or, from a workspace, the production server: awp dashboard
 
-# Opens at http://localhost:3000
+# Opens at http://127.0.0.1:3000
 ```
+
+### Access
+
+The dashboard approves and denies requests, so it is for this machine only:
+
+- `awp dashboard` runs the production server (`next start`, building first when there is no build or the sources are newer) on `127.0.0.1`; `awp dashboard --dev` runs `next dev` instead. `npm run dev` / `npm run start` also listen on `127.0.0.1`.
+- `awp dashboard --host <addr>` binds elsewhere, sets `AWP_DASHBOARD_EXPOSED=1` and prints a warning. The Host and Origin checks below are not authentication: anyone who can reach that address can read the ledger and decide approvals. If you start Next yourself on a network address, set `AWP_DASHBOARD_EXPOSED=1` too.
+- Every request must carry a `Host` of `localhost`, `127.x.x.x` or `[::1]` (any port), or a name listed in `AWP_DASHBOARD_ALLOWED_HOSTS`. Others get 403, which stops DNS rebinding. The list takes exact names, `name` or `name:port`; there are no wildcards.
+- A change (POST, PUT, PATCH, DELETE) is taken only from the dashboard's own pages: its `Origin` must match the `Host`, or, without an `Origin`, `Sec-Fetch-Site` must be `same-origin`. A request with neither header, such as curl, is taken only on a loopback `Host`, and never with `AWP_DASHBOARD_EXPOSED=1`. The body must be `application/json` (415 otherwise), so a form on another site cannot post one.
+- The checks run in `src/middleware.ts` for every page and route and again in each route that changes state, all through `src/lib/request-guard.ts`. The client's socket address is not checked: Next does not expose it to route handlers or middleware.
 
 ## Environment Variables
 
@@ -40,12 +51,16 @@ npm run dev --workspace=packages/awp-dashboard
 |----------|-------------|---------|
 | `AWP_STORE_URL` | Live approval store connection (SQLite or PostgreSQL) | Workspace files |
 | `AWP_WORKSPACE` | Path to the AWP workspace to display | Current directory |
+| `AWP_FLEET_DIR` | Fleet workspace the Gate section reads | `~/.awp/fleet` |
+| `AWP_DASHBOARD_ALLOWED_HOSTS` | Host names besides localhost the dashboard answers to, comma separated (`name` or `name:port`, exact, no wildcards) | none |
+| `AWP_DASHBOARD_EXPOSED` | `1` when the server listens on a network address: changes then need the dashboard's own Origin | set by `awp dashboard --host` |
 
 ## Pages
 
 | Route | Description |
 |-------|-------------|
 | `/` | Overview dashboard with identity, projects, tasks |
+| `/gate` | What the shadow gate saw, its health and the ledger's integrity; also `/gate/breakdowns`, `/gate/what-if`, `/gate/approvals` |
 | `/projects` | Project list |
 | `/projects/[slug]` | Project detail with tasks |
 | `/reputation` | Agent reputation list |
