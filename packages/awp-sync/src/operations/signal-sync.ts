@@ -167,9 +167,8 @@ async function importSignalsLocked(
           (s) => `${s.source}:${s.dimension}:${s.timestamp}`
         )
       );
-      if (signals.every((e) => present.has(`${e.signal.source}:${e.signal.dimension}:${e.signal.timestamp}`))) {
-        continue;
-      }
+      const key = ({ signal: s }: ExportedSignal) => `${s.source}:${s.dimension}:${s.timestamp}`;
+      if (signals.every((e) => present.has(key(e)))) continue;
       // Update existing profile
       const imported = await updateExistingProfile(join(repDir, found.file), signals);
       totalImported += imported;
