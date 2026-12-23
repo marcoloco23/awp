@@ -10,6 +10,8 @@
 import { gateEnforceMain, gateHookMain, gatePostMain } from "./lib/gate-hook.js";
 
 // `--enforce`: the synchronous hook that can stop a call. `--post`: its PostToolUse side.
-if (process.argv.includes("--enforce")) void gateEnforceMain();
+// `--user`: installed in the user's settings; acts only in the fleet's installed projects.
+const userScope = process.argv.includes("--user");
+if (process.argv.includes("--enforce")) void gateEnforceMain({ userScope });
 else if (process.argv.includes("--post")) void gatePostMain();
-else void gateHookMain();
+else void gateHookMain({ userScope });

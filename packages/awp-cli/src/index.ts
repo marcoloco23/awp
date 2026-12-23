@@ -859,19 +859,28 @@ gate
 
 gate
   .command("install")
-  .description("Add the gate hook to a project's .claude/settings.local.json")
-  .argument("<project-dir>", "Project directory")
-  .option("--print", "Show the settings file it would write, without writing")
+  .description(
+    "Add the gate hook to a project's .claude/settings.local.json, and to those of its git worktrees"
+  )
+  .argument("[project-dir]", "Project directory")
+  .option("--print", "Show the settings files it would write, without writing")
   .option("--sync", "Let Claude Code wait for the hook instead of running it in the background")
   .option("--enforce", "Install the hook that can stop a call in a class set to enforce")
   .option("--strict", "With --enforce: block the tool call when the hook itself fails or times out")
+  .option(
+    "--user",
+    "Instead of a project: one hook in ~/.claude/settings.json that acts only in the installed projects' repositories"
+  )
   .action(gateInstallCommand);
 
 gate
   .command("uninstall")
-  .description("Remove the gate hook from a project's .claude/settings.local.json")
-  .argument("<project-dir>", "Project directory")
-  .option("--print", "Show the settings file it would write, without writing")
+  .description(
+    "Remove the gate hook from a project's .claude/settings.local.json, and from those of its git worktrees"
+  )
+  .argument("[project-dir]", "Project directory")
+  .option("--print", "Show the settings files it would write, without writing")
+  .option("--user", "Remove the user-level hook from ~/.claude/settings.json")
   .action(gateUninstallCommand);
 
 gate

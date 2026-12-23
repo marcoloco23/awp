@@ -9,6 +9,7 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   statSync,
@@ -187,6 +188,88 @@ export function gitInfo(dir: string): { branch?: string; repo?: string } {
     }
   } catch {
     return {};
+  }
+}
+
+/** Marks the gate's handler in a settings file, so install and uninstall find exactly it */
+export const GATE_HOOK_MARK = "# awp-shadow-gate";
+
+/**
+ * The git directories of the installed projects, one per line, in the fleet
+ * workspace: what the user-level hook asks before it does anything.
+ */
+export const USER_REPOS_FILE = "gate/user-repos";
+
+/**
+ * The git directory shared by every worktree of the repository that contains
+ * `dir`, resolved, read from its files. Undefined outside a repository.
+ */
+export function gitCommonDir(dir: string): string | undefined {
+  try {
+    for (let at = resolve(dir); ; at = dirname(at)) {
+      const dotGit = join(at, ".git");
+      if (existsSync(dotGit)) {
+        let gitDir = dotGit;
+        if (statSync(dotGit).isFile()) {
+          const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf-8"));
+          if (!pointer) return undefined;
+          gitDir = isAbsolute(pointer[1]) ? pointer[1] : resolve(at, pointer[1]);
+          try {
+            const common = readFileSync(join(gitDir, "commondir"), "utf-8").trim();
+            gitDir = isAbsolute(common) ? common : resolve(gitDir, common);
+          } catch {
+            // A submodule: its own git directory
+          }
+        }
+        return realpathSync(gitDir);
+      }
+      if (dirname(at) === at) return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * For the user-level hook: true when the call's directory is in a repository
+ * of an installed project, and the session does not already run the gate's
+ * project hook from its own settings (the directory it started in,
+ * `CLAUDE_PROJECT_DIR`, or the top of that checkout), which would count the
+ * call twice. For the enforcing user-level hook only a project hook that
+ * enforces counts. Reads two or three small files; never throws.
+ */
+export function userScopeAllows(
+  fleet: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  enforce = false
+): boolean {
+  try {
+    const common = gitCommonDir(cwd);
+    if (common === undefined) return false;
+    const listed = readFileSync(join(fleet, USER_REPOS_FILE), "utf-8").split("\n");
+    if (!listed.includes(common)) return false;
+    const started = env.CLAUDE_PROJECT_DIR;
+    if (started) {
+      const tops = [resolve(started)];
+      for (let at = resolve(started); dirname(at) !== at; at = dirname(at))
+        if (existsSync(join(at, ".git"))) {
+          tops.push(at);
+          break;
+        }
+      for (const dir of tops) {
+        try {
+          const local = readFileSync(join(dir, ".claude", "settings.local.json"), "utf-8");
+          if (local.includes(enforce ? `--enforce 2>/dev/null ${GATE_HOOK_MARK}` : GATE_HOOK_MARK))
+            return false;
+        } catch {
+          // No local settings there
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
