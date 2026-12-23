@@ -4,7 +4,7 @@ The persistence layer of the [Agent Workspace Protocol](https://github.com/marco
 
 - `SqliteStore`: a local SQLite file, through Node.js's built-in `node:sqlite`.
 - `PostgresStore`: a shared PostgreSQL database.
-- The Markdown workspace files themselves, through `withWorkspaceStore`, which loads a workspace, runs your callback and, with `{ mutate: true }`, writes back only the files of the records that changed, under the workspace lock. Events the callback logs are appended to the event log, which is loaded only if the callback reads events.
+- The Markdown workspace files themselves, through `withWorkspaceStore`, which loads a workspace, runs your callback and, with `{ mutate: true }`, writes back only the files of the records that changed, under the workspace lock. Events the callback logs are appended to the event log, which is loaded only if the callback reads events. They are appended before the files are written; if the process stops in between, the next writing session finishes the commit from `.awp/store/commit.json`, unless a file of it was changed meanwhile, which stops writing sessions until resolved (`interruptedCommitPending` tells readers a commit is waiting). The record and the events are flushed to disk first; the order is guaranteed for a killed process, and on power loss only up to the files themselves (see CHANGELOG 0.12.0). The record holds the new content of every file, about 3 to 9 % larger after JSON escaping.
 
 Every store keeps a hash-chained event log that `events.verifyChain()` checks.
 

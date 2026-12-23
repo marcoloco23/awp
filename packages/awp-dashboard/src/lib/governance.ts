@@ -8,6 +8,8 @@
 
 import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import {
+  interruptedCommitPending,
+  MarkdownConflictError,
   withWorkspaceStore,
   type AgentRecord,
   type ApprovalRecord,
@@ -86,6 +88,22 @@ export function getDashboardStoreMode(): DashboardStoreMode {
 }
 
 /**
+ * One line for the approvals pages when a store session of the workspace files was
+ * stopped in the middle of a commit: until the next decision (or other writing
+ * session) finishes it, the files read here can be one step behind the event log.
+ * Null when there is none, and when the approvals come from a live store.
+ */
+export async function interruptedCommitNotice(
+  workspace?: ApprovalWorkspace
+): Promise<string | null> {
+  if (getDashboardStoreMode().storeUrlConfigured && !workspace?.ignoreEnvStore) return null;
+  const pending = await interruptedCommitPending(workspace?.root ?? getWorkspaceRoot());
+  return pending
+    ? "An interrupted commit is pending (.awp/store/commit.json): what is shown here can be one step behind the event log until the next decision finishes it."
+    : null;
+}
+
+/**
  * List HitL approval records from the active `SocietyStore`.
  */
 export async function readLiveApprovals(
@@ -137,6 +155,16 @@ async function lastLineIncomplete(root: string): Promise<boolean> {
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * The answer to a decision whose session found a file it writes changed on disk
+ * meanwhile (`MarkdownConflictError`): nothing was written, and deciding again
+ * works on what is there now.
+ */
+export function decisionConflictMessage(err: MarkdownConflictError): string {
+  const what = err.path.endsWith("events.jsonl") ? "The event log" : err.path;
+  return `${what} changed on disk while deciding; nothing was written. Try again.`;
 }
 
 /**

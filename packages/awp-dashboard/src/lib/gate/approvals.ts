@@ -14,6 +14,7 @@
  * `GateApprovals` and `GateApprovalItem`.
  */
 
+import { isPastExpiry } from "@agent-workspace/agent";
 import type { ApprovalRecord, SocietyStore } from "@agent-workspace/store";
 import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 import { approvalDecider } from "@/lib/review";
@@ -54,10 +55,8 @@ const sessionOf = (actorDid: string): string | undefined =>
 /** The queue's view of an approval record; gate fields come from its tool arguments */
 export function toGateItem(record: ApprovalRecord, now: Date = new Date()): GateApprovalItem {
   const args = record.toolArgs ?? {};
-  const expired =
-    record.status === "pending" &&
-    record.expiresAt !== undefined &&
-    Date.parse(record.expiresAt) <= now.getTime();
+  // The engine's rule, so the queue shows as expired what deciding refuses as expired
+  const expired = record.status === "pending" && isPastExpiry(record.expiresAt, now.getTime());
   return {
     id: record.id,
     status: record.status,
