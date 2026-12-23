@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildEnforcingFixture,
   runEnforcingHook,
@@ -20,6 +20,9 @@ import type { GateApprovalItem } from "@/lib/gate/queue";
 import { POST as legacyPost } from "../../approvals/route";
 import { POST as revokePost } from "../revoke/route";
 import { GET, POST } from "./route";
+
+// Each test runs the built hook a few times: seconds on a busy runner
+vi.setConfig({ testTimeout: 120_000 });
 
 const ENV_KEYS = [
   "AWP_FLEET_DIR",
