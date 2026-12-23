@@ -981,3 +981,113 @@ describe("worktrees Claude Code creates: .worktreeinclude", () => {
     );
   });
 });
+
+describe("two hooks for one tool call (the parent session's and the worktree's)", () => {
+  const allEvents = async (type: string): Promise<EventRecord[]> => {
+    const text = await readFile(join(FLEET, ".awp", "store", "events.jsonl"), "utf-8").catch(
+      () => ""
+    );
+    return text
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as EventRecord)
+      .filter((e) => e.type === type);
+  };
+  /** Run each command at once with the same hook input, as Claude Code runs matching hooks in parallel */
+  const together = (commands: string[], stdin: string): Promise<CliResult[]> =>
+    Promise.all(
+      commands.map((command) =>
+        run("sh", ["-c", command], { cwd: MAIN, stdin, env: { CLAUDE_PROJECT_DIR: MAIN } })
+      )
+    );
+  const decision = (r: CliResult): string | undefined =>
+    r.stdout === ""
+      ? undefined
+      : (JSON.parse(r.stdout) as { hookSpecificOutput: { permissionDecision: string } })
+          .hookSpecificOutput.permissionDecision;
+
+  it("count and record the call once in shadow mode; the same id again later is a new call", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const command = await gateCommand(settingsOf(MAIN));
+    for (let round = 0; round < 4; round++) {
+      for (const r of await together(
+        [command, command, command],
+        preToolUse(MAIN, "Read", { file_path: "README" }, `toolu_read_${round}`)
+      ))
+        expect(r).toMatchObject({ code: 0, stdout: "", stderr: "" });
+      await together(
+        [command, command, command],
+        preToolUse(MAIN, "Bash", { command: "git push origin main" }, `toolu_push_${round}`)
+      );
+    }
+    expect((await tallyLines()).filter((l) => l === "Read")).toHaveLength(4);
+    expect(await events()).toHaveLength(4);
+    // One after the other is not a second hook of the same call: counted again, as before
+    await together([command], preToolUse(MAIN, "Read", {}, "toolu_read_0"));
+    expect((await tallyLines()).filter((l) => l === "Read")).toHaveLength(5);
+  });
+
+  it("give the same decision in enforce mode, create one request and use one approval once", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gateIn(["key", "init", "--passphrase-stdin"], `${PASS}\n`)).code).toBe(0);
+    const mode = await gateIn(
+      ["mode", "push-merge-main", "enforce", "--passphrase-stdin"],
+      `${PASS}\n`
+    );
+    expect(mode.code, mode.stderr).toBe(0);
+    expect((await gate(["install", "--enforce", MAIN])).code).toBe(0);
+    const command = await gateCommand(settingsOf(MAIN));
+    const push = { command: "git push origin main" };
+
+    const first = await together([command, command], preToolUse(MAIN, "Bash", push, "toolu_e1"));
+    expect(first.map(decision)).toEqual(["deny", "deny"]);
+    expect(first[0].stdout).toBe(first[1].stdout);
+    expect(await allEvents("GATE_APPROVAL_REQUESTED")).toHaveLength(1);
+    expect(await allEvents("GATE_ENFORCED")).toHaveLength(1);
+    const id = /Approval (gate-[0-9a-f]{8})/.exec(first[0].stdout)?.[1];
+    expect(id).toBeDefined();
+    const approved = await gateIn(["approve", String(id), "--passphrase-stdin"], `${PASS}\n`);
+    expect(approved.code, approved.stderr).toBe(0);
+
+    // The retry, seen by both hooks: both let it through, the approval is used once
+    const retry = await together([command, command], preToolUse(MAIN, "Bash", push, "toolu_e2"));
+    expect(retry.map(decision)).toEqual([undefined, undefined]);
+    expect(await allEvents("GATE_APPROVAL_CONSUMED")).toHaveLength(1);
+    expect(await allEvents("GATE_ENFORCED")).toHaveLength(2);
+    // A later call asks anew
+    const later = await together([command, command], preToolUse(MAIN, "Bash", push, "toolu_e3"));
+    expect(later.map(decision)).toEqual(["deny", "deny"]);
+    expect(await allEvents("GATE_APPROVAL_REQUESTED")).toHaveLength(2);
+    // A call in no enforced class is counted once too
+    await together([command, command], preToolUse(MAIN, "Read", { file_path: "x" }, "toolu_e4"));
+    expect((await tallyLines()).filter((l) => l === "Read")).toHaveLength(1);
+  });
+
+  it("a shadow and an enforcing hook together: the enforcing one decides, the call is recorded once of each kind", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gateIn(["key", "init", "--passphrase-stdin"], `${PASS}\n`)).code).toBe(0);
+    expect(
+      (await gateIn(["mode", "push-merge-main", "enforce", "--passphrase-stdin"], `${PASS}\n`)).code
+    ).toBe(0);
+    const wt = join(BASE, "wt");
+    git(MAIN, "worktree", "add", "-q", wt, "-b", "wt");
+    expect((await gate(["install", "--enforce", MAIN])).code).toBe(0);
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const shadow = await gateCommand(settingsOf(MAIN));
+    const enforcing = await gateCommand(settingsOf(wt));
+    expect(enforcing).toContain("--enforce");
+    for (let round = 0; round < 3; round++) {
+      const outputs = await together(
+        [shadow, enforcing],
+        preToolUse(wt, "Bash", { command: "git push origin main" }, `toolu_m${round}`)
+      );
+      expect(outputs.map(decision)).toEqual([undefined, "deny"]);
+    }
+    expect(await allEvents("GATE_APPROVAL_REQUESTED")).toHaveLength(1);
+    expect(await allEvents("GATE_ENFORCED")).toHaveLength(3);
+    expect((await events()).length).toBeLessThanOrEqual(3);
+    await together([shadow, enforcing], preToolUse(wt, "Read", {}, "toolu_m_read"));
+    expect((await tallyLines()).filter((l) => l === "Read")).toHaveLength(1);
+  });
+});

@@ -1,9 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { repoIdentity, userScopeAllows } from "./gate-fast.js";
+import { callsDir, claimCall, repoIdentity, userScopeAllows } from "./gate-fast.js";
 import { parseGateSettings, projectGateFor } from "./gate-enforce-fast.js";
 import {
   addIncludeLines,
@@ -281,5 +281,49 @@ describe(".worktreeinclude", () => {
     expect(worktreeIncludeState(layout)).toEqual({ covered: true, file, line: P });
     git(main, "add", ".worktreeinclude");
     expect(worktreeIncludeState(layout)).toEqual({ covered: true, file, line: P, tracked: true });
+  });
+});
+
+describe("one tool call, several hook processes", () => {
+  it("lets the first process take a call, and a later call with the same ids take it over", async () => {
+    const fleet = join(base, "fleet");
+    const now = Date.now();
+    const first = claimCall(fleet, "s1", "toolu_1", "enforce", { startedAt: now });
+    expect(first).toMatchObject({ own: true });
+    if (!first?.own) throw new Error("not taken");
+    first.finish("the answer");
+    // A second hook that started before the first had finished gets its answer
+    expect(claimCall(fleet, "s1", "toolu_1", "shadow", { startedAt: now - 1 })).toMatchObject({
+      own: false,
+      kind: "enforce",
+      pid: process.pid,
+      finished: { output: "the answer" },
+    });
+    // Started after the first had finished: another call with the same ids
+    expect(
+      claimCall(fleet, "s1", "toolu_1", "shadow", { startedAt: Date.now() + 1000 })
+    ).toMatchObject({ own: true });
+    // Another session, or another call, is another claim
+    expect(claimCall(fleet, "s2", "toolu_1", "shadow")).toMatchObject({ own: true });
+    expect(claimCall(fleet, "s1", "toolu_2", "shadow")).toMatchObject({ own: true });
+  });
+
+  it("takes over the call of a process that died without finishing, never one that is running", async () => {
+    const fleet = join(base, "fleet");
+    await mkdir(callsDir(fleet), { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    await writeFile(join(callsDir(fleet), "s1@toolu_dead"), `enforce ${dead}\n`);
+    expect(claimCall(fleet, "s1", "toolu_dead", "enforce")).toMatchObject({ own: true });
+    await writeFile(join(callsDir(fleet), "s1@toolu_live"), `enforce ${process.ppid}\n`);
+    expect(claimCall(fleet, "s1", "toolu_live", "shadow")).toMatchObject({
+      own: false,
+      pid: process.ppid,
+    });
+  });
+
+  it("says it cannot tell when the workspace cannot be written", async () => {
+    const file = join(base, "not-a-dir");
+    await writeFile(file, "");
+    expect(claimCall(file, "s1", "toolu_1", "shadow")).toBeUndefined();
   });
 });

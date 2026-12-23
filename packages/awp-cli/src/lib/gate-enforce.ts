@@ -155,6 +155,11 @@ export interface DecideOptions {
    * when it runs out of time.
    */
   onEnforced?: (parts: GatePart[], closedOnError: boolean, counted?: boolean) => void;
+  /**
+   * A shadow hook of the same call records its observations (the session runs
+   * both): only the events of the enforced parts are written here
+   */
+  shadowRecorded?: boolean;
 }
 
 const ID_MAX = 64;
@@ -470,7 +475,7 @@ export async function decideGateCall(
           { sections: ["orgs", "agents"], ignoreEnvStore: true }
         );
         riskyParts.forEach((p, i) => (p.verdict = verdicts[i]));
-        const events: GateEventInput[] = shadowEvents();
+        const events: GateEventInput[] = options.shadowRecorded ? [] : shadowEvents();
         const finish = async (
           decision: GateDecision,
           own: GateEventInput[]

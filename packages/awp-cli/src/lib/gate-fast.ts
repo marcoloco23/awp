@@ -7,6 +7,8 @@
 import {
   appendFileSync,
   existsSync,
+  linkSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -14,6 +16,8 @@ import {
   rmdirSync,
   statSync,
   unlinkSync,
+  utimesSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -382,5 +386,188 @@ export function repoIdentity(dir: string): string {
     }
   } catch {
     return `dir:${resolve(dir)}`;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One tool call, several hook processes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Where the hook processes of one tool call find each other: a session whose
+ * worktree has the gate's entry may also run its parent session's hook, and
+ * Claude Code starts the matching hooks of a call in parallel.
+ */
+export const callsDir = (fleet: string): string => join(gatePaths(fleet).dir, "calls");
+/** How long the files of a call are kept; the hooks of one call start together */
+const CALL_KEEP_MS = 10 * 60_000;
+/** A process that has started is never older than this, whatever its clock says */
+const CALL_ID_MAX = 64;
+
+/** What the process that took a call left when it finished */
+export interface CallFinish {
+  /** When it finished, milliseconds since the epoch */
+  at: number;
+  /** What it answered Claude Code (enforcing hook); "" for nothing */
+  output?: string;
+}
+
+/** This process takes the call, or another one already has it */
+export type CallClaim =
+  | {
+      own: true;
+      /** Say what this process answered; written once, also on exit */
+      finish: (output?: string) => void;
+    }
+  | {
+      own: false;
+      /** `shadow` or `enforce`: the hook that took it */
+      kind: string;
+      pid: number;
+      /** Set when it has finished */
+      finished?: CallFinish;
+    };
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+function readFinish(file: string): CallFinish | undefined {
+  try {
+    const done = JSON.parse(readFileSync(file, "utf-8")) as { at?: unknown; output?: unknown };
+    if (typeof done.at !== "number") return undefined;
+    return { at: done.at, ...(typeof done.output === "string" ? { output: done.output } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Delete the files of calls older than `CALL_KEEP_MS`, at most once in that time */
+function pruneCalls(dir: string, now: number): void {
+  const stamp = join(dir, "@pruned");
+  try {
+    if (now - statSync(stamp).mtimeMs < CALL_KEEP_MS) return;
+    utimesSync(stamp, now / 1000, now / 1000);
+  } catch {
+    writeFileSync(stamp, "");
+  }
+  for (const name of readdirSync(dir)) {
+    if (name === "@pruned") continue;
+    try {
+      if (now - statSync(join(dir, name)).mtimeMs > CALL_KEEP_MS) unlinkSync(join(dir, name));
+    } catch {
+      // Gone already
+    }
+  }
+}
+
+/**
+ * Take one tool call (`session_id` and `tool_use_id` of the hook input) for
+ * this process, or learn which process has it. The first process to link its
+ * claim file takes it; another one that started before the first had finished
+ * is a second hook of the same call. A claim whose process finished before
+ * this one started, or died without finishing, is an earlier call with the
+ * same ids, and is taken over. `kind` says what this process does with it;
+ * `onExit` is the output recorded when it exits without saying. Undefined when
+ * the files cannot be written: the caller then handles the call, as before.
+ * Never throws.
+ */
+export function claimCall(
+  fleet: string,
+  sessionId: string,
+  toolUseId: string,
+  kind: "shadow" | "enforce",
+  options: { startedAt?: number; onExit?: string } = {}
+): CallClaim | undefined {
+  try {
+    const dir = callsDir(fleet);
+    const key = `${cleanName(sessionId, CALL_ID_MAX)}@${cleanName(toolUseId, CALL_ID_MAX)}`;
+    const file = join(dir, key);
+    const doneFile = `${file}@done`;
+    const startedAt = options.startedAt ?? performance.timeOrigin;
+    const tmp = `${file}@${process.pid}`;
+    try {
+      writeFileSync(tmp, `${kind} ${process.pid}\n`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, `${kind} ${process.pid}\n`);
+    }
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          // A link is made whole or not at all: the claim is never seen half written
+          linkSync(tmp, file);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+          const [holderKind, pidText] = readFileSync(file, "utf-8").trim().split(" ");
+          const pid = Number(pidText);
+          const finished = readFinish(doneFile);
+          const same = finished ? startedAt < finished.at : pid !== process.pid && alive(pid);
+          if (same) return { own: false, kind: holderKind, pid, ...(finished ? { finished } : {}) };
+          // An earlier call with the same ids, or a process that died on it
+          for (const old of [doneFile, file]) {
+            try {
+              unlinkSync(old);
+            } catch {
+              // Another process took it over first
+            }
+          }
+          continue;
+        }
+        let written = false;
+        const finish = (output?: string): void => {
+          if (written) return;
+          written = true;
+          try {
+            const part = `${doneFile}@${process.pid}`;
+            writeFileSync(
+              part,
+              JSON.stringify({ at: Date.now(), ...(output !== undefined ? { output } : {}) })
+            );
+            renameSync(part, doneFile);
+          } catch {
+            // A second hook then waits for this one to exit, and takes the call over
+          }
+        };
+        process.on("exit", () => finish(options.onExit));
+        pruneCalls(dir, Date.now());
+        return { own: true, finish };
+      }
+      return undefined;
+    } finally {
+      unlinkSync(tmp);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Wait until the process that took a call has finished, or is gone without
+ * finishing (undefined), or `ms` have passed (undefined).
+ */
+export async function waitForCall(
+  fleet: string,
+  sessionId: string,
+  toolUseId: string,
+  pid: number,
+  ms: number
+): Promise<CallFinish | undefined> {
+  const doneFile = join(
+    callsDir(fleet),
+    `${cleanName(sessionId, CALL_ID_MAX)}@${cleanName(toolUseId, CALL_ID_MAX)}@done`
+  );
+  const until = Date.now() + ms;
+  for (;;) {
+    const finished = readFinish(doneFile);
+    if (finished) return finished;
+    if (!alive(pid) || Date.now() >= until) return readFinish(doneFile);
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }

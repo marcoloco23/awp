@@ -16,6 +16,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
+  claimCall,
+  type CallClaim,
   cleanName,
   enforcingUserHookTakes,
   fleetDir,
@@ -27,6 +29,7 @@ import {
   releaseOwnLocksSync,
   tally,
   userScopeAllows,
+  waitForCall,
   TALLY_DROPPED,
   TALLY_LOST,
   TALLY_OVERFLOW,
@@ -100,7 +103,8 @@ function capInput(toolInput: unknown): unknown {
  */
 export async function handleGateHookInput(
   raw: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  parsed?: unknown
 ): Promise<void> {
   const fleet = fleetDir(env);
   try {
@@ -109,7 +113,7 @@ export async function handleGateHookInput(
 
     let input: PreToolUseInput;
     try {
-      input = JSON.parse(raw) as PreToolUseInput;
+      input = (parsed ?? JSON.parse(raw)) as PreToolUseInput;
     } catch {
       // The parser's message quotes the input: log a fixed text
       logGateError(fleet, "input", "hook input is not JSON");
@@ -214,6 +218,15 @@ async function readStdin(): Promise<string | undefined> {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+/** The ids that name one tool call, when the input has them */
+function callIds(input: unknown): { sessionId: string; toolUseId: string } | undefined {
+  const i = input as PreToolUseInput | null;
+  const toolUseId = text(i?.tool_use_id);
+  return toolUseId === undefined || i?.hook_event_name !== "PreToolUse"
+    ? undefined
+    : { sessionId: text(i.session_id) ?? "unknown", toolUseId };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Enforcing entry (`gate-hook.js --enforce`)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -253,7 +266,11 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
   process.stdout.write = (() => true) as typeof process.stdout.write;
   process.stderr.write = (() => true) as typeof process.stderr.write;
   const fleet = fleetDir();
+  /** This process's hold on the call, when another hook of the same call may run */
+  let own: Extract<CallClaim, { own: true }> | undefined;
   const answer = (output: string): never => {
+    // A second hook of the same call gives this answer too
+    own?.finish(output);
     if (output === "") process.exit(0);
     // Exit only when the decision is written: a pipe takes it asynchronously
     print(output, () => process.exit(0));
@@ -306,6 +323,8 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
         // The decision below fails and is handled as a failure
       }
     }
+    /** A shadow hook of the same call has taken it: it records, this process only decides */
+    let shadowTaken = false;
     /** A call that cannot be looked at: stopped when anything is enforced, else left alone as before */
     const unchecked = async (
       cause: "too-large" | "unreadable",
@@ -328,7 +347,7 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
         unchecked: { cause, summary },
       });
       if (triage.kind === "shadow") {
-        if (observable !== undefined) await handleGateHookInput(observable);
+        if (observable !== undefined && !shadowTaken) await handleGateHookInput(observable);
         process.exit(0);
       }
       onTimeout = { closed: true, classes: [fast.UNCHECKED_CLASS] };
@@ -339,6 +358,7 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
             cliDir,
             triage,
             remaining: () => budgetMs - (Date.now() - begun),
+            shadowRecorded: shadowTaken,
           })
         )
       );
@@ -364,6 +384,33 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
       !tool
     )
       process.exit(0);
+    const ids = callIds(input);
+    if (ids && isFleetWorkspace(fleet)) {
+      // Claude Code runs the hooks of one call in parallel: one process decides and records
+      for (let attempt = 0; attempt < 2 && !own && !shadowTaken; attempt++) {
+        const claim = claimCall(fleet, ids.sessionId, ids.toolUseId, "enforce", { onExit: "" });
+        if (claim === undefined) break;
+        if (claim.own) own = claim;
+        else if (claim.kind !== "enforce") shadowTaken = true;
+        else {
+          // The other enforcing hook decides, also when it waits for a person: give its answer
+          budgetMs = GATE_ENFORCE_TIMEOUT_MS + fast.GATE_WAIT_MAX_SECONDS * 1000;
+          const finished =
+            claim.finished ??
+            (await waitForCall(
+              fleet,
+              ids.sessionId,
+              ids.toolUseId,
+              claim.pid,
+              budgetMs - (Date.now() - begun) - 200
+            ));
+          if (finished?.output !== undefined) return answer(finished.output);
+          if (attempt === 1) process.exit(0);
+          // It ended without an answer: this process takes the call over, with time of its own
+          budgetMs = Date.now() - begun + GATE_ENFORCE_TIMEOUT_MS;
+        }
+      }
+    }
     const command = (input.tool_input as { command?: unknown } | null)?.command;
     if (typeof command === "string" && command.length > GATE_COMMAND_MAX)
       return await unchecked(
@@ -392,13 +439,14 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
     if (triage.kind !== "enforced") fast.notifyFromTrustedPolicy(fleet);
     else if (triage.anchor !== undefined) fast.notifyIfDue(fleet, triage.settings);
     if (triage.kind === "shadow") {
-      await handleGateHookInput(raw);
+      if (!shadowTaken) await handleGateHookInput(raw, process.env, input);
       process.exit(0);
     }
     const enforce = await import("./gate-enforce.js");
     const options = {
       cliDir,
       triage,
+      shadowRecorded: shadowTaken,
       remaining: () => budgetMs - (Date.now() - begun),
       onEnforced: (
         parts: { class: string; mode: string }[],
@@ -499,7 +547,21 @@ export async function gateHookMain(options: { userScope?: boolean } = {}): Promi
     if (!options.userScope && enforcingUserHookTakes(fleetDir(), callDir(input), process.env))
       process.exit(0);
     // A call with more input than is read (a file of tens of megabytes) is neither counted nor recorded
-    if (input !== undefined) await handleGateHookInput(input);
+    if (input === undefined) process.exit(0);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input);
+    } catch {
+      // Logged by the handler
+    }
+    const fleet = fleetDir();
+    const ids = callIds(parsed);
+    // Another hook process of the same call counts and records it
+    if (ids && isFleetWorkspace(fleet)) {
+      const claim = claimCall(fleet, ids.sessionId, ids.toolUseId, "shadow");
+      if (claim && !claim.own) process.exit(0);
+    }
+    await handleGateHookInput(input, process.env, parsed);
   } catch {
     // Fail open
   }
