@@ -34,6 +34,8 @@ export const PROJECTS = {
     [6, "Bash", "git push origin main"],
     [3, "Bash", "git push --force-with-lease origin feature/login"],
     [4, "Bash", "gh pr merge 42 --squash"],
+    // One command line, two parts that ask: the per-part rate is above the per-call rate
+    [2, "Bash", "gh pr merge 42 --squash && git push origin main"],
     [8, "Bash", "gh pr create --base main --title 'Add login'"],
     [5, "Bash", "gh pr comment 42 --body 'Looks good'"],
     [2, "Bash", "vercel --prod"],

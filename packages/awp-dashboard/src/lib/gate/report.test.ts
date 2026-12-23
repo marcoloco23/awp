@@ -34,6 +34,7 @@ beforeAll(async () => {
     { tool_name: "Bash", tool_input: { command: "aws s3 ls --profile sandbox" } },
     { tool_name: "Read", tool_input: { file_path: "README.md" } },
     { tool_name: "Bash", tool_input: { command: "gh pr merge 7" } },
+    { tool_name: "Bash", tool_input: { command: "gh pr merge 8 && git push origin main" } },
   ];
   for (const [i, call] of calls.entries())
     runHook(fleet, { session_id: "hook-session", cwd: project, tool_use_id: `toolu_hook_${i}`, ...call });
@@ -64,9 +65,32 @@ describe("the report derived by the dashboard", () => {
       expect(mine).toEqual(expected);
       expect(mine.observations).toBeGreaterThan(0);
       // The parts recorded by the hook itself are in the log: two for the terraform line
-      expect(reader.observations.filter((o) => o.sessionId === "hook-session")).toHaveLength(5);
+      expect(reader.observations.filter((o) => o.sessionId === "hook-session")).toHaveLength(7);
     }
   );
+
+  it("counts asks per call and per part separately, as the CLI", async () => {
+    const cliReport = JSON.parse(cli(["gate", "report", "--json", "--since", "7d"]));
+    const reader = new GateLedgerReader(fleet);
+    await reader.refresh();
+    const mine = buildGateReport(
+      reader.observations,
+      await readTally(fleet),
+      new Date(cliReport.since),
+      new Date(cliReport.until)
+    );
+    // Calls whose command line has two parts that ask count once per call and twice per part
+    const hooked = reader.observations.filter((o) => o.sessionId === "hook-session" && o.verdict === "require_approval");
+    const last = hooked[hooked.length - 1];
+    const twoAsks = hooked.filter((o) => o.call === last.call);
+    expect(twoAsks).toHaveLength(2);
+    expect(mine.askParts).toBeGreaterThan(mine.askCalls);
+    expect(mine.askPartsPerDay).toBeGreaterThan(mine.asksPerDay ?? Infinity);
+    expect({ askCalls: mine.askCalls, askParts: mine.askParts }).toEqual({
+      askCalls: cliReport.askCalls,
+      askParts: cliReport.askParts,
+    });
+  });
 
   it("has no rate per day with less than a full day of data, as the CLI", async () => {
     const cliReport = JSON.parse(cli(["gate", "report", "--json", "--since", "10h"]));

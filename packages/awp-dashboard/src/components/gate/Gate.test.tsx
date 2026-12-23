@@ -128,6 +128,14 @@ describe("overview", () => {
     expect(within(table).getByText("296")).toBeTruthy();
   });
 
+  it("shows the per-part rate apart from the per-call headline", () => {
+    render(<GateOverview initial={overview({ asksPerDay: 140, askPartsPerDay: 151.2, askCalls: 980, askParts: 1058 })} />);
+    const text = screen.getByRole("region", { name: "If the gate were enforcing" }).textContent;
+    expect(text).toMatch(/asked you 140 times per day/);
+    expect(text).toMatch(/Per risky part.*151.2 per day/s);
+    expect(text).toMatch(/980 of 2,963 risky tool calls · 1,058 of 3,000 risky parts/);
+  });
+
   it("gives counts and no rate with less than a full day of data", () => {
     render(<GateOverview initial={overview({ days: 0.4, fullDay: false, asksPerDay: null, askPartsPerDay: null, askCalls: 4 })} />);
     expect(screen.getByRole("region", { name: "If the gate were enforcing" }).textContent).toMatch(
