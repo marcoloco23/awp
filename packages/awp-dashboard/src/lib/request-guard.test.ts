@@ -44,6 +44,42 @@ describe("reads: the Host must be the machine itself or an allowed name", () => 
   });
 });
 
+describe("loopback addresses", () => {
+  it.each([
+    ["127.0.0.2:3000", true],
+    ["127.255.255.254", true],
+    ["127.0.0.256:3000", false],
+    ["127.1:3000", false],
+    ["2130706433:3000", false],
+    ["128.0.0.1:3000", false],
+  ])("takes Host %j as this machine: %s", (host, ok) => {
+    expect(check("GET", { host }).ok).toBe(ok);
+  });
+});
+
+describe("a dashboard bound to a network address (AWP_DASHBOARD_EXPOSED=1)", () => {
+  const exposed = (headers: Record<string, string>, method = "POST") =>
+    checkRequest({ method, headers: new Headers(headers) }, { AWP_DASHBOARD_EXPOSED: "1" });
+
+  it("refuses a change without Origin or Sec-Fetch-Site even on a loopback Host", () => {
+    expect(exposed({ host: "localhost:3000", ...json })).toMatchObject({ ok: false, status: 403 });
+    expect(exposed({ host: "127.0.0.1:3000", ...json })).toMatchObject({ ok: false, status: 403 });
+  });
+
+  it("still takes the page's own change", () => {
+    expect(exposed({ host: "localhost:3000", origin: "http://localhost:3000", ...json })).toEqual({
+      ok: true,
+    });
+    expect(exposed({ host: "localhost:3000", "sec-fetch-site": "same-origin", ...json })).toEqual({
+      ok: true,
+    });
+  });
+
+  it("does not change reads", () => {
+    expect(exposed({ host: "localhost:3000" }, "GET")).toEqual({ ok: true });
+  });
+});
+
 describe("writes: same origin, JSON, and the Host check", () => {
   it.each<[string, Record<string, string>, string | undefined, boolean | 403 | 415]>([
     // Same origin, as the dashboard's own fetch sends it

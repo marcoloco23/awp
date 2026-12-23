@@ -3,19 +3,25 @@
  * request must come from this machine's own browser tab or a local tool:
  *
  * - Every request: the `Host` header must name this machine (`localhost`,
- *   `127.0.0.1`, `[::1]`, any port) or a host listed in
- *   `AWP_DASHBOARD_ALLOWED_HOSTS` (comma separated, `name` or `name:port`).
+ *   `127.x.x.x`, `[::1]`, any port) or a host listed in
+ *   `AWP_DASHBOARD_ALLOWED_HOSTS` (comma separated, `name` or `name:port`,
+ *   exact names: no wildcards).
  *   This stops DNS rebinding, where a web page's own name is made to resolve to
  *   127.0.0.1 and the page then reads or writes the dashboard as same-origin.
  * - Writes (anything but GET, HEAD and OPTIONS): the `Origin` must be the
  *   dashboard's own; without an `Origin`, `Sec-Fetch-Site` must say
- *   `same-origin`; with neither (curl, scripts), only on a loopback Host. This
- *   stops a page elsewhere in the user's browser from posting to localhost.
+ *   `same-origin`; with neither (curl, scripts), only on a loopback Host, and
+ *   never when the server is bound to a network address
+ *   (`AWP_DASHBOARD_EXPOSED=1`, which `awp dashboard --host` sets): there a
+ *   peer can send `Host: localhost` itself. This stops a page elsewhere in the
+ *   user's browser from posting to localhost.
  * - Writes with a body must be JSON: a form or text/plain post, which a page
  *   elsewhere can send without a preflight, is refused.
  *
  * The client's socket address is not checked: Next does not give it to route
  * handlers or middleware. The bind address (127.0.0.1 by default) covers it.
+ * None of this is authentication: on a network address, anyone who can reach
+ * it can read the ledger and, from a page of their own, decide approvals.
  *
  * Pure header logic, used by the middleware for every request and again by
  * each route that changes state.
@@ -25,6 +31,7 @@ export type GuardResult = { ok: true } | { ok: false; status: 403 | 415; reason:
 
 interface GuardEnv {
   AWP_DASHBOARD_ALLOWED_HOSTS?: string;
+  AWP_DASHBOARD_EXPOSED?: string;
 }
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -37,17 +44,22 @@ function splitHost(value: string): { name: string; port: string | null } | null 
   return m ? { name: m[1], port: m[2] ?? null } : null;
 }
 
-const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const LOOPBACK_NAMES = new Set(["localhost", "[::1]"]);
+/** 127.0.0.0/8 written as four decimal octets */
+const OCTET = "(25[0-5]|2[0-4]\\d|1?\\d?\\d)";
+const LOOPBACK_V4 = new RegExp(`^127\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+
+const isLoopbackName = (name: string) => LOOPBACK_NAMES.has(name) || LOOPBACK_V4.test(name);
 
 function isLoopbackHost(host: string): boolean {
   const parsed = splitHost(host);
-  return parsed !== null && LOOPBACK_NAMES.has(parsed.name);
+  return parsed !== null && isLoopbackName(parsed.name);
 }
 
 function isAllowedHost(host: string, env: GuardEnv): boolean {
   const parsed = splitHost(host);
   if (!parsed) return false;
-  if (LOOPBACK_NAMES.has(parsed.name)) return true;
+  if (isLoopbackName(parsed.name)) return true;
   for (const entry of (env.AWP_DASHBOARD_ALLOWED_HOSTS ?? "").split(",")) {
     const allowed = splitHost(entry);
     if (
@@ -112,6 +124,13 @@ export function checkRequest(
         status: 403,
         reason: `A change from a ${fetchSite} request is refused: only the dashboard's own pages may make one.`,
       };
+  } else if (env.AWP_DASHBOARD_EXPOSED === "1") {
+    return {
+      ok: false,
+      status: 403,
+      reason:
+        "The dashboard is bound to a network address: a change is taken only from its own pages (Origin).",
+    };
   } else if (!isLoopbackHost(host)) {
     return {
       ok: false,
