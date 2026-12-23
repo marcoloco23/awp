@@ -46,6 +46,7 @@ import { readChainIndex, type ChainIndex } from "./gate-chain.js";
 import {
   cleanName,
   gatePaths,
+  gitCommonDir,
   gitInfo,
   logGateLine,
   lowerHost,
@@ -281,14 +282,6 @@ export function loadProjectGate(dir: string): ProjectGate | undefined {
   return undefined;
 }
 
-function realPathOf(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
-
 const inside = (dir: string, parent: string): boolean =>
   dir === parent || dir.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
 
@@ -312,6 +305,7 @@ export function projectGateFor(settings: GateSettings, dir: string): ProjectGate
       // A directory that is gone: its path as given
     }
     let repoId: string | undefined;
+    let common: string | undefined;
     for (const [projectDir, entry] of entries) {
       const hit =
         inside(at, projectDir) ||
@@ -319,11 +313,11 @@ export function projectGateFor(settings: GateSettings, dir: string): ProjectGate
         (entry.repoId !== undefined &&
           entry.repoId.startsWith("git:") &&
           (repoId ??= repoIdentity(at)) === `git:${lowerHost(entry.repoId.slice(4))}`) ||
-        // A repository without an origin is known by its main checkout, which its worktrees name too
+        // A repository without an origin is known by its git directory, which its worktrees share
         (entry.repoId !== undefined &&
           entry.repoId.startsWith("path:") &&
-          (repoId ??= repoIdentity(at)).startsWith("path:") &&
-          realPathOf(repoId.slice(5)) === realPathOf(entry.repoId.slice(5)));
+          (common ??= gitCommonDir(at) ?? "") !== "" &&
+          gitCommonDir(projectDir) === common);
       if (!hit) continue;
       for (const [key, mode] of Object.entries(entry.modes))
         if (mode === "enforce") modes[key] = "enforce";

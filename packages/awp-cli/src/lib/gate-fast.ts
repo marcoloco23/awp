@@ -273,6 +273,36 @@ export function userScopeAllows(
   }
 }
 
+/** Claude Code's user settings, where `awp gate install --user` writes */
+export const userSettingsFile = (): string => join(homedir(), ".claude", "settings.json");
+
+/**
+ * For the shadow project hook: true when the enforcing user-level hook is
+ * installed and takes this call (see `userScopeAllows`). That hook counts and
+ * records the call itself, so the shadow hook leaves it alone and the call is
+ * counted once. Never throws.
+ */
+export function enforcingUserHookTakes(
+  fleet: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv
+): boolean {
+  try {
+    if (
+      !readFileSync(userSettingsFile(), "utf-8").includes(
+        `--enforce --user 2>/dev/null ${GATE_HOOK_MARK}`
+      )
+    )
+      return false;
+    // The user hook's first test runs in the hook's own directory, the second on the call's
+    return (
+      userScopeAllows(fleet, process.cwd(), env, true) && userScopeAllows(fleet, cwd, env, true)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** `host/path` with the host in lower case: a host name reads the same in any case, a path does not */
 export const lowerHost = (url: string): string =>
   url.replace(/^[^/]+/, (host) => host.toLowerCase());
@@ -299,7 +329,8 @@ export function repoIdentity(dir: string): string {
             // A linked worktree keeps its configuration in the main git directory
             const common = readFileSync(join(gitDir, "commondir"), "utf-8").trim();
             gitDir = isAbsolute(common) ? common : resolve(gitDir, common);
-            top = dirname(gitDir);
+            // The main checkout holds the git directory as `.git`; a bare repository is its git directory
+            top = basename(gitDir) === ".git" ? dirname(gitDir) : gitDir;
           } catch {
             // A submodule: its own git directory
           }

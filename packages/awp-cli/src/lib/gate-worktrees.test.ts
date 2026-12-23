@@ -64,6 +64,50 @@ describe("a worktree belongs to its project", () => {
   });
 });
 
+describe("repositories without an origin side by side", () => {
+  /** A bare repository in `dir` with one commit on main, and a worktree of it at `wt` */
+  function bareWithWorktree(dir: string, wt: string): void {
+    git(base, "init", "-q", "--bare", "-b", "main", dir);
+    const seed = `${dir}-seed`;
+    git(base, "clone", "-q", dir, seed);
+    git(seed, "commit", "-q", "--allow-empty", "-m", "seed");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(dir, "worktree", "add", "-q", wt, "main");
+  }
+
+  it("are two repositories: a project mode and a repository's identity do not reach the other", async () => {
+    await mkdir(join(base, "srv"));
+    const [a, b] = [join(base, "wt-a"), join(base, "wt-b")];
+    bareWithWorktree(join(base, "srv", "a.git"), a);
+    bareWithWorktree(join(base, "srv", "b.git"), b);
+    expect(repoIdentity(a)).not.toBe(repoIdentity(b));
+    const settings = parseGateSettings({
+      gate: {
+        projects: { [a]: { repoId: repoIdentity(a), modes: { "push-merge-main": "enforce" } } },
+      },
+    });
+    expect(projectGateFor(settings, a)?.modes).toEqual({ "push-merge-main": "enforce" });
+    expect(projectGateFor(settings, b)).toBeUndefined();
+    // An entry written before, with the folder of the bare repositories as its identity
+    const old = parseGateSettings({
+      gate: {
+        projects: {
+          [a]: { repoId: `path:${join(base, "srv")}`, modes: { "push-merge-main": "enforce" } },
+        },
+      },
+    });
+    expect(projectGateFor(old, a)?.modes).toEqual({ "push-merge-main": "enforce" });
+    expect(projectGateFor(old, b)).toBeUndefined();
+  });
+
+  it("keep the identity of an ordinary checkout: its main checkout's path", () => {
+    const wt = join(base, "repo-wt");
+    git(main, "worktree", "add", "-q", wt, "-b", "wt");
+    expect(repoIdentity(wt)).toBe(`path:${main}`);
+    expect(repoIdentity(main)).toBe(`path:${main}`);
+  });
+});
+
 describe("repoLayout", () => {
   it("lists the main checkout first, marks a missing worktree, and gives the subdirectory", async () => {
     const gone = join(base, "gone");

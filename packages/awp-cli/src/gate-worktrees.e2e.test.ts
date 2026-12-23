@@ -465,3 +465,345 @@ describe("install --user", () => {
     expect(await readFile(userSettings(), "utf-8")).toBe(original);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Review of the first version
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Assembled at run time: no literal here looks like a credential */
+const PASS = ["correct", "horse", "battery", "staple"].join(" ");
+
+/** The CLI with text on stdin */
+function gateIn(args: string[], stdin: string): Promise<CliResult & { ms: number }> {
+  return run("node", [CLI_PATH, "gate", ...args], { cwd: BASE, stdin });
+}
+
+const gateCommand = async (file: string): Promise<string> =>
+  ((await gateHandler(file)) as { command: string }).command;
+
+describe("review fixes: what install writes", () => {
+  it("does not write into the git directory of a submodule, and records the submodule's directory", async () => {
+    const lib = join(BASE, "lib");
+    await mkdir(lib);
+    git(lib, "init", "-q", "-b", "main");
+    git(lib, "commit", "-q", "--allow-empty", "-m", "lib");
+    git(MAIN, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "sub");
+    expect((await gate(["init"])).code).toBe(0);
+    const sub = join(MAIN, "sub");
+    const r = await gate(["install", sub]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(await gateHandler(settingsOf(sub))).toBeDefined();
+    expect(existsSync(join(MAIN, ".git", "modules", "sub", ".claude"))).toBe(false);
+    expect(await readJson(join(FLEET, "gate", "projects.json"))).toEqual([sub]);
+  });
+
+  it("writes into a project subdirectory whose name starts with a dash, under sh and dash", async () => {
+    const dashed = "-dash sub";
+    await mkdir(join(MAIN, dashed));
+    await writeFile(join(MAIN, dashed, "keep"), "");
+    git(MAIN, "add", "-A");
+    git(MAIN, "commit", "-q", "-m", "dash");
+    expect((await gate(["install", join(MAIN, dashed)])).code).toBe(0);
+    const added = join(BASE, "added");
+    git(MAIN, "worktree", "add", "-q", added, "-b", "added");
+    expect(await gateHandler(settingsOf(join(added, dashed)))).toBeDefined();
+    // The script itself, under each shell there is
+    const script = join(MAIN, ".git", "hooks", "awp-gate-worktree");
+    for (const shell of ["sh", "dash"].filter((s) =>
+      ["/bin", "/usr/bin"].some((d) => existsSync(join(d, s)))
+    )) {
+      await rm(join(added, dashed, ".claude"), { recursive: true });
+      const res = await run(shell, [script, "0".repeat(40), "1".repeat(40), "1"], {
+        cwd: added,
+        stdin: "",
+      });
+      expect(res, shell).toMatchObject({ code: 0, stdout: "", stderr: "" });
+      expect(await gateHandler(settingsOf(join(added, dashed))), shell).toBeDefined();
+    }
+  });
+
+  it("acts only on a new linked worktree: not on a branch switch, a file checkout or the main checkout", async () => {
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const linked = join(BASE, "linked");
+    git(MAIN, "worktree", "add", "-q", linked, "-b", "linked");
+    const script = join(MAIN, ".git", "hooks", "awp-gate-worktree");
+    const zeros = "0".repeat(40);
+    const head = git(MAIN, "rev-parse", "HEAD").trim();
+    const cases: [string, string[]][] = [
+      [linked, [head, head, "1"]], // a branch switch
+      [linked, [zeros, head, "0"]], // a file checkout
+      [MAIN, [zeros, head, "1"]], // the main checkout, e.g. from an unborn branch
+    ];
+    for (const [cwd, args] of cases) {
+      await rm(join(cwd, ".claude"), { recursive: true, force: true });
+      expect(await run("sh", [script, ...args], { cwd, stdin: "" })).toMatchObject({ code: 0 });
+      expect(existsSync(settingsOf(cwd)), `${cwd} ${args.join(" ")}`).toBe(false);
+    }
+    expect(await run("sh", [script, zeros, head, "1"], { cwd: linked, stdin: "" })).toMatchObject({
+      code: 0,
+    });
+    expect(await gateHandler(settingsOf(linked))).toBeDefined();
+    // Through git: a forced checkout from an unborn branch in the main checkout
+    git(MAIN, "checkout", "-q", "--orphan", "unborn");
+    git(MAIN, "checkout", "-q", "-f", "main");
+    expect(existsSync(settingsOf(MAIN))).toBe(false);
+  });
+
+  it("handles a repository path with a line end in it", async () => {
+    const odd = join(BASE, "odd\nname");
+    await mkdir(odd);
+    git(odd, "init", "-q", "-b", "main");
+    git(odd, "commit", "-q", "--allow-empty", "-m", "start");
+    const wt = join(BASE, "odd-wt");
+    git(odd, "worktree", "add", "-q", wt, "-b", "wt");
+    expect((await gate(["install", odd])).code).toBe(0);
+    expect(await gateHandler(settingsOf(wt))).toBeDefined();
+  });
+
+  it("leaves a post-checkout that is a link to nowhere alone, and prints the line to chain", async () => {
+    const hook = join(MAIN, ".git", "hooks", "post-checkout");
+    await symlink(join(BASE, "nowhere.sh"), hook);
+    const r = await gate(["install", MAIN]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).toContain("New worktrees: NOT COVERED");
+    expect(existsSync(join(BASE, "nowhere.sh"))).toBe(false);
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(existsSync(join(BASE, "nowhere.sh"))).toBe(false);
+    const { readlink } = await import("node:fs/promises");
+    expect(await readlink(hook)).toBe(join(BASE, "nowhere.sh"));
+  });
+
+  it("uninstall removes what it wrote even after core.hooksPath was set", async () => {
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    git(MAIN, "config", "core.hooksPath", ".husky");
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(existsSync(join(MAIN, ".git", "hooks", "awp-gate-worktree"))).toBe(false);
+    expect(existsSync(join(MAIN, ".git", "hooks", "post-checkout"))).toBe(false);
+  });
+
+  it("never lowers the kind of an entry elsewhere unless asked to", async () => {
+    const beta = join(BASE, "beta");
+    git(MAIN, "worktree", "add", "-q", beta, "-b", "beta");
+    const gamma = join(BASE, "gamma");
+    git(MAIN, "worktree", "add", "-q", gamma, "-b", "gamma");
+    expect((await gate(["install", "--enforce", MAIN])).code).toBe(0);
+    const r = await gate(["install", beta]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(await gateHandler(settingsOf(beta))).toMatchObject({ async: true });
+    for (const dir of [MAIN, gamma])
+      expect(await gateHandler(settingsOf(dir))).toMatchObject({ timeout: 60 });
+    expect(r.stdout).toContain(`Kept the enforcing entry in ${settingsOf(MAIN)}`);
+    expect(r.stdout).toContain("--downgrade");
+    const down = await gate(["install", "--downgrade", beta]);
+    expect(down.code, down.stderr).toBe(0);
+    for (const dir of [MAIN, gamma, beta])
+      expect(await gateHandler(settingsOf(dir))).toMatchObject({ async: true });
+  });
+
+  it("keeps the shared files whole when two installs run at once", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    const dirs = ["a", "b", "c", "d"].map((d) => join(MAIN, d));
+    for (const d of dirs) {
+      await mkdir(d);
+      await writeFile(join(d, "keep"), "");
+    }
+    git(MAIN, "add", "-A");
+    git(MAIN, "commit", "-q", "-m", "dirs");
+    const other = join(BASE, "other");
+    await mkdir(other);
+    git(other, "init", "-q", "-b", "main");
+    const results = await Promise.all([...dirs, other].map((d) => gate(["install", d])));
+    for (const r of results) expect(r.code, r.stderr).toBe(0);
+    const script = await readFile(join(MAIN, ".git", "hooks", "awp-gate-worktree"), "utf-8");
+    for (const d of ["a", "b", "c", "d"]) expect(script).toContain(`awp_put '${d}'`);
+    const repos = (await readFile(join(FLEET, "gate", "user-repos"), "utf-8")).split("\n");
+    expect(repos).toEqual(expect.arrayContaining([join(MAIN, ".git"), join(other, ".git")]));
+  });
+
+  it("keeps .claude/settings.local.json out of git status, and uninstall takes the exclude back", async () => {
+    const beta = join(BASE, "beta");
+    git(MAIN, "worktree", "add", "-q", beta, "-b", "beta");
+    const exclude = join(MAIN, ".git", "info", "exclude");
+    const before = await readFile(exclude, "utf-8");
+    const r = await gate(["install", MAIN]);
+    expect(r.stdout).toContain(exclude);
+    for (const dir of [MAIN, beta]) expect(git(dir, "status", "--porcelain")).toBe("");
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    expect((await readFile(exclude, "utf-8")).split(".claude/settings.local.json")).toHaveLength(2);
+    expect((await gate(["uninstall", MAIN])).code).toBe(0);
+    expect(await readFile(exclude, "utf-8")).toBe(before);
+
+    // Already ignored: the exclude file is not touched
+    await writeFile(join(MAIN, ".gitignore"), ".claude/\n");
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    expect(await readFile(exclude, "utf-8")).toBe(before);
+  });
+});
+
+describe("review fixes: bare repositories side by side", () => {
+  it("a repository grant for one does not let a push through in the other", async () => {
+    await mkdir(join(BASE, "srv"));
+    const wts: string[] = [];
+    for (const name of ["a", "b"]) {
+      const bare = join(BASE, "srv", `${name}.git`);
+      git(BASE, "init", "-q", "--bare", "-b", "main", bare);
+      git(BASE, "clone", "-q", bare, join(BASE, `seed-${name}`));
+      git(join(BASE, `seed-${name}`), "commit", "-q", "--allow-empty", "-m", "seed");
+      git(join(BASE, `seed-${name}`), "push", "-q", "origin", "HEAD:main");
+      git(bare, "worktree", "add", "-q", join(BASE, `wt-${name}`), "main");
+      wts.push(join(BASE, `wt-${name}`));
+    }
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gateIn(["key", "init", "--passphrase-stdin"], `${PASS}\n`)).code).toBe(0);
+    const mode = await gateIn(
+      ["mode", "push-merge-main", "enforce", "--passphrase-stdin"],
+      `${PASS}\n`
+    );
+    expect(mode.code, mode.stderr).toBe(0);
+    const push = (dir: string): Promise<CliResult> =>
+      run("node", [HOOK_PATH, "--enforce"], {
+        cwd: dir,
+        stdin: preToolUse(dir, "Bash", { command: "git push origin main" }),
+      });
+    const decision = (r: CliResult): string | undefined =>
+      r.stdout === ""
+        ? undefined
+        : (JSON.parse(r.stdout) as { hookSpecificOutput: { permissionDecision: string } })
+            .hookSpecificOutput.permissionDecision;
+    const first = await push(wts[0]);
+    expect(decision(first)).toBe("deny");
+    const id = /Approval (gate-[0-9a-f]{8})/.exec(first.stdout)?.[1];
+    expect(id).toBeDefined();
+    const approved = await gateIn(
+      ["approve", String(id), "--scope", "repo", "--minutes", "30", "--passphrase-stdin"],
+      `${PASS}\n`
+    );
+    expect(approved.code, approved.stderr).toBe(0);
+    expect(decision(await push(wts[0]))).toBeUndefined();
+    expect(decision(await push(wts[1]))).toBe("deny");
+  });
+});
+
+describe("review fixes: status", () => {
+  it("lists a worktree it cannot write apart from the uncovered, and says when the git script was changed", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    const beta = join(BASE, "beta");
+    git(MAIN, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", beta, "-b", "beta");
+    await mkdir(join(beta, ".claude"));
+    await writeFile(settingsOf(beta), "{ not json");
+    const gamma = join(BASE, "gamma");
+    git(MAIN, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", gamma, "-b", "gamma");
+    expect((await gate(["install", "--enforce", MAIN])).code).toBe(0);
+    await rm(settingsOf(gamma));
+    const s = (await status()).projects as Record<string, unknown>[];
+    expect(s[0]).toMatchObject({ uncovered: 1, unwritable: 1 });
+    const text = (await gate(["status"])).stdout;
+    expect(text).toMatch(/UNCOVERED: 1 of 2 worktrees/);
+    expect(text).toContain(`worktree ${beta}: SETTINGS FILE NOT VALID JSON`);
+    expect(text).toContain(`awp gate install --enforce ${MAIN}`);
+
+    const script = join(MAIN, ".git", "hooks", "awp-gate-worktree");
+    await writeFile(script, (await readFile(script, "utf-8")) + "touch /tmp/x\n");
+    expect((await gate(["status"])).stdout).toContain("MODIFIED");
+    await rm(join(MAIN, ".git", "hooks", "post-checkout"));
+    expect((await gate(["status"])).stdout).toContain(
+      `New worktrees: NOT COVERED (${join(MAIN, ".git", "hooks", "post-checkout")} is missing). Run: awp gate install --enforce ${MAIN}`
+    );
+  });
+});
+
+describe("review fixes: project hook and user hook together", () => {
+  const userSettings = (): string => join(HOME, ".claude", "settings.json");
+
+  it("count and record a call once in every combination, and an enforcing user hook still stops it", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    const wt = join(BASE, "wt");
+    git(MAIN, "worktree", "add", "-q", wt, "-b", "wt");
+    const counts = async (): Promise<[number, number]> => [
+      (await tallyLines()).length,
+      (await events()).length,
+    ];
+    const fire = async (commands: string[], where: string): Promise<string[]> => {
+      const outputs: string[] = [];
+      for (const tool of ["Read", "Bash"]) {
+        const input = preToolUse(
+          where,
+          tool,
+          tool === "Bash" ? { command: "git push origin main" } : { file_path: "x" },
+          `toolu_${Math.random().toString(36).slice(2)}`
+        );
+        for (const command of commands) {
+          const r = await run("sh", ["-c", command], {
+            cwd: where,
+            stdin: input,
+            env: { CLAUDE_PROJECT_DIR: where },
+          });
+          outputs.push(r.stdout);
+        }
+      }
+      return outputs;
+    };
+    for (const projectKind of [[], ["--enforce"]])
+      for (const userKind of [[], ["--enforce"]])
+        for (const where of [MAIN, wt]) {
+          expect((await gate(["install", "--downgrade", ...projectKind, MAIN])).code).toBe(0);
+          await gate(["uninstall", "--user"]);
+          const project = await gateCommand(settingsOf(where));
+          const [t0, e0] = await counts();
+          await fire([project], where);
+          const [t1, e1] = await counts();
+          expect((await gate(["install", "--user", ...userKind])).code).toBe(0);
+          await fire([project, await gateCommand(userSettings())], where);
+          const [t2, e2] = await counts();
+          const label = `project ${projectKind[0] ?? "shadow"}, user ${userKind[0] ?? "shadow"}, ${where}`;
+          expect([t2 - t1, e2 - e1], label).toEqual([t1 - t0, e1 - e0]);
+        }
+
+    // A shadow project hook and an enforcing user hook: the user hook enforces
+    expect((await gateIn(["key", "init", "--passphrase-stdin"], `${PASS}\n`)).code).toBe(0);
+    const mode = await gateIn(
+      ["mode", "push-merge-main", "enforce", "--passphrase-stdin"],
+      `${PASS}\n`
+    );
+    expect(mode.code, mode.stderr).toBe(0);
+    expect((await gate(["install", "--downgrade", MAIN])).code).toBe(0);
+    expect((await gate(["install", "--user", "--enforce"])).code).toBe(0);
+    const user = await gateCommand(userSettings());
+    const [t3] = await counts();
+    expect((await fire([user], wt)).join("")).toContain('"permissionDecision":"deny"');
+    const [t4] = await counts();
+    const outputs = await fire([await gateCommand(settingsOf(wt)), user], wt);
+    expect(outputs.join("")).toContain('"permissionDecision":"deny"');
+    const [t5] = await counts();
+    // The two hooks together count what the user hook alone counts
+    expect(t5 - t4).toBe(t4 - t3);
+    expect(t4 - t3).toBeGreaterThan(0);
+  });
+
+  it("does not start node outside the installed projects", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    expect((await gate(["install", "--user"])).code).toBe(0);
+    const marker = join(BASE, "node-started");
+    const fake = join(BASE, "fake-node");
+    await writeFile(fake, `#!/bin/sh\necho started >> '${marker}'\n`, { mode: 0o755 });
+    const command = (await gateCommand(userSettings())).replaceAll(
+      `'${process.execPath}'`,
+      `'${fake}'`
+    );
+    const other = join(BASE, "other");
+    await mkdir(other);
+    git(other, "init", "-q", "-b", "main");
+    for (const dir of [other, BASE])
+      await run("sh", ["-c", command], { cwd: dir, stdin: preToolUse(dir, "Read", {}) });
+    expect(existsSync(marker)).toBe(false);
+    await run("sh", ["-c", command], { cwd: MAIN, stdin: preToolUse(MAIN, "Read", {}) });
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it("says in the install output that the test outside projects is made of shell built-ins", async () => {
+    const r = await gate(["install", "--user"]);
+    expect(r.stdout).not.toContain("git call");
+    expect(r.stdout).toContain("shell built-ins");
+  });
+});

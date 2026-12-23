@@ -871,6 +871,10 @@ gate
     "--user",
     "Instead of a project: one hook in ~/.claude/settings.json that acts only in the installed projects' repositories"
   )
+  .option(
+    "--downgrade",
+    "Also lower a stronger entry (enforce, strict) in the repository's other worktrees to the kind asked for"
+  )
   .action(gateInstallCommand);
 
 gate

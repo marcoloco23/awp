@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
   cleanName,
+  enforcingUserHookTakes,
   fleetDir,
   gatePaths,
   gitInfo,
@@ -188,13 +189,17 @@ export async function handleGateHookInput(
  * hook's own.
  */
 function inUserScope(fleet: string, raw: string | undefined, enforce = false): boolean {
-  let cwd: string | undefined;
+  return userScopeAllows(fleet, callDir(raw), process.env, enforce);
+}
+
+/** The call's directory (`cwd` of the input), else the hook's own */
+function callDir(raw: string | undefined): string {
   try {
-    cwd = text((JSON.parse(raw ?? "") as PreToolUseInput | null)?.cwd);
+    return text((JSON.parse(raw ?? "") as PreToolUseInput | null)?.cwd) ?? process.cwd();
   } catch {
-    // Not JSON: the hook's own directory
+    // Not JSON
+    return process.cwd();
   }
-  return userScopeAllows(fleet, cwd ?? process.cwd(), process.env, enforce);
 }
 
 /** The hook input; undefined for an input over `GATE_INPUT_MAX_BYTES`, which is not read to its end */
@@ -490,6 +495,9 @@ export async function gateHookMain(options: { userScope?: boolean } = {}): Promi
   try {
     const input = await readStdin();
     if (options.userScope && !inUserScope(fleetDir(), input)) process.exit(0);
+    // The enforcing user-level hook counts and records this call itself
+    if (!options.userScope && enforcingUserHookTakes(fleetDir(), callDir(input), process.env))
+      process.exit(0);
     // A call with more input than is read (a file of tens of megabytes) is neither counted nor recorded
     if (input !== undefined) await handleGateHookInput(input);
   } catch {
