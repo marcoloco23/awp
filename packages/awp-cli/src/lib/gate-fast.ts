@@ -401,7 +401,7 @@ export function repoIdentity(dir: string): string {
 export const callsDir = (fleet: string): string => join(gatePaths(fleet).dir, "calls");
 /** How long the files of a call are kept; the hooks of one call start together */
 const CALL_KEEP_MS = 10 * 60_000;
-/** A process that has started is never older than this, whatever its clock says */
+/** Longest session or tool call id in the name of a call's file */
 const CALL_ID_MAX = 64;
 
 /** What the process that took a call left when it finished */
