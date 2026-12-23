@@ -353,6 +353,79 @@ const artifact = (slug: string, body: string) => ({
 /** What every error about an interrupted commit has to say */
 const explainsRecord = /commit\.json[^]*next writing session[^]*move/;
 
+describe("a commit that logs events, on disk", () => {
+  it("flushes the record before it appends, and the log before it writes the files", async () => {
+    const script = join(root, "..", `${root.split("/").pop()}-order.mjs`);
+    await writeFile(
+      script,
+      `
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const [root] = process.argv.slice(2);
+      const order = [];
+      const name = (path) => String(path).split(/[\\\\/]/).pop().replace(/\\.\\d+\\.[0-9a-f-]+\\.tmp$/, ".tmp");
+      const probe = await fsp.open(process.argv[1], "r");
+      const proto = Object.getPrototypeOf(probe);
+      await probe.close();
+      const sync = proto.sync;
+      proto.sync = function () {
+        order.push("sync " + this.awpName);
+        return sync.call(this);
+      };
+      const open = fsp.open;
+      fsp.open = async function (path, ...rest) {
+        const handle = await open.call(this, path, ...rest);
+        handle.awpName = name(path);
+        return handle;
+      };
+      const appendFileSync = fs.appendFileSync;
+      fs.appendFileSync = function (path, ...rest) {
+        order.push("append " + name(path));
+        return appendFileSync.call(this, path, ...rest);
+      };
+      const rename = fsp.rename;
+      fsp.rename = async function (from, to) {
+        order.push("rename " + name(to));
+        return rename.call(this, from, to);
+      };
+      syncBuiltinESMExports();
+      const { withWorkspaceStore } = await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+      await withWorkspaceStore(
+        root,
+        async (store) => {
+          await store.approvals.decide("approval:x", { status: "approved", decisionBy: "user:owner" });
+          await store.events.append({ type: "APPROVAL_DECIDED", actorDid: "user:owner", payload: {} });
+        },
+        { mutate: true, sections: ["approvals", "events"] }
+      );
+      console.log(JSON.stringify(order));
+      `,
+      "utf-8"
+    );
+    try {
+      const child = spawn(process.execPath, ["--no-warnings", script, root], {
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      let out = "";
+      child.stdout.on("data", (chunk) => (out += chunk));
+      await once(child, "exit");
+      const order = JSON.parse(out) as string[];
+      const at = (step: string) => {
+        expect(order).toContain(step);
+        return order.indexOf(step);
+      };
+      expect(at("sync commit.json.tmp")).toBeLessThan(at("rename commit.json"));
+      expect(at("rename commit.json")).toBeLessThan(at("sync store"));
+      expect(at("sync store")).toBeLessThan(at("append events.jsonl"));
+      expect(at("append events.jsonl")).toBeLessThan(at("sync events.jsonl"));
+      expect(at("sync events.jsonl")).toBeLessThan(at("rename approvals.json"));
+    } finally {
+      await rm(script, { force: true });
+    }
+  });
+});
+
 describe("a commit that cannot be finished", () => {
   const unwritable = process.platform === "win32" || process.getuid?.() === 0;
 

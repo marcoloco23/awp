@@ -1,12 +1,14 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import {
+  type FileHandle,
   lstat,
   mkdir,
   open,
   readdir,
   readFile,
   realpath,
+  rename,
   truncate,
   unlink,
   writeFile,
@@ -1370,9 +1372,10 @@ export async function openMarkdownSession(
         }
       }
       const recordPath = commitRecordPath(workspaceRoot);
-      await atomicWriteFile(recordPath, JSON.stringify(record) + "\n");
+      await writeFileDurably(recordPath, JSON.stringify(record) + "\n");
       await mkdir(dirname(logPath), { recursive: true });
       appendEventLines(logPath, tail?.lead ?? "", logged);
+      await syncToDisk(logPath);
       await applyCommit(
         files,
         deletes,
@@ -1990,6 +1993,50 @@ interface CommitFile {
   path: string;
   /** The file's content hash when the commit started (`contentHash`) */
   before: string;
+}
+
+/**
+ * Write a file through a temporary file and a rename, and flush both the content and
+ * the rename to disk before returning, where the platform allows (see `syncToDisk`).
+ */
+async function writeFileDurably(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const handle = await open(tmp, "w");
+    try {
+      await handle.writeFile(content, "utf-8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, path);
+  } catch (err: unknown) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
+  await syncToDisk(dirname(path), true);
+}
+
+/**
+ * Flush a file, or a folder's entries, to disk (fsync). A folder that the platform
+ * cannot open for it (Windows) is left alone. On macOS fsync reaches the drive but not
+ * past its cache.
+ */
+async function syncToDisk(path: string, folder = false): Promise<void> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, folder ? "r" : "r+");
+  } catch (err: unknown) {
+    if (folder) return;
+    throw err;
+  }
+  try {
+    await handle.sync();
+  } catch (err: unknown) {
+    if (!folder) throw err;
+  } finally {
+    await handle.close();
+  }
 }
 
 /** The SHA-256 of a file's bytes, hex; `ABSENT` when there is no such file */
