@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { AWP_VERSION } from "@agent-workspace/core";
 import { initCommand } from "./commands/init.js";
@@ -116,7 +117,15 @@ import {
 
 const program = new Command();
 
-program.name("awp").description("Agent Workspace Protocol — CLI tool").version(AWP_VERSION);
+// The package version comes from the package's own package.json, one level above src/ and dist/.
+const { version: packageVersion } = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8")
+) as { version: string };
+
+program
+  .name("awp")
+  .description("Agent Workspace Protocol — CLI tool")
+  .version(`${packageVersion} (format ${AWP_VERSION})`);
 
 // awp init [dir]
 program

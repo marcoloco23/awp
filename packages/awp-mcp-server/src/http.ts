@@ -12,6 +12,7 @@ import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { AWP_VERSION } from "@agent-workspace/core";
 import { createAwpMcpServer, parseMcpRole, type McpRole } from "./server.js";
+import { PACKAGE_VERSION } from "./version.js";
 
 /** Configuration options for `startStreamableHttpServer`. */
 export interface StreamableHttpServerOptions {
@@ -113,7 +114,8 @@ export async function startStreamableHttpServer(
           stateless,
           role: defaultRole,
           endpoint: endpointPath,
-          version: AWP_VERSION,
+          version: PACKAGE_VERSION,
+          formatVersion: AWP_VERSION,
         });
         return;
       }

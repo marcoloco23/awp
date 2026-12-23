@@ -3,14 +3,22 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
 import { mkdir, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { AWP_VERSION } from "@agent-workspace/core";
 import { stringifyDocument } from "@agent-workspace/utils";
 import { startStreamableHttpServer, type StreamableHttpServerHandle } from "./http.js";
 import { createAwpMcpServer, ROLE_TOOL_ALLOWLISTS } from "./server.js";
+
+const packageVersion = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
 
 async function makeTempWorkspace(): Promise<string> {
   const base = await realpath(tmpdir());
@@ -93,8 +101,16 @@ describe("AWP MCP Streamable HTTP transport & role-filtered toolsets", () => {
     // 1. Health endpoint
     const healthRes = await fetch(serverHandle.healthUrl);
     expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { status: string; role: string; transport: string };
+    const health = (await healthRes.json()) as {
+      status: string;
+      role: string;
+      transport: string;
+      version: string;
+      formatVersion: string;
+    };
     expect(health.status).toBe("ok");
+    expect(health.version).toBe(packageVersion);
+    expect(health.formatVersion).toBe(AWP_VERSION);
     expect(health.role).toBe("worker");
     expect(health.transport).toBe("streamable-http");
 
