@@ -209,8 +209,9 @@ export async function withWorkspaceStore<T>(
 /**
  * Append events to the event log of a Markdown workspace under the workspace store
  * lock, without loading the workspace. For a writer that only logs and must stay
- * cheap however long the log is: a `withWorkspaceStore` session reads, verifies and
- * rewrites the whole log. `lock.timeout` bounds the wait for the lock; the call
+ * cheap however long the log is: a mutating `withWorkspaceStore` session appends too,
+ * but it loads the workspace's other sections, and the whole log when it reads events.
+ * `lock.timeout` bounds the wait for the lock; the call
  * throws `File lock timeout ...` when it runs out, and nothing is written.
  * With `options.repairTornTail` a last line cut off by a crash is set aside.
  */

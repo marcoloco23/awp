@@ -1,9 +1,10 @@
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { verifyEventChain } from "./event-hash.js";
-import type { EventRecord } from "./types.js";
+import { MarkdownConflictError, type SnapshotSection } from "./markdown-snapshot.js";
+import type { ApprovalRecord, EventRecord, SocietyStore } from "./types.js";
 import { appendWorkspaceEvents, withWorkspaceStore } from "./workspace-session.js";
 
 let root: string;
@@ -190,5 +191,124 @@ describe("appendWorkspaceEvents", () => {
   it("writes nothing for an empty list", async () => {
     expect(await appendWorkspaceEvents(root, [])).toEqual([]);
     await expect(readFile(logPath(), "utf-8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+describe("events logged in a store session on a Markdown workspace", () => {
+  const session = <T>(fn: (store: SocietyStore) => Promise<T>, sections?: SnapshotSection[]) =>
+    withWorkspaceStore(root, fn, { mutate: true, sections, ignoreEnvStore: true });
+  const numbers = (events: EventRecord[]): unknown[] => events.map((e) => e.payload.n);
+  const approval: ApprovalRecord = {
+    id: "approval:1",
+    status: "pending",
+    actorDid: "did:awp:test",
+    capability: "deploy",
+    toolName: "deploy",
+    toolArgs: {},
+    irreversible: false,
+    approver: "user:owner",
+    escalationPath: ["user:owner"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+
+  it("are appended to the end of the log, which is never rewritten", async () => {
+    await appendWorkspaceEvents(root, [event(1), event(2)]);
+    const before = await readFile(logPath(), "utf-8");
+    const { ino } = await stat(logPath());
+    await session((store) => store.events.append(event(3)), ["approvals", "events"]);
+    await session((store) => store.events.appendBatch([event(4), event(5)]));
+    await session(async (store) => void (await store.events.list()), ["events"]);
+
+    expect((await stat(logPath())).ino).toBe(ino);
+    expect((await readFile(logPath(), "utf-8")).startsWith(before)).toBe(true);
+    const log = await logOnDisk();
+    expect(numbers(log)).toEqual([1, 2, 3, 4, 5]);
+    expect(verifyEventChain(log)).toMatchObject({ valid: true, checkedCount: 5 });
+  });
+
+  it("come after the rest of the log when the session reads it, also after logging first", async () => {
+    await appendWorkspaceEvents(root, [event(1), event(2)]);
+    const seen = await session(async (store) => {
+      await store.events.append(event(3));
+      const listed = numbers(await store.events.list());
+      const next = await store.events.append(event(4));
+      return {
+        listed,
+        next: next.seq,
+        latest: (await store.events.latest())?.seq,
+        range: numbers(await store.events.list({ fromSeq: 2, toSeq: 3 })),
+        chain: await store.events.verifyChain(),
+      };
+    });
+    expect(seen).toMatchObject({
+      listed: [1, 2, 3],
+      next: 4,
+      latest: 4,
+      range: [2, 3],
+      chain: { valid: true, checkedCount: 4 },
+    });
+    expect(numbers(await logOnDisk())).toEqual([1, 2, 3, 4]);
+  });
+
+  it("are read with the whole log again after a read in a transaction that was rolled back", async () => {
+    await appendWorkspaceEvents(root, [event(1), event(2)]);
+    const listed = await session(async (store) => {
+      await store
+        .withTransaction(async (tx) => {
+          await tx.events.list();
+          throw new Error("rolled back");
+        })
+        .catch(() => undefined);
+      return numbers(await store.events.list());
+    });
+    expect(listed).toEqual([1, 2]);
+  });
+
+  it("are not written, and nothing else is, when the end of the log changed while the session was open", async () => {
+    await appendWorkspaceEvents(root, [event(1)]);
+    await expect(
+      session(async (store) => {
+        await store.approvals.create(approval);
+        await store.events.append(event(2));
+        // A writer that did not wait for the workspace lock (this session holds it)
+        await appendWorkspaceEvents(root, [event(9)]);
+      }, ["approvals", "events"])
+    ).rejects.toThrow(MarkdownConflictError);
+    expect(numbers(await logOnDisk())).toEqual([1, 9]);
+    await expect(readFile(join(root, ".awp", "store", "approvals.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("complete a whole last event that lacks its line end", async () => {
+    await appendWorkspaceEvents(root, [event(1)]);
+    await writeFile(logPath(), (await readFile(logPath(), "utf-8")).trimEnd());
+    await session((store) => store.events.append(event(2)), ["events"]);
+    const log = await logOnDisk();
+    expect(numbers(log)).toEqual([1, 2]);
+    expect(verifyEventChain(log).valid).toBe(true);
+  });
+
+  it("are refused, and nothing is written, after a last line that is cut off", async () => {
+    await appendWorkspaceEvents(root, [event(1)]);
+    await appendFile(logPath(), '{"seq":2,"timestamp":"2026-01-01T00:00:00.000Z","ty');
+    const before = await readFile(logPath(), "utf-8");
+    await expect(session((store) => store.events.append(event(2)), ["events"])).rejects.toThrow();
+    expect(await readFile(logPath(), "utf-8")).toBe(before);
+  });
+
+  it("follow an intact last event without reading the log, while a session that reads it checks the chain", async () => {
+    await appendWorkspaceEvents(root, [event(1), event(2), event(3)]);
+    const lines = (await readFile(logPath(), "utf-8")).split("\n");
+    lines[1] = lines[1].replace('"n":2', '"n":7');
+    await writeFile(logPath(), lines.join("\n"));
+    await expect(session((store) => store.events.list(), ["events"])).rejects.toThrow(
+      /EventLog integrity check failed/
+    );
+    // As appendWorkspaceEvents does: the edit stays visible to every reader of the chain
+    await session((store) => store.events.append(event(4)), ["events"]);
+    const log = await logOnDisk();
+    expect(numbers(log)).toEqual([1, 7, 3, 4]);
+    expect(verifyEventChain(log)).toMatchObject({ valid: false, firstBrokenSeq: 2 });
   });
 });

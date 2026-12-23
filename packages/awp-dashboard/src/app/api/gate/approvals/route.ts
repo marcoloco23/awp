@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { ApprovalDecisionError } from "@agent-workspace/agent";
+import { ApprovalDecisionError, ApprovalExpiredError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
-import { ApprovalExpiredError, LedgerIncompleteError } from "@/lib/governance";
+import { LedgerIncompleteError } from "@/lib/governance";
 import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";

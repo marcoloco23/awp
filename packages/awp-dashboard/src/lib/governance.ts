@@ -140,18 +140,6 @@ async function lastLineIncomplete(root: string): Promise<boolean> {
 }
 
 /**
- * A request past its `expiresAt` is not decided. The policy engine does not
- * check expiry when it decides (a follow-up there); the dashboard refuses
- * before it is asked.
- */
-export class ApprovalExpiredError extends Error {
-  constructor(id: string, expiresAt: string) {
-    super(`Approval "${id}" expired at ${expiresAt}; it can no longer be decided`);
-    this.name = "ApprovalExpiredError";
-  }
-}
-
-/**
  * Record a human operator's HitL approval decision (`approved` or `denied`)
  * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
  * the SHA-256 hash-chained `EventLog`.
@@ -160,7 +148,8 @@ export class ApprovalExpiredError extends Error {
  * designated approver (see `approvalDecider`) unless `decisionBy` names another
  * member of the approver set, and marks the decision `decidedVia: "dashboard"`.
  * Throws `ApprovalDecisionError` when the engine refuses the decider or the
- * request is routed only to its requester.
+ * request is routed only to its requester, and the engine's
+ * `ApprovalExpiredError` for a pending request past its `expiresAt`.
  */
 export async function decideLiveApproval(
   params: {
@@ -195,8 +184,6 @@ async function decideInStore(
         let decisionBy = params.decisionBy;
         const pending = await store.approvals.get(params.approvalId);
         if (!pending) return { approval: null };
-        if (pending.status === "pending" && pending.expiresAt && Date.parse(pending.expiresAt) <= Date.now())
-          throw new ApprovalExpiredError(pending.id, pending.expiresAt);
         if (decisionBy === undefined) {
           const decider = approvalDecider(pending);
           if (!decider) {

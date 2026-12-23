@@ -6,7 +6,7 @@ import { AWP_VERSION, OGP_VERSION } from "@agent-workspace/core";
 import type { OrganizationFrontmatter } from "@agent-workspace/core";
 import { SqliteStore, type ApprovalRecord } from "@agent-workspace/store";
 import { stringifyDocument } from "@agent-workspace/utils";
-import { PolicyEngine } from "./policy-engine.js";
+import { ApprovalExpiredError, PolicyEngine } from "./policy-engine.js";
 import { executeToolCall } from "./tools.js";
 
 function makeOrg(
@@ -1263,6 +1263,54 @@ describe("PolicyEngine", () => {
           status: "approved",
           decisionBy: legacy.approver,
         }))?.status
+      ).toBe("approved");
+    });
+
+    it("refuses to approve or deny a request at or past its expiry and writes nothing", async () => {
+      const did = await seedAgent(store, "latecomer");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"], approvalTtlMs: 60_000 } },
+        now: () => currentTime,
+      });
+      const request = async (amount: number) =>
+        (await engine.authorizeToolCall({ actorDid: did, toolName: "wire_money", toolArgs: { amount } }))
+          .approval!;
+      const late = await request(1);
+      const onTime = await request(2);
+      expect(late.expiresAt).toBe(new Date(currentTime.getTime() + 60_000).toISOString());
+      const logBefore = await store.events.list();
+
+      currentTime = new Date(Date.parse(late.expiresAt!));
+      for (const status of ["approved", "denied"] as const) {
+        const refusal = engine.decideApproval(late.id, { status, decisionBy: "user:owner" });
+        await expect(refusal).rejects.toBeInstanceOf(ApprovalExpiredError);
+        await expect(refusal).rejects.toThrow(`Approval "${late.id}" expired at ${late.expiresAt}`);
+      }
+      expect((await store.approvals.get(late.id))?.status).toBe("pending");
+      expect(await store.events.list()).toEqual(logBefore);
+
+      // A caller-supplied decision time does not move the check
+      await expect(
+        engine.decideApproval(late.id, {
+          status: "approved",
+          decisionBy: "user:owner",
+          decidedAt: new Date(0).toISOString(),
+        })
+      ).rejects.toBeInstanceOf(ApprovalExpiredError);
+
+      // Who decides is still checked first, and a refused decider is still logged
+      await expect(
+        engine.decideApproval(late.id, { status: "approved", decisionBy: "user:intruder" })
+      ).rejects.toThrow(/not a designated approver/);
+      expect(await store.events.list({ type: "APPROVAL_DECISION_REJECTED" })).toHaveLength(1);
+
+      // One millisecond before its expiry a request can still be decided
+      currentTime = new Date(Date.parse(onTime.expiresAt!) - 1);
+      expect(
+        (await engine.decideApproval(onTime.id, { status: "approved", decisionBy: "user:owner" }))
+          ?.status
       ).toBe("approved");
     });
 
