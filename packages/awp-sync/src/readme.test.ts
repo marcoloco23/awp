@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
 
@@ -14,12 +16,20 @@ describe("README", () => {
     expect(blocks.length).toBeGreaterThan(0);
   });
 
-  it.each(blocks.map((code, i) => [i + 1, code]))("example %i runs and prints what it says", (_, code) => {
+  it.each(blocks.map((code, i) => [i + 1, code]))("example %i runs, prints what it says and cleans up", (_, code) => {
     const expected = [...code.matchAll(/^console\.log\(.*\); \/\/ (.*)$/gm)].map((m) => m[1]);
-    const stdout = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", code], {
-      cwd: packageDir,
-      encoding: "utf8",
-    });
-    expect(stdout.trim().split("\n")).toEqual(expected);
+    // A temp folder of its own, to see that the example removes what it creates there
+    const tmp = mkdtempSync(join(tmpdir(), "awp-readme-"));
+    try {
+      const stdout = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", code], {
+        cwd: packageDir,
+        encoding: "utf8",
+        env: { ...process.env, TMPDIR: tmp },
+      });
+      expect(stdout.trim().split("\n")).toEqual(expected);
+      expect(readdirSync(tmp)).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

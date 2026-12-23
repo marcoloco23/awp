@@ -15,7 +15,7 @@ Node.js 22.13 or later is required.
 ## Usage
 
 ```js
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SyncEngine, addRemote } from "@agent-workspace/sync";
@@ -40,6 +40,7 @@ writeFileSync(join(team, "artifacts", "findings.md"), `---\n${JSON.stringify(art
 await addRemote(mine, "team", { url: team, transport: "local-fs" });
 const result = await new SyncEngine(mine).pull("team");
 console.log(result.imported); // [ 'findings' ]
+rmSync(base, { recursive: true, force: true });
 ```
 
 `engine.push(remote)` sends local artifacts the other way, `engine.diff(remote, "pull")` shows what a pull would do, and `listConflicts` / `resolveConflict` handle artifacts both sides changed. A file on either side that is not a readable record, or whose name differs only by case from one on the other side, is reported under `refused` and left as it is.

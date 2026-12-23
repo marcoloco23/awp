@@ -19,7 +19,7 @@ Node.js 22.13 or later is required.
 ## Usage
 
 ```js
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "@agent-workspace/store";
@@ -41,6 +41,7 @@ for (const type of ["TASK_STARTED", "TASK_COMPLETED"]) {
 console.log((await store.events.list()).map((e) => `${e.seq} ${e.type}`)); // [ '1 TASK_STARTED', '2 TASK_COMPLETED' ]
 console.log((await store.events.verifyChain()).valid); // true
 await store.close();
+rmSync(dir, { recursive: true, force: true });
 ```
 
 To work on a Markdown workspace instead, pass its root: `await withWorkspaceStore(root, (store) => store.artifacts.list())`. Set `AWP_STORE_URL` (`sqlite://…` or `postgres://…`) to make the same call use a live database.
