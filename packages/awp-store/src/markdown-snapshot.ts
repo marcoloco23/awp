@@ -11,7 +11,8 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import * as nodePath from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, type PlatformPath } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -380,12 +381,13 @@ async function entryExists(path: string): Promise<boolean> {
 }
 
 /**
- * Refuse a write whose folder, symbolic links resolved, lies outside the root it
- * belongs to (the workspace, or the societies root for society files): a record
- * directory such as `artifacts/` linked to another place must not carry a write there.
- * Checked on the deepest part of the path that exists; what is created below it is new.
+ * Refuse a write that lies outside every root, or whose folder, symbolic links
+ * resolved, lies outside the root it belongs to (the workspace, or the societies root
+ * for society files): a record directory such as `artifacts/` linked to another place
+ * must not carry a write there. Checked on the deepest part of the path that exists;
+ * what is created below it is new.
  */
-async function assertWriteContained(
+export async function assertWriteContained(
   path: string,
   roots: [dir: string, name: string][],
   label: string
@@ -395,7 +397,11 @@ async function assertWriteContained(
     return !rel.startsWith("..") && !isAbsolute(rel);
   };
   const [root, name] = roots.find(([dir]) => within(dir, path)) ?? [];
-  if (!root) return;
+  if (!root) {
+    throw new Error(
+      `Refusing to write ${label}: it lies outside ${roots.map(([, n]) => n).join(" and ")}.`
+    );
+  }
   let existing = dirname(path);
   while (!(await entryExists(existing))) {
     if (existing === root || existing === dirname(existing)) return;
@@ -1350,6 +1356,14 @@ export async function openMarkdownSession(
         write: files.map(([path, content]) => ({ ...commitFile(path), content })),
         delete: deletes.map(commitFile),
       };
+      // A record the next session would refuse is not written, and neither is anything else
+      for (const file of [...record.write, ...record.delete]) {
+        try {
+          commitTarget(file, workspaceRoot, societiesDir);
+        } catch (err: unknown) {
+          throw new Error(`Refusing to commit: ${(err as Error).message}.`);
+        }
+      }
       const recordPath = commitRecordPath(workspaceRoot);
       await atomicWriteFile(recordPath, JSON.stringify(record) + "\n");
       await mkdir(dirname(logPath), { recursive: true });
@@ -1961,6 +1975,48 @@ function commitRecordPath(workspaceRoot: string): string {
   return join(workspaceRoot, STORE_META_DIR, "commit.json");
 }
 
+/**
+ * The file an entry of a commit record names, joined to its root. Throws when the
+ * entry names no file, or one a store session does not write: a path with an empty
+ * segment, `..`, a segment that starts with a dot (except the manifest and the JSON
+ * files in `.awp/store/`), or a segment with `\\`, `:` or a control character, which
+ * other platforms read as a separator, a drive or a stream. `paths` is for tests.
+ */
+export function commitTarget(
+  file: unknown,
+  workspaceRoot: string,
+  societiesDir: string,
+  paths: PlatformPath = nodePath
+): string {
+  const { in: root, path } = (file ?? {}) as Partial<CommitFile>;
+  if ((root !== "workspace" && root !== "societies") || typeof path !== "string") {
+    throw new Error("an entry does not name a file");
+  }
+  const refused = new Error(`${JSON.stringify(path)} is not a file a store session writes`);
+  const storeFile =
+    root === "workspace" &&
+    (path === MANIFEST_PATH || /^\.awp\/store\/[^/.][^/]*\.json$/.test(path));
+  const segments = path.split("/");
+  if (
+    paths.isAbsolute(path) ||
+    segments.some(
+      (s) =>
+        s === "" ||
+        s === ".." ||
+        (s.startsWith(".") && !storeFile) ||
+        // eslint-disable-next-line no-control-regex
+        /[\\:\u0000-\u001f\u007f]/.test(s)
+    )
+  ) {
+    throw refused;
+  }
+  const base = root === "workspace" ? workspaceRoot : societiesDir;
+  const joined = paths.join(base, ...segments);
+  const rel = paths.relative(base, joined);
+  if (rel === "" || rel.startsWith("..") || paths.isAbsolute(rel)) throw refused;
+  return joined;
+}
+
 /** Write the files of a commit, then delete the files it deletes */
 async function applyCommit(files: [string, string][], deletes: string[]): Promise<void> {
   for (const [path, content] of files) {
@@ -2009,21 +2065,11 @@ async function finishInterruptedCommit(
     return refuse("it is not a commit record");
   }
   const target = (file: unknown): string => {
-    const { in: root, path } = (file ?? {}) as Partial<CommitFile>;
-    if ((root !== "workspace" && root !== "societies") || typeof path !== "string") {
-      return refuse("an entry does not name a file");
+    try {
+      return commitTarget(file, workspaceRoot, societiesDir);
+    } catch (err: unknown) {
+      return refuse((err as Error).message);
     }
-    const storeFile =
-      root === "workspace" &&
-      (path === MANIFEST_PATH || /^\.awp\/store\/[^/.][^/]*\.json$/.test(path));
-    const segments = path.split("/");
-    if (
-      isAbsolute(path) ||
-      segments.some((s) => s === "" || s === ".." || (s.startsWith(".") && !storeFile))
-    ) {
-      return refuse(`"${path}" is not a file a store session writes`);
-    }
-    return join(root === "workspace" ? workspaceRoot : societiesDir, ...segments);
   };
   const files = record.write.map((file): [string, string] => {
     if (typeof file?.content !== "string") refuse("an entry has no content");

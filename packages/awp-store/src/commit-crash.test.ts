@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { verifyEventChain } from "./event-hash.js";
+import { assertWriteContained, commitTarget } from "./markdown-snapshot.js";
 import type { AgentRecord, ApprovalRecord, EventRecord } from "./types.js";
 import { appendWorkspaceEvents, withWorkspaceStore } from "./workspace-session.js";
 
@@ -125,8 +126,12 @@ async function stateAfterRecovery(): Promise<{
     mutate: true,
     sections: ["agents", "approvals", "events"],
   });
-  const approvals = JSON.parse(await readFile(store("approvals.json"), "utf-8")) as ApprovalRecord[];
-  const agents = JSON.parse(await readFile(store("agents.json"), "utf-8").catch(() => "[]")) as AgentRecord[];
+  const approvals = JSON.parse(
+    await readFile(store("approvals.json"), "utf-8")
+  ) as ApprovalRecord[];
+  const agents = JSON.parse(
+    await readFile(store("agents.json"), "utf-8").catch(() => "[]")
+  ) as AgentRecord[];
   const log = (await readFile(store("events.jsonl"), "utf-8"))
     .split("\n")
     .filter(Boolean)
@@ -197,8 +202,13 @@ describe("a store session killed while it commits", () => {
       (s) => s.approvals.decide(other.id, { status: "denied", decisionBy: "user:owner" }),
       { mutate: true, sections: ["approvals"] }
     );
-    await withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] });
-    const approvals = JSON.parse(await readFile(store("approvals.json"), "utf-8")) as ApprovalRecord[];
+    await withWorkspaceStore(root, async () => undefined, {
+      mutate: true,
+      sections: ["approvals"],
+    });
+    const approvals = JSON.parse(
+      await readFile(store("approvals.json"), "utf-8")
+    ) as ApprovalRecord[];
     expect(approvals.find((a) => a.id === other.id)?.status).toBe("denied");
   });
 
@@ -214,23 +224,81 @@ describe("a store session killed while it commits", () => {
     expect(await recordLeft()).toBe(false);
   });
 
-  it("refuses a commit record that would write outside the files a session writes", async () => {
-    await mkdir(store(), { recursive: true });
-    const lines = (await readFile(store("events.jsonl"), "utf-8")).trimEnd().split("\n");
-    const { seq, eventHash } = JSON.parse(lines[lines.length - 1]) as EventRecord;
-    await writeFile(
-      store("commit.json"),
-      JSON.stringify({
-        lastEvent: { seq, eventHash },
-        write: [{ in: "workspace", path: ".git/hooks/post-checkout", content: "echo pwned" }],
-        delete: [],
-      })
+  it.each([
+    ".git/hooks/post-checkout",
+    "a\\..\\..\\evil.md",
+    "a\nb.md",
+    "a\u0000b.md",
+    "notes.md:hidden",
+    "C:/evil.md",
+  ])(
+    "refuses a commit record that would write %j, which is not a file a session writes",
+    async (path) => {
+      await plantRecord([{ in: "workspace", path, content: "echo pwned" }]);
+      await expect(
+        withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] })
+      ).rejects.toThrow(/commit\.json: "[^]*" is not a file a store session writes/);
+      await expect(readFile(join(root, ".git", "hooks", "post-checkout"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect((await readdir(root)).sort()).toEqual([".awp"]);
+      expect(await recordLeft()).toBe(true);
+    }
+  );
+});
+
+/** Write a commit record whose last event is the log's last event */
+async function plantRecord(write: unknown[], extra: Record<string, unknown> = {}): Promise<void> {
+  await mkdir(store(), { recursive: true });
+  const lines = (await readFile(store("events.jsonl"), "utf-8")).trimEnd().split("\n");
+  const { seq, eventHash } = JSON.parse(lines[lines.length - 1]) as EventRecord;
+  await writeFile(
+    store("commit.json"),
+    JSON.stringify({ lastEvent: { seq, eventHash }, write, delete: [], ...extra })
+  );
+}
+
+describe("the files a commit record may name", () => {
+  const roots = (paths = win32) => ({
+    workspace: paths.join("C:\\", "ws"),
+    societies: paths.join("C:\\", "ws", "societies"),
+  });
+
+  it.each([
+    "a\\..\\..\\evil.md",
+    "C:\\evil.md",
+    "C:/evil.md",
+    "notes.md:hidden",
+    "a/\u0007.md",
+    "../evil.md",
+    "a//b.md",
+  ])("refuses %j with Windows path rules", (path) => {
+    const { workspace, societies } = roots();
+    expect(() => commitTarget({ in: "workspace", path }, workspace, societies, win32)).toThrow(
+      /is not a file a store session writes/
     );
+  });
+
+  it("joins a recorded path to its root with Windows path rules", () => {
+    const { workspace, societies } = roots();
+    expect(
+      commitTarget({ in: "workspace", path: "artifacts/a.md" }, workspace, societies, win32)
+    ).toBe("C:\\ws\\artifacts\\a.md");
+    expect(
+      commitTarget({ in: "societies", path: "s1/society.json" }, workspace, societies, win32)
+    ).toBe("C:\\ws\\societies\\s1\\society.json");
+  });
+
+  it("refuses a write outside every root instead of letting it through", async () => {
+    const roots: [string, string][] = [
+      [join(root, "societies"), "the societies folder"],
+      [root, "the workspace"],
+    ];
     await expect(
-      withWorkspaceStore(root, async () => undefined, { mutate: true, sections: ["approvals"] })
-    ).rejects.toThrow(/commit\.json/);
-    await expect(readFile(join(root, ".git", "hooks", "post-checkout"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+      assertWriteContained(join(root, "..", "evil.md"), roots, "../evil.md")
+    ).rejects.toThrow(/outside/);
+    await expect(
+      assertWriteContained(join(root, "artifacts", "a.md"), roots, "a.md")
+    ).resolves.toBeUndefined();
   });
 });
