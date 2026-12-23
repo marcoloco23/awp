@@ -164,6 +164,19 @@ it.each<[string, Record<string, string>, string, number]>([
   expect((await post(body, SAME_ORIGIN)).status).toBe(200);
 });
 
+it.each(["approved", "denied"])("refuses to decide a request past its expiry (%s) with 409 and writes nothing", async (status) => {
+  await seed([gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() })]);
+  const { existsSync, readFileSync } = await import("node:fs");
+  const file = join(fleet, ".awp", "store", "events.jsonl");
+  const log = () => (existsSync(file) ? readFileSync(file, "utf-8") : null);
+  const before = log();
+  const res = await decide({ approvalId: "approval:old", status, reason: "too late" });
+  expect(res.status).toBe(409);
+  expect(log()).toBe(before);
+  expect((await res.json()).error).toMatch(/expired/);
+  expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:old", status: "pending", expired: true });
+});
+
 it("shows a pending request past its expiry as expired", () => {
   const item = toGateItem(gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() }));
   expect(item.expired).toBe(true);

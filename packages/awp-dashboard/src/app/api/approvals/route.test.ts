@@ -46,6 +46,41 @@ async function pendingWorkspace() {
   return root;
 }
 
+it("refuses to decide a request past its expiry with 409 and writes nothing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "awp-dashboard-route-"));
+  delete process.env.AWP_STORE_URL;
+  process.env.AWP_WORKSPACE = root;
+  try {
+    await withWorkspaceStore(
+      root,
+      (store) =>
+        store.approvals.create({
+          id: "approval:old",
+          status: "pending",
+          actorDid: "did:awp:worker-1",
+          capability: "deploy",
+          toolName: "deploy",
+          toolArgs: {},
+          irreversible: false,
+          approver: "user:owner",
+          escalationPath: ["user:owner"],
+          createdAt: new Date(Date.now() - 120_000).toISOString(),
+          expiresAt: new Date(Date.now() - 1000).toISOString(),
+        }),
+      { mutate: true, sections: ["approvals"] }
+    );
+    const res = await decide({ approvalId: "approval:old", status: "approved" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toMatch(/expired/);
+    const record = await withWorkspaceStore(root, (store) => store.approvals.get("approval:old"), {
+      sections: ["approvals"],
+    });
+    expect(record?.status).toBe("pending");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each<[string, Record<string, string>, number]>([
   ["a foreign Origin", { ...SAME_ORIGIN, origin: "https://evil.example" }, 403],
   ["a rebinding Host", { ...SAME_ORIGIN, host: "evil.example:3000", origin: "http://evil.example:3000" }, 403],

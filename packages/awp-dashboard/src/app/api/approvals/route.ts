@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError, type ApprovalStatus } from "@agent-workspace/store";
-import { decideLiveApproval, readLiveApprovals } from "@/lib/governance";
+import { ApprovalExpiredError, decideLiveApproval, readLiveApprovals } from "@/lib/governance";
 import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
@@ -82,7 +82,7 @@ export async function POST(request: Request) {
         status:
           err instanceof ApprovalDecisionError
             ? 403
-            : err instanceof ApprovalAlreadyDecidedError
+            : err instanceof ApprovalAlreadyDecidedError || err instanceof ApprovalExpiredError
               ? 409
               : 500,
       }

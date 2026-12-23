@@ -102,6 +102,18 @@ export async function readLiveApprovals(
 }
 
 /**
+ * A request past its `expiresAt` is not decided. The policy engine does not
+ * check expiry when it decides (a follow-up there); the dashboard refuses
+ * before it is asked.
+ */
+export class ApprovalExpiredError extends Error {
+  constructor(id: string, expiresAt: string) {
+    super(`Approval "${id}" expired at ${expiresAt}; it can no longer be decided`);
+    this.name = "ApprovalExpiredError";
+  }
+}
+
+/**
  * Record a human operator's HitL approval decision (`approved` or `denied`)
  * through `PolicyEngine.decideApproval` so `APPROVAL_DECIDED` is appended to
  * the SHA-256 hash-chained `EventLog`.
@@ -128,9 +140,11 @@ export async function decideLiveApproval(
       const engine = new PolicyEngine({ store });
       try {
         let decisionBy = params.decisionBy;
+        const pending = await store.approvals.get(params.approvalId);
+        if (!pending) return { approval: null };
+        if (pending.status === "pending" && pending.expiresAt && Date.parse(pending.expiresAt) <= Date.now())
+          throw new ApprovalExpiredError(pending.id, pending.expiresAt);
         if (decisionBy === undefined) {
-          const pending = await store.approvals.get(params.approvalId);
-          if (!pending) return { approval: null };
           const decider = approvalDecider(pending);
           if (!decider) {
             throw new ApprovalDecisionError(

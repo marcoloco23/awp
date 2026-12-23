@@ -3,6 +3,7 @@ import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
+import { ApprovalExpiredError } from "@/lib/governance";
 import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
@@ -53,7 +54,7 @@ export async function POST(request: Request) {
             ? 400
             : err instanceof ApprovalDecisionError
               ? 403
-              : err instanceof ApprovalAlreadyDecidedError
+              : err instanceof ApprovalAlreadyDecidedError || err instanceof ApprovalExpiredError
                 ? 409
                 : 500,
       }
