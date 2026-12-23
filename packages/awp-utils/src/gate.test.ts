@@ -594,6 +594,23 @@ describe("redaction", () => {
     for (const secret of SECRETS) expect(stored([...slack, ...mail])).not.toContain(secret);
   });
 
+  it("does not store a positional word that is shaped like a generated password", () => {
+    const word = "Zq9hunterPASS77xq";
+    for (const command of [
+      `git push ${word} main`,
+      `gh pr merge ${word} --squash`,
+      `aws ${word} s3 rm s3://acme-artifacts/tmp/`,
+      `kubectl apply ${word} -f k8s/deployment.yaml --context ${word}`,
+      `az webapp restart ${word} --name acme-api`,
+      `gcloud run deploy --project ${word}`,
+      `OPENAI_API_KEY=x ${word} --suite smoke`,
+    ]) {
+      const found = bash(command, "main");
+      expect(found.length, command).toBeGreaterThan(0);
+      expect(JSON.stringify(found), command).not.toContain(word);
+    }
+  });
+
   it("keeps the words that say what was done", () => {
     const [aws] = bash(
       "AWS_PROFILE=sandbox aws ecs update-service --cluster web --service api --force-new-deployment --region eu-west-1"

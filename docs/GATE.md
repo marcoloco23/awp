@@ -30,7 +30,7 @@ By default the entry has `"async": true`: Claude Code starts the hook and does n
 
 Every classification has an effect. `cloud-prod` calls that only look (`aws … describe-*`, `aws s3 ls`, `kubectl get`, `terraform plan`) are recorded with `effect: "read"`, everything else with `"write"`. A command line with several risky parts gives several observations. Deleting files is not a class in this version.
 
-Text inside quotes, heredocs and comments never matches: `git commit -m "… git push origin main …"` and `grep 'gh pr merge'` are not risky. Commands inside `$(…)`, `bash -c '…'`, `eval`, and behind `sudo`, `env`, `npx`, `xargs` and similar wrappers are read.
+Text inside quotes, heredocs and comments never matches: `git commit -m "… git push origin main …"` and `grep 'gh pr merge'` are not risky. Arguments of programs that only print or search text (`echo`, `printf`, `grep`, `rg`, `cat`, `head`, `tail`, `ls` and similar) are not read at all. Commands inside `$(…)`, `bash -c '…'`, `eval`, and behind `sudo`, `env`, `npx`, `xargs` and similar wrappers are read.
 
 Try a call without recording it:
 
@@ -66,7 +66,7 @@ The command line and the tool input are never stored. A summary holds:
 - flag names without values (`--cluster --service`), except for a short list of flags whose value is kept: `--profile`, `--region`, `--env`, `--stage`, `--namespace`, `--context`, `--project`, `--repo`, `--base`, `--head`, `--tag`, `--provider` and a few like them;
 - of environment assignments only `AWS_PROFILE`, `AWS_REGION`, `NODE_ENV` and similar environment selectors.
 
-A word is dropped when it follows a flag that may take a value, when it contains anything but plain characters, or when it looks like a credential (keys and tokens of common services, `Authorization` values, URLs with credentials, `password=`-style pairs, long random strings). For a command the gate has no rule for, such as `mytool --env prod agents sync`, the first two subcommand-like words are kept; a secret passed there as a bare lowercase word would be stored. Of a database URL only host and database name are kept. Of a Slack send the channel and the length of the text are kept, of an email the number of recipients and the length. Summaries are capped at 200 characters, targets at 120. Hook errors go to `gate/hook.log`, redacted the same way.
+A word is dropped when it follows a flag that may take a value, when it contains anything but plain characters, or when it looks like a credential (keys and tokens of common services, `Authorization` values, URLs with credentials, `password=`-style pairs, long random strings, and any run of 12 or more letters and digits that mixes digits with both cases). A short password made of plain lowercase letters, given as a bare word where a command expects a name such as a remote or a branch, is stored. For a command the gate has no rule for, such as `mytool --env prod agents sync`, the first two subcommand-like words are kept; a secret passed there as a bare lowercase word would be stored. Of a database URL only host and database name are kept. Of a Slack send the channel and the length of the text are kept, of an email the number of recipients and the length. Summaries are capped at 200 characters, targets at 120. Hook errors go to `gate/hook.log`, redacted the same way.
 
 ## Read the report
 

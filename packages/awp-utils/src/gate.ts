@@ -113,10 +113,14 @@ export function redactText(text: string, max = GATE_SUMMARY_MAX): string {
   return out.length > max ? `${out.slice(0, max - 1)}…` : out;
 }
 
+/** An unbroken run of letters and digits in both cases: the shape of a generated password */
+const MIXED_RUN = /(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{12,}/;
+
 /** A word that may be stored as it is: short, plain characters, no credential */
 function safeWord(word: string | undefined | true): string | undefined {
   if (typeof word !== "string") return undefined;
-  return /^[A-Za-z0-9._/:@#+,~-]{1,80}$/.test(word) && !looksSecret(word) ? word : undefined;
+  if (!/^[A-Za-z0-9._/:@#+,~-]{1,80}$/.test(word)) return undefined;
+  return looksSecret(word) || MIXED_RUN.test(word) ? undefined : word;
 }
 
 /** Environment assignments whose value is kept in a summary */
