@@ -34,6 +34,9 @@ export const OPTIONAL_FILES = [
   "MEMORY.md",
 ] as const;
 
+/** Optional workspace files that `awp init` creates; `awp validate` and `awp status` warn when one is missing */
+export const SCAFFOLD_FILES = ["AGENTS.md", "USER.md", "TOOLS.md", "HEARTBEAT.md"] as const;
+
 /** All known workspace files */
 export const ALL_WORKSPACE_FILES = [...REQUIRED_FILES, ...OPTIONAL_FILES] as const;
 

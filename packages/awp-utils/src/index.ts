@@ -8,6 +8,7 @@
 // Validation utilities
 export {
   validateSlug,
+  MAX_SLUG_LENGTH,
   sanitizeSlug,
   assertSlug,
   assertPathSegment,
@@ -131,12 +132,14 @@ export {
   type TaskNode,
   type DependencyGraph,
   type GraphAnalysis,
+  type UnresolvedDependency,
   buildGraph,
   topologicalSort,
   detectCycles,
   findCriticalPath,
   getBlockedTasks,
   analyzeGraph,
+  resolveDependencies,
   getTaskSlug,
   getProjectSlug,
 } from "./graph.js";

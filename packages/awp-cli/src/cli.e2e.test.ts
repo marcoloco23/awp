@@ -62,6 +62,39 @@ describe("CLI E2E — workspace bootstrap", () => {
     await access(join(WS, "IDENTITY.md"));
     await access(join(WS, "SOUL.md"));
     await access(join(WS, "USER.md"));
+    await access(join(WS, "AGENTS.md"));
+    await access(join(WS, "TOOLS.md"));
+    await access(join(WS, "HEARTBEAT.md"));
+  });
+
+  it("init keeps existing optional files and validate/status note missing ones without a warning", async () => {
+    await writeFile(join(WS, "TOOLS.md"), "# My tools\n");
+    await runCli(["init", "."], WS);
+    expect(await readFile(join(WS, "TOOLS.md"), "utf-8")).toBe("# My tools\n");
+
+    const fresh = await runCli(["validate"], WS);
+    expect(fresh.code).toBe(0);
+    expect(fresh.stdout).toMatch(/\[PASS\] AGENTS\.md/);
+    expect(fresh.stdout).toMatch(/\[PASS\] HEARTBEAT\.md/);
+    expect(fresh.stdout).not.toContain("missing");
+    expect((await runCli(["status"], WS)).stdout).toContain("All systems nominal");
+
+    await rm(join(WS, "AGENTS.md"));
+    await rm(join(WS, "HEARTBEAT.md"));
+    const r = await runCli(["validate"], WS);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("[INFO] AGENTS.md — optional file not present");
+    expect(r.stdout).toContain("[INFO] HEARTBEAT.md — optional file not present");
+    expect(r.stdout).not.toContain("[WARN]");
+    expect(r.stdout).toContain("Validation PASSED");
+    const status = await runCli(["status", "--json"], WS);
+    expect(status.code).toBe(0);
+    const health = JSON.parse(status.stdout).health;
+    expect(health).toMatchObject({ status: "healthy", warnings: [] });
+    expect(health.notes).toEqual(["Optional files not present: AGENTS.md, HEARTBEAT.md"]);
+    const text = await runCli(["status"], WS);
+    expect(text.stdout).toContain("All systems nominal");
+    expect(text.stdout).toContain("[INFO] Optional files not present: AGENTS.md, HEARTBEAT.md");
   });
 
   it("init --with-examples creates example files", async () => {
@@ -185,7 +218,7 @@ describe("CLI E2E — workspace bootstrap", () => {
 
   it("init reports an unreadable manifest without overwriting it", async () => {
     await mkdir(join(WS, ".awp"));
-    for (const content of ["", "{ broken", "null"]) {
+    for (const content of ["", "{ broken", "null", '{"hello":1}', "[]", '{"awp":"0.4.0","id":1}']) {
       await writeFile(join(WS, ".awp", "workspace.json"), content);
       const r = await runCli(["init", "."], WS);
       expect(r.code).toBe(1);
@@ -194,6 +227,17 @@ describe("CLI E2E — workspace bootstrap", () => {
       ]);
       expect(await readFile(join(WS, ".awp", "workspace.json"), "utf-8")).toBe(content);
     }
+  });
+
+  it("init refuses a dangling symbolic link where it would create a file", async () => {
+    await symlink(join(WS, "nowhere", "soul.md"), join(WS, "SOUL.md"));
+    const r = await runCli(["init", "."], WS);
+    expect(r.code).toBe(1);
+    expect(errorLines(r.stderr)).toEqual([
+      "Error: Refusing to create SOUL.md: it is a symbolic link whose target does not exist. Fix or remove it, then run init again.",
+    ]);
+    expect(r.stdout).not.toContain("Kept SOUL.md");
+    expect(existsSync(join(WS, "nowhere"))).toBe(false);
   });
 
   it("init reports a file that blocks a workspace directory", async () => {
@@ -549,6 +593,58 @@ describe("CLI E2E — project + task", () => {
     expect(graph.code).toBe(0);
   });
 
+  it("create commands refuse a new slug over 100 characters", async () => {
+    await runCli(["init", "."], WS);
+    const long = "x".repeat(101);
+    for (const args of [
+      ["project", "create", long],
+      ["artifact", "create", long],
+      ["contract", "create", long, "--delegate", "did:key:z1", "--delegate-slug", "d", "--description", "x"],
+      ["swarm", "create", long, "--goal", "g"],
+      ["org", "create", long, "--name", "n"],
+    ]) {
+      const r = await runCli(args, WS);
+      expect(r.code, args.join(" ")).toBe(1);
+      expect(r.stderr, args.join(" ")).toMatch(/at most 100 characters/);
+    }
+    await runCli(["project", "create", "p1"], WS);
+    const task = await runCli(["task", "create", "p1", long], WS);
+    expect(task.code).toBe(1);
+    expect(task.stderr).toMatch(/at most 100 characters/);
+    expect(existsSync(join(WS, "projects", `${long}.md`))).toBe(false);
+    expect((await runCli(["project", "create", "x".repeat(100)], WS)).code).toBe(0);
+  });
+
+  it("task graph resolves bare blockedBy slugs and reports entries it cannot resolve", async () => {
+    await runCli(["project", "create", "p1", "--title", "P1"], WS);
+    await runCli(["task", "create", "p1", "a"], WS);
+    await runCli(["task", "create", "p1", "b", "--blocked-by", "a"], WS);
+    await runCli(["task", "create", "p1", "c", "--blocked-by", "b,task:p1/a,nope,p1:a"], WS);
+
+    const json = await runCli(["task", "graph", "p1", "--json"], WS);
+    expect(json.code).toBe(0);
+    const graph = JSON.parse(json.stdout);
+    expect(graph.sorted).toEqual(["task:p1/a", "task:p1/b", "task:p1/c"]);
+    expect(graph.criticalPath).toEqual(["task:p1/a", "task:p1/b", "task:p1/c"]);
+    expect(graph.blocked).toEqual({
+      "task:p1/b": ["task:p1/a"],
+      "task:p1/c": ["task:p1/b", "task:p1/a"],
+    });
+    expect(graph.unresolved.map((u: { dependency: string }) => u.dependency)).toEqual([
+      "nope",
+      "p1:a",
+    ]);
+
+    const text = await runCli(["task", "graph", "p1"], WS);
+    expect(text.stdout).toContain('c: blockedBy "nope" ignored');
+    expect(text.stdout).toContain('c: blockedBy "p1:a" ignored');
+    expect(text.stdout).toContain("a → b → c (3 tasks)");
+
+    const check = await runCli(["task", "graph", "p1", "--check"], WS);
+    expect(check.code).toBe(0);
+    expect(check.stderr).toContain('WARNING: c: blockedBy "nope" ignored');
+  });
+
   it("project create and task create refuse to overwrite an existing item", async () => {
     await runCli(["project", "create", "p1", "--title", "P1"], WS);
     await runCli(["task", "create", "p1", "t1", "--title", "Task 1"], WS);
@@ -873,12 +969,13 @@ describe("CLI E2E — templates", () => {
           const r = await runCli(["manifesto", "validate", path], WS);
           expect(r.stderr).not.toContain("validation failed");
           expect(r.code).toBe(0);
-          return;
+        } else {
+          // `awp validate` has no command for a lone experiment file
+          expect(data.type).toBe("experiment");
         }
 
-        // `awp validate` has no command for a lone experiment file
-        expect(data.type).toBe("experiment");
-        const schema = JSON.parse(await readFile(getSchemaPath("experiment.schema.json"), "utf-8"));
+        // `awp manifesto validate` checks fewer rules than the schema, so check both
+        const schema = JSON.parse(await readFile(getSchemaPath(`${data.type}.schema.json`), "utf-8"));
         const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
         validate(data);
         expect(validate.errors ?? []).toEqual([]);

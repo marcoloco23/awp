@@ -182,6 +182,14 @@ Agents have access to 7 AWP operations:
 | `awp_reputation_query` | Query agent reputation |
 | `task_complete` | Signal task completion |
 
+### Where document writes may land
+
+`executeToolCall` also runs the document write tools a host may expose (`awp_document_write`, `awp_workspace_write`, `awp_identity_write`, `awp_soul_write`, `awp_heartbeat_write`, `awp_policy_write`). Their path must be relative and stay inside the workspace once symbolic links are resolved; it may not name a dotfile or dot-directory at any depth (`.env`, `.git/`, `.github/`, `.awp/`, `.claude/`), contain a control character or start with a drive letter, and the file itself may not be a symbolic link. The write lands at the resolved path. Record folders such as `artifacts/` that are symbolic links leading outside the workspace are refused for every record tool.
+
+For worker agents (any caller that is not the human owner), the constitution files are read-only as well: `IDENTITY.md`, `SOUL.md`, `HEARTBEAT.md`, `AGENTS.md`, `POLICY.md`, `MANIFESTO.md`, `manifesto.json`, `*.policy.md`, `*.policy.json`, and everything under `schedules/` and `organizations/`, checked on the path as given and on the resolved path.
+
+Known limit: other files that instruct agents or tools stay writable by workers, for example `TOOLS.md`, `USER.md`, `CLAUDE.md`, `README.md` or a `package.json` (written as a Markdown document with frontmatter). A host that lets other agents or programs act on such files must not expose the document write tools to workers, or must add the files to the policy's immutable list.
+
 ## CLI Integration
 
 The `awp` CLI provides experiment commands:

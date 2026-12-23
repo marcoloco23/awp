@@ -4,14 +4,7 @@ import { SWARMS_DIR } from "@agent-workspace/core";
 import type { SwarmFrontmatter, WorkspaceFile } from "@agent-workspace/core";
 import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 
-const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
-/**
- * Validate a swarm slug.
- */
-export function validateSlug(slug: string): boolean {
-  return SLUG_PATTERN.test(slug);
-}
+export { validateSlug } from "@agent-workspace/utils";
 
 /**
  * Get the file path for a swarm slug.

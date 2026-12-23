@@ -65,6 +65,20 @@ describe.runIf(url)("PolicyEngine approvals on a real PostgreSQL server", () => 
     expect((await store.events.verifyChain()).valid).toBe(true);
   });
 
+  it("opens one pending request for concurrent identical calls", async () => {
+    for (let round = 200; round < 210; round++) {
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: round, run: id } };
+      const results = await Promise.all(
+        Array.from({ length: 4 }, () => engine.authorizeToolCall(call))
+      );
+      expect(new Set(results.map((r) => r.approval?.id)).size).toBe(1);
+      const pending = (await store.approvals.list({ status: "pending", actorDid: did })).filter(
+        (a) => a.toolArgs.amount === round
+      );
+      expect(pending).toHaveLength(1);
+    }
+  });
+
   it("allows a resumed call while other writers append events", async () => {
     for (let round = 100; round < 110; round++) {
       const call = await approvedCall(round);

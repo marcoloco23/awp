@@ -4,12 +4,7 @@ import { ORGANIZATIONS_DIR } from "@agent-workspace/core";
 import type { OrganizationFrontmatter, WorkspaceFile } from "@agent-workspace/core";
 import { withWorkspaceStore, type SocietyStore } from "@agent-workspace/store";
 
-const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
-/** Validate an organization slug. */
-export function validateSlug(slug: string): boolean {
-  return SLUG_PATTERN.test(slug);
-}
+export { validateSlug } from "@agent-workspace/utils";
 
 /** Get the file path for an organization slug. */
 export function slugToOrgPath(workspaceRoot: string, slug: string): string {

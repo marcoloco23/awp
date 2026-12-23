@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AWP_VERSION,
@@ -400,12 +400,62 @@ timezone: ""
 The more you know, the better you can help. But remember — you're learning about a person, not building a dossier.
 `;
 
+const AGENTS_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "operations"
+sessionStartup:
+  - "Read SOUL.md"
+  - "Read USER.md"
+  - "Read recent memory (today + yesterday)"
+memoryPolicy:
+  dailyLogs: true
+  longTermCompaction: true
+  compactionInterval: "weekly"
+---
+
+# Operating Instructions
+
+*How you work in this workspace: what to read at the start of a session, when to write memory, what needs a human's approval.*
+`;
+
+const TOOLS_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "tools"
+---
+
+# Local Tools
+
+*Your specifics: device names, SSH hosts, API endpoints and other context that is unique to this setup. Skills define how tools work; this file says what is here.*
+`;
+
+const HEARTBEAT_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "heartbeat"
+tasks: []
+---
+
+# Heartbeat
+
+*Periodic checks. Leave \`tasks\` empty to skip them; add entries with an \`id\` and a \`description\` when there is something to check regularly.*
+`;
+
 /** Write a workspace file unless it already exists. Returns false if the existing file was kept. */
 async function createFile(root: string, relPath: string, content: string): Promise<boolean> {
   try {
     await writeFile(join(root, relPath), content, { encoding: "utf-8", flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    // A dangling symbolic link exists, but there is nothing to keep
+    const dangling = await stat(join(root, relPath)).then(
+      () => false,
+      (e: NodeJS.ErrnoException) => e.code === "ENOENT"
+    );
+    if (dangling) {
+      console.error(
+        `Error: Refusing to create ${relPath}: it is a symbolic link whose target does not exist. Fix or remove it, then run init again.`
+      );
+      process.exit(1);
+    }
     console.log(`  Kept ${relPath} (already exists)`);
     return false;
   }
@@ -454,7 +504,12 @@ export async function initCommand(
     JSON.stringify(createDefaultManifest(name, agentName), null, 2) + "\n"
   );
   const manifest = await loadManifest(root).catch(() => null);
-  if (!manifest) {
+  // JSON that is not a manifest object (`{}`, `[]`, a number) is refused like broken JSON
+  if (
+    typeof manifest?.awp !== "string" ||
+    typeof manifest.id !== "string" ||
+    typeof manifest.name !== "string"
+  ) {
     console.error(
       `Error: ${MANIFEST_PATH} exists but is not a readable manifest. Fix or remove it, then run init again.`
     );
@@ -466,7 +521,10 @@ export async function initCommand(
   await createFile(root, "SOUL.md", SOUL_TEMPLATE);
 
   // Create optional files
+  await createFile(root, "AGENTS.md", AGENTS_TEMPLATE);
   await createFile(root, "USER.md", USER_TEMPLATE);
+  await createFile(root, "TOOLS.md", TOOLS_TEMPLATE);
+  await createFile(root, "HEARTBEAT.md", HEARTBEAT_TEMPLATE);
 
   // Create directories
   await createDir(root, "memory");

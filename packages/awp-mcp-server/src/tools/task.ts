@@ -280,7 +280,7 @@ export function registerTaskTools(server: McpServer): void {
     {
       title: "Analyze Task Dependencies",
       description:
-        "Analyze task dependency graph: topological order, cycles, critical path, blocked tasks",
+        "Analyze task dependency graph: topological order, cycles, critical path (every task of the longest chain, in order), blocked tasks, and blockedBy entries that name no task of the project",
       inputSchema: {
         projectSlug: z.string().describe("Project slug"),
       },
@@ -306,6 +306,7 @@ export function registerTaskTools(server: McpServer): void {
                   cycles: [],
                   criticalPath: [],
                   blocked: {},
+                  unresolved: [],
                 },
                 null,
                 2
@@ -343,6 +344,11 @@ export function registerTaskTools(server: McpServer): void {
             blockers.map((b) => getTaskSlug(b)),
           ])
         ),
+        unresolved: analysis.unresolved.map((u) => ({
+          task: getTaskSlug(u.taskId),
+          dependency: u.dependency,
+          reason: u.reason,
+        })),
       };
 
       return {

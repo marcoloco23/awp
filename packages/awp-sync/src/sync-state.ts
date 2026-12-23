@@ -86,8 +86,14 @@ export function computeArtifactDiff(
   const remoteMap = new Map(remoteArtifacts.map((a) => [a.slug, a]));
 
   if (direction === "pull") {
+    // Names on this side, by lower case. Compared directly, as exportMarkdown does: on
+    // a case-insensitive filesystem a name that differs only by case is the same file.
+    const localByLower = new Map(localArtifacts.map((a) => [a.slug.toLowerCase(), a.slug]));
+
     // For each remote artifact, determine what action to take locally
     for (const remote of remoteArtifacts) {
+      // A remote file that could not be read has nothing to import
+      if (remote.unreadable) continue;
       const local = localMap.get(remote.slug);
       const watermark = syncState.artifacts[remote.slug];
 
@@ -105,6 +111,19 @@ export function computeArtifactDiff(
       }
 
       if (!local) {
+        const other = localByLower.get(remote.slug.toLowerCase());
+        if (other !== undefined) {
+          entries.push({
+            slug: remote.slug,
+            action: "skip",
+            localVersion: null,
+            remoteVersion: remote.version,
+            reason: `Remote ${remote.slug}.md differs only by case from local artifacts/${other}.md; not overwritten`,
+            refused: true,
+          });
+          continue;
+        }
+        localByLower.set(remote.slug.toLowerCase(), remote.slug);
         // Artifact doesn't exist locally — import it
         entries.push({
           slug: remote.slug,
@@ -169,6 +188,8 @@ export function computeArtifactDiff(
       }
     }
   } else {
+    const remoteByLower = new Map(remoteArtifacts.map((a) => [a.slug.toLowerCase(), a.slug]));
+
     // Push direction: for each local artifact, determine if it should be pushed
     for (const local of localArtifacts) {
       // A local file that could not be read is never pushed
@@ -176,7 +197,33 @@ export function computeArtifactDiff(
       const remote = remoteMap.get(local.slug);
       const watermark = syncState.artifacts[local.slug];
 
+      if (remote?.unreadable) {
+        // The remote file exists but could not be read — never push over it
+        entries.push({
+          slug: local.slug,
+          action: "skip",
+          localVersion: local.version,
+          remoteVersion: 0,
+          reason: `Remote artifacts/${local.slug}.md could not be read (${remote.unreadable}); not overwritten`,
+          refused: true,
+        });
+        continue;
+      }
+
       if (!remote) {
+        const other = remoteByLower.get(local.slug.toLowerCase());
+        if (other !== undefined) {
+          entries.push({
+            slug: local.slug,
+            action: "skip",
+            localVersion: local.version,
+            remoteVersion: 0,
+            reason: `Local ${local.slug}.md differs only by case from remote artifacts/${other}.md; not overwritten`,
+            refused: true,
+          });
+          continue;
+        }
+        remoteByLower.set(local.slug.toLowerCase(), local.slug);
         // Artifact doesn't exist on remote — push it
         entries.push({
           slug: local.slug,

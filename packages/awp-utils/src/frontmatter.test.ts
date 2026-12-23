@@ -125,6 +125,57 @@ describe("parseDocument (cache safety)", () => {
     }
   });
 
+  it("only a fence at column 0 on its own line closes the block", () => {
+    const doc = [
+      "---",
+      "title: a ---",
+      "note: |",
+      "  ---",
+      "  still the note",
+      "tags:",
+      "  - x",
+      "---",
+      "body ---",
+      "  ---",
+      "end",
+    ].join("\n");
+    expect(parseDocument(doc)).toEqual({
+      data: { title: "a ---", note: "---\nstill the note\n", tags: ["x"] },
+      content: "body ---\n  ---\nend",
+    });
+    // CRLF and a fence with trailing spaces still close it
+    expect(parseDocument("---\r\ntype: x\r\n---  \r\nbody")).toEqual({
+      data: { type: "x" },
+      content: "body",
+    });
+  });
+
+  it("still reads a block that ends at an indented or attached fence, as before 0.12", () => {
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["---\ntitle: t\n  ---\nbody\n", { title: "t" }, "body\n"],
+      ["---\ntitle: t\n\t---\nbody\n", { title: "t" }, "body\n"],
+      ["---\ntitle: t\n  ---\nbody\n\n---\n\nmore\n", { title: "t" }, "body\n\n---\n\nmore\n"],
+      ["---\ntitle: t---\nbody\n", { title: "t" }, "body\n"],
+    ];
+    for (const [raw, data, content] of cases) {
+      expect(parseDocument(raw), JSON.stringify(raw)).toEqual({ data, content });
+    }
+  });
+
+  it("a body that opens with a rule stays body when the old rule finds no mapping either", () => {
+    const bodies = [
+      '---\nIntro ending in an em-dash---\nMore prose: with colon, and "quotes\n---\nbody\n',
+      "---\nSome intro text\n  ---\nmore: [\n---\nbody\n",
+      "---\n- a\n  ---\n: bad\n---\nbody\n",
+      "---\nA line---\nkey: [unclosed\n---\n",
+    ];
+    for (const raw of bodies) {
+      expect(parseDocument(raw), JSON.stringify(raw)).toEqual({ data: {}, content: raw });
+    }
+    // Neither rule finds a mapping and the old one's block is not YAML: still an error, as before
+    expect(() => parseDocument("---\ntitle: [\n---\nbody\n")).toThrow();
+  });
+
   it("a fenced block that is not a YAML mapping is body text and is kept", () => {
     for (const raw of [
       "\n---\nShopping list and private notes\nsecond line\n---\n\nrest of my notes\n",

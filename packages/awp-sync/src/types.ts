@@ -46,9 +46,19 @@ export interface ArtifactSyncWatermark {
   lastSyncedAt: string;
 }
 
-/** Reputation signal sync watermark */
+/**
+ * Reputation signal sync watermarks. Pulls and pushes each have their own: a signal
+ * logged before a pull must still be pushed after it.
+ */
 export interface SignalSyncWatermark {
-  /** ISO 8601 timestamp of newest signal synced */
+  /** ISO 8601: signals of the remote up to this time are pulled */
+  pulledThrough?: string;
+  /** ISO 8601: local signals up to this time are pushed */
+  pushedThrough?: string;
+  /**
+   * The single watermark of 0.11 and earlier. Read as the start of both directions when
+   * they are not set yet; written as the earlier of the two for older versions.
+   */
   lastSyncedTimestamp: string;
   /** Total signals synced to date */
   signalCount: number;
@@ -82,6 +92,8 @@ export interface RemoteArtifactManifest {
   confidence?: number;
   tags?: string[];
   authors: string[];
+  /** Set when the remote file exists but could not be read: why. Such a file is never written. */
+  unreadable?: string;
 }
 
 /** Filter for listing artifacts */
@@ -128,7 +140,7 @@ export interface SyncDiffEntry {
   localVersion: number | null;
   remoteVersion: number;
   reason: string;
-  /** True for a skip that protects a local file which could not be read */
+  /** True for a skip that protects a file which could not be read or differs only by case */
   refused?: boolean;
 }
 
@@ -141,7 +153,10 @@ export interface SyncResult {
   updated: string[];
   conflicts: string[];
   skipped: string[];
-  /** Artifacts left alone because the local file exists but could not be read, with the reason */
+  /**
+   * Artifacts left alone, with the reason: the file it would write exists but could not
+   * be read, or its name differs only by case from a file on the other side
+   */
   refused?: { slug: string; reason: string }[];
   signalsSynced: number;
 }
@@ -184,6 +199,39 @@ export interface ExportedSignalBatch {
   exportedAt: string;
   /** The signals */
   signals: ExportedSignal[];
+  /**
+   * Reputation files that could not be read, with the reason. Their signals are not in
+   * the batch; a sync that sees any keeps its watermark, so they follow once fixed.
+   */
+  unreadable?: UnreadableSignalFile[];
+  /** Files in the reputation folder skipped as not AWP records (no frontmatter) */
+  notRecords?: string[];
+}
+
+/** A reputation file signal sync could not read */
+export interface UnreadableSignalFile {
+  /** Path relative to its workspace */
+  path: string;
+  /** Why it could not be read, in one line */
+  reason: string;
+}
+
+/** What a signal pull or push did */
+export interface SignalSyncResult {
+  /** Signals added to the receiving workspace */
+  imported: number;
+  /**
+   * Reputation files that could not be read, on either side. The watermark stays
+   * where it was, so their signals are synced once the files are fixed.
+   */
+  unreadable: UnreadableSignalFile[];
+  /**
+   * Subjects whose signals were held back: no readable profile of theirs was found
+   * and one could not be created without risking a second profile or replacing a file
+   */
+  heldBack: { subjectDid: string; reason: string }[];
+  /** Files in the reputation folders skipped as not AWP records (no frontmatter) */
+  notRecords: string[];
 }
 
 // ============================================================================

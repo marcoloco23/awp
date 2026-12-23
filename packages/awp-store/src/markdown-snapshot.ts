@@ -6,6 +6,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   truncate,
   unlink,
   writeFile,
@@ -375,6 +376,41 @@ async function entryExists(path: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Refuse a write whose folder, symbolic links resolved, lies outside the root it
+ * belongs to (the workspace, or the societies root for society files): a record
+ * directory such as `artifacts/` linked to another place must not carry a write there.
+ * Checked on the deepest part of the path that exists; what is created below it is new.
+ */
+async function assertWriteContained(
+  path: string,
+  roots: [dir: string, name: string][],
+  label: string
+): Promise<void> {
+  const within = (dir: string, p: string) => {
+    const rel = relative(dir, p);
+    return !rel.startsWith("..") && !isAbsolute(rel);
+  };
+  const [root, name] = roots.find(([dir]) => within(dir, path)) ?? [];
+  if (!root) return;
+  let existing = dirname(path);
+  while (!(await entryExists(existing))) {
+    if (existing === root || existing === dirname(existing)) return;
+    existing = dirname(existing);
+  }
+  if (!within(root, existing)) return;
+  const resolved = await realpath(existing).catch(() => {
+    throw new Error(
+      `Refusing to write ${label}: part of its path is a symbolic link that cannot be resolved.`
+    );
+  });
+  if (!within(await realpath(root), resolved)) {
+    throw new Error(
+      `Refusing to write ${label}: its folder is a symbolic link that leads outside ${name}.`
+    );
   }
 }
 
@@ -1200,6 +1236,15 @@ export async function openMarkdownSession(
         if (!(slug in entries) && (!slugs.has(slug) || created.includes(slug))) delete merged[slug];
       }
       merges.push([path, merged]);
+    }
+
+    // Societies first: the societies root may sit inside the workspace
+    const roots: [string, string][] = [
+      [societiesDir, "the societies folder"],
+      [workspaceRoot, "the workspace"],
+    ];
+    for (const path of [...writes.map(([p]) => p), ...deletes, ...merges.map(([p]) => p)]) {
+      await assertWriteContained(path, roots, label(path));
     }
 
     for (const [path, content] of writes) {

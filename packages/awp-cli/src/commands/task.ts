@@ -7,6 +7,7 @@ import {
   normalizeTaskStatus,
   VALID_TASK_STATUSES,
   suggestValidValue,
+  MAX_SLUG_LENGTH,
 } from "@agent-workspace/utils";
 import { requireWorkspaceRoot, mutateWorkspace, fail, skipWrite } from "../lib/cli-utils.js";
 import {
@@ -43,7 +44,7 @@ export async function taskCreateCommand(
   const root = await requireWorkspaceRoot();
 
   if (!validateSlug(taskSlug)) {
-    console.error(`Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens)`);
+    console.error(`Invalid task slug: ${taskSlug} (must be lowercase alphanumeric + hyphens, at most ${MAX_SLUG_LENGTH} characters)`);
     process.exit(1);
   }
 
@@ -386,13 +387,21 @@ export async function taskGraphCommand(
       cycles: analysis.cycles,
       criticalPath: analysis.criticalPath,
       blocked: Object.fromEntries(analysis.blocked),
+      unresolved: analysis.unresolved,
     };
     console.log(JSON.stringify(output, null, 2));
     return;
   }
 
+  const unresolvedLines = analysis.unresolved.map(
+    (u) => `${getTaskSlug(u.taskId)}: blockedBy "${u.dependency}" ignored — ${u.reason}`
+  );
+
   // Check mode - just validate and exit with error code if cycles found
   if (options.check) {
+    for (const line of unresolvedLines) {
+      console.error(`WARNING: ${line}`);
+    }
     if (!analysis.isValid) {
       console.error("ERROR: Dependency cycles detected!");
       for (const cycle of analysis.cycles) {
@@ -417,6 +426,16 @@ export async function taskGraphCommand(
     for (const cycle of analysis.cycles) {
       const cycleSlugs = cycle.map((id) => getTaskSlug(id));
       console.log(`  ${cycleSlugs.join(" → ")}`);
+    }
+  }
+
+  // blockedBy entries that name no task of the project
+  if (unresolvedLines.length > 0) {
+    console.log("");
+    console.log("WARNING: Unresolved Dependencies");
+    console.log("-".repeat(32));
+    for (const line of unresolvedLines) {
+      console.log(`  ${line}`);
     }
   }
 

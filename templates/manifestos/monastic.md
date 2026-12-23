@@ -58,7 +58,7 @@ lifecycle:
     - "probationary-period"
   deathTriggers:
     - condition: "epistemic-hygiene < 0.5"
-      action: "probation"
+      action: "rate-limit"
     - condition: "false-claim-without-retraction"
       action: "suspend-delegation"
     - condition: "inactive for 12 months"

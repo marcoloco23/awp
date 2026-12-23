@@ -5,7 +5,7 @@
  * between local and remote workspaces.
  */
 
-import { readFile, readdir, mkdir } from "node:fs/promises";
+import { readdir, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { ARTIFACTS_DIR } from "@agent-workspace/core";
 import {
@@ -19,6 +19,7 @@ import type { SyncTransport, SyncDiffEntry, ArtifactFilter, SyncOptions } from "
 import type { LocalArtifactInfo } from "../sync-state.js";
 import { stashConflict } from "../conflict-resolver.js";
 import { withWorkspaceFileLock } from "../workspace-lock.js";
+import { readRecordFile, unreadableReason } from "../record-file.js";
 
 /**
  * Scan local artifacts directory and return version info.
@@ -39,8 +40,7 @@ export async function scanLocalArtifacts(workspace: string): Promise<LocalArtifa
     const slug = file.replace(/\.md$/, "");
 
     try {
-      const raw = await readWorkspaceText(join(artifactsDir, file));
-      const { data } = parseDocument(raw);
+      const { data } = await readRecordFile(join(artifactsDir, file));
       artifacts.push({
         slug,
         version: (data.version as number) || 1,
@@ -49,8 +49,7 @@ export async function scanLocalArtifacts(workspace: string): Promise<LocalArtifa
     } catch (err) {
       // The file is there but cannot be read: recorded, so that a pull never takes the
       // slug for a free one and writes over it
-      const reason = (err instanceof Error ? err.message : String(err)).split("\n")[0];
-      artifacts.push({ slug, version: 0, lastModified: "", unreadable: reason.replace(/:$/, "") });
+      artifacts.push({ slug, version: 0, lastModified: "", unreadable: unreadableReason(err) });
     }
   }
 
@@ -145,7 +144,7 @@ export async function pullArtifacts(
       const localPath = join(artifactsDir, `${entry.slug}.md`);
 
       await withWorkspaceFileLock(workspace, localPath, async () => {
-        const localRaw = await readFile(localPath, "utf-8");
+        const localRaw = await readWorkspaceText(localPath);
         const local = parseDocument(localRaw);
 
         // Additive merge: append remote body to local with separator
@@ -216,7 +215,7 @@ export async function pushArtifacts(
 
     if (entry.action === "push") {
       const localPath = join(workspace, ARTIFACTS_DIR, `${entry.slug}.md`);
-      const content = await readFile(localPath, "utf-8");
+      const content = await readWorkspaceText(localPath);
       await transport.writeArtifact(entry.slug, content);
       pushed.push(entry.slug);
     } else if (entry.action === "conflict") {

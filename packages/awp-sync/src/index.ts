@@ -22,6 +22,8 @@ export type {
   SyncDirection,
   ExportedSignalBatch,
   ExportedSignal,
+  SignalSyncResult,
+  UnreadableSignalFile,
   ConflictDescriptor,
   SyncOptions,
 } from "./types.js";
