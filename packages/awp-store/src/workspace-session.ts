@@ -1,13 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { withStoreLock } from "@agent-workspace/utils";
+import { withStoreLock, type FileLockOptions } from "@agent-workspace/utils";
 import {
+  appendEventLogFile,
   importMarkdown,
   openMarkdownSession,
   type SnapshotSection,
 } from "./markdown-snapshot.js";
 import { PostgresStore, type PgPoolLike } from "./postgres-store.js";
 import { SqliteStore } from "./sqlite-store.js";
-import type { SocietyStore } from "./types.js";
+import type { EventInput, EventRecord, SocietyStore } from "./types.js";
 
 /**
  * Configuration options for opening a live `SocietyStore`.
@@ -202,4 +203,19 @@ export async function withWorkspaceStore<T>(
   }
 
   return runSession();
+}
+
+/**
+ * Append events to the event log of a Markdown workspace under the workspace store
+ * lock, without loading the workspace. For a writer that only logs and must stay
+ * cheap however long the log is: a `withWorkspaceStore` session reads, verifies and
+ * rewrites the whole log. `lock.timeout` bounds the wait for the lock; the call
+ * throws `File lock timeout ...` when it runs out, and nothing is written.
+ */
+export function appendWorkspaceEvents(
+  workspaceRoot: string,
+  inputs: EventInput[],
+  lock?: FileLockOptions
+): Promise<EventRecord[]> {
+  return withStoreLock(workspaceRoot, () => appendEventLogFile(workspaceRoot, inputs), lock);
 }

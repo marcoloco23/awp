@@ -97,6 +97,7 @@ export {
 export {
   openSocietyStore,
   withWorkspaceStore,
+  appendWorkspaceEvents,
   type OpenSocietyStoreOptions,
   type WorkspaceStoreSessionOptions,
 } from "./workspace-session.js";

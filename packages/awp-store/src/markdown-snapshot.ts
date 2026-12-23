@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, unlink } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { appendFileSync } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   ALL_WORKSPACE_FILES,
   ARTIFACTS_DIR,
@@ -33,7 +34,7 @@ import {
   stringifyDocument,
   UnsafeNameError,
 } from "@agent-workspace/utils";
-import { verifyEventChain } from "./event-hash.js";
+import { computeEventHash, GENESIS_HASH, verifyEventChain } from "./event-hash.js";
 import { SqliteStore } from "./sqlite-store.js";
 import type {
   AgentRecord,
@@ -42,6 +43,7 @@ import type {
   BallotRecord,
   ContractFrontmatterRecord,
   ContractRecord,
+  EventInput,
   EventRecord,
   ExperimentRecord,
   MessageRecord,
@@ -1751,4 +1753,75 @@ export function describeUnloadableFiles(skipped: SkippedFile[]): string[] {
     );
   }
   return warnings;
+}
+
+/**
+ * Append events to the hash-chained event log of a Markdown workspace
+ * (`.awp/store/events.jsonl`) by reading only the end of the file: the cost does
+ * not grow with the log, unlike a store session, which loads and rewrites all of
+ * it. The caller must hold the workspace store lock. Throws, and writes nothing,
+ * when the last line of the log is not an intact event.
+ */
+export async function appendEventLogFile(
+  workspaceRoot: string,
+  inputs: EventInput[]
+): Promise<EventRecord[]> {
+  if (inputs.length === 0) return [];
+  const path = join(workspaceRoot, STORE_META_DIR, "events.jsonl");
+
+  let seq = 0;
+  let prevHash = GENESIS_HASH;
+  const handle = await open(path, "r").catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (handle) {
+    try {
+      const { size } = await handle.stat();
+      let tail = "";
+      // Read backwards until the window holds the whole last line
+      for (let window = 64 * 1024; size > 0; window *= 4) {
+        const length = Math.min(size, window);
+        const buffer = Buffer.alloc(length);
+        await handle.read(buffer, 0, length, size - length);
+        tail = buffer.toString("utf-8");
+        if (length === size || tail.trimEnd().includes("\n")) break;
+      }
+      const last = tail.trimEnd().split("\n").pop() ?? "";
+      if (last !== "") {
+        let event: EventRecord | undefined;
+        try {
+          event = JSON.parse(last) as EventRecord;
+        } catch {
+          // Reported below
+        }
+        if (!event || !tail.endsWith("\n") || event.eventHash !== computeEventHash(event)) {
+          throw new Error(`Cannot append to ${path}: its last line is not an intact event`);
+        }
+        seq = event.seq;
+        prevHash = event.eventHash;
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  const records: EventRecord[] = [];
+  for (const input of inputs) {
+    const fields = {
+      seq: ++seq,
+      timestamp: input.timestamp ?? new Date().toISOString(),
+      type: input.type,
+      actorDid: input.actorDid,
+      payload: input.payload,
+      prevHash,
+    };
+    prevHash = computeEventHash(fields);
+    records.push({ ...fields, eventHash: prevHash });
+  }
+  await mkdir(dirname(path), { recursive: true });
+  // One write in append mode: the lines land whole or not at all. Synchronous, so that no
+  // timer of the caller runs between the write and the code that follows this call.
+  appendFileSync(path, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  return records;
 }
