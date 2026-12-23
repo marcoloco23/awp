@@ -10,7 +10,7 @@ A class can be switched to [enforce mode](#enforce-mode). Then a call in that cl
 
 ```bash
 awp gate init                      # once per machine: creates ~/.awp/fleet and gate/policy.json
-awp gate install /path/to/project  # once per project: adds the hook to .claude/settings.local.json
+awp gate install /path/to/project  # once per project: adds the hook to .claude/settings.local.json of it and its worktrees
 awp gate status
 ```
 
@@ -29,6 +29,30 @@ When one of the two files is gone (after a clean, a branch switch without a buil
 By default the entry has `"async": true`: Claude Code starts the hook and does not wait for it, so a tool call is not delayed at all. With `--sync` Claude Code waits for the hook; use it to measure what a blocking gate would cost. A session started with `claude -p` can end before a background hook has finished, and that observation is then lost.
 
 `awp gate uninstall /path/to/project` removes the entry and nothing else.
+
+### Worktrees
+
+A Claude Code session whose working directory is a git worktree of the project (`.claude/worktrees/<name>`, where Claude Code's `--worktree` sessions and worktree-isolated subagents run, or any directory made with `git worktree add`) was measured not to run the hook of the main checkout: `settings.local.json` is not tracked, so a new worktree has no copy, and that session's calls were neither counted nor recorded. Claude Code's settings page says that in a worktree the local settings file of the main checkout is used; on the machine this was measured on, it was not. The install therefore covers both readings:
+
+- `awp gate install <dir>` asks git for the repository's worktrees (`git worktree list`) and writes the same entry, with the same handling of an existing file, into `.claude/settings.local.json` of the main checkout and of every worktree. For a `<dir>` below the top of the checkout, the same subdirectory of each worktree is written. A worktree whose directory is gone is skipped with a note; so is one whose settings file cannot be written (not valid JSON, read-only), which `awp gate status` then lists as uncovered. `--print` shows every file and writes nothing. Given a worktree, the install records the project as its main checkout. Without git, or outside a repository, only `<dir>` is written, as before.
+- For worktrees created later, it writes `<git dir>/hooks/awp-gate-worktree` and, when the repository has no `post-checkout` hook of its own, a `post-checkout` hook that runs it. Git runs `post-checkout` after `git worktree add` (tested with git 2.54); the script acts only on that checkout (previous HEAD all zeros), and writes the same entry into the new worktree when it has no `.claude/settings.local.json` yet. It is shell and runs no node. A `post-checkout` hook the repository already has is never changed: the install prints the one line to add to it. When `core.hooksPath` sends git's hooks elsewhere (husky and the like), nothing is written and the install says so.
+- `awp gate uninstall <dir>` removes the entry from the main checkout and every worktree, and removes the script and the `post-checkout` hook it wrote. A file that existed before the install is left as it was, byte for byte, when it was in the layout the install keeps (see above: indentation and the final line end, with `JSON.stringify`'s line breaks); a file the install created is left holding `{}`.
+
+`awp gate status` lists the worktrees of each project with the kind of entry each has (`shadow`, `enforce`, `strict`, `NO GATE HOOK`, `directory missing`), says whether new worktrees get the entry, and prints one `UNCOVERED` line with the command that fixes it when a worktree has no entry or another kind than the project's (`worktrees`, `newWorktrees`, `uncovered` and `fix` in `--json`).
+
+A call from a worktree belongs to its project: the observation keeps the worktree as `projectDir` and the repository's name as `repo`, so `awp gate report` groups it with the project. Project modes set with `awp gate mode … --project <dir>` hold in every worktree: inside `<dir>` by path, elsewhere by the repository's `origin`, and, for a repository without an `origin`, by its main checkout.
+
+Not covered, and how it shows:
+
+- A worktree made with `git worktree add --no-checkout`, with `-c core.hooksPath=…`, or by a program that does not run git's hooks: no entry; `status` lists it as `NO GATE HOOK`.
+- Whether Claude Code's own `--worktree` and subagent worktrees run git's `post-checkout`: UNCONFIRMED (see the pull request's live checks). If they do not, add `.claude/settings.local.json` to the project's `.worktreeinclude`, which Claude Code's documentation says it copies into every worktree it creates with git, when the file is gitignored.
+- Subagents: Claude Code's hooks page says hooks from settings files also run for a subagent's tool calls, with its `agent_id`. A subagent of a session that runs the hook is therefore gated by its parent's settings; the entry in its worktree is a second copy, and the same handler in two settings files runs once.
+
+### A user-level hook (opt-in)
+
+`awp gate install --user` puts one entry into `~/.claude/settings.json` instead of a project's file, for machines where sessions start in directories that no install reaches. `--enforce` and `--sync` work as for a project; `--strict` is refused, because a missing node binary would then block every tool call of every session of the user. `awp gate uninstall --user` removes it.
+
+The trade-off: it runs for every tool call of every Claude Code session of the user, in every directory. Before it starts node, a shell test walks up from the hook's working directory to the repository's `.git` and compares its git directory with `gate/user-repos` in the fleet workspace (the git directories of the projects in `gate/projects.json`, rewritten by every install and uninstall). Outside those repositories it ends there, with exit code 0 and no output; measured on a development machine over 30 runs, the whole command took a median of 3.4 ms under `sh` and 3.0 ms under `zsh`, where starting the shell with an empty command took 2.9 and 2.6 ms (with the test suite running alongside, 10 ms against 6 ms); starting node alone took 17 ms. Inside them it runs the project hook, which checks again with the call's own directory, and stays out when the session's start directory (`CLAUDE_PROJECT_DIR`) or its checkout already has the gate's entry in `.claude/settings.local.json`, so a call is not counted twice. Without a fleet workspace it does nothing, also with `--enforce`. It installs no `PostToolUse` entry, so with the `ask` strategy a call allowed at Claude Code's prompt is not recorded as approved; use project installs for that.
 
 ## Risky classes
 
@@ -156,7 +180,7 @@ To go back: `awp gate mode push-merge-main shadow` (asks for the passphrase), or
 
 - A kind's own entry wins over its class's. What is not named is in shadow.
 - The fourth class, `gate-tamper`, has no entry: it is enforced as soon as anything else is. See [Self-protection](#self-protection).
-- A project can enforce more than the fleet, never less. `awp gate mode <class> enforce --project <dir>` asks for the passphrase and writes an entry under `gate.projects` of the fleet policy, which is signed. The entry holds for every directory under `<dir>` and for every other checkout of the same repository (same `origin`). Nothing inside the project takes it back: no file there carries it, so `git stash -u`, a checkout of another branch or `git clean -fdx` change nothing. `awp gate mode <class> shadow --project <dir>` removes the entry and asks for the passphrase too.
+- A project can enforce more than the fleet, never less. `awp gate mode <class> enforce --project <dir>` asks for the passphrase and writes an entry under `gate.projects` of the fleet policy, which is signed. The entry holds for every directory under `<dir>` and for every other checkout of the same repository (same `origin`; without an `origin`, every worktree of it). Nothing inside the project takes it back: no file there carries it, so `git stash -u`, a checkout of another branch or `git clean -fdx` change nothing. `awp gate mode <class> shadow --project <dir>` removes the entry and asks for the passphrase too.
 - A project may also carry its own `<dir>/.awp/gate.json` (`{ "modes": { "<class>": "enforce" } }`), for instance committed to the repository. It can only add `enforce`; a `shadow` entry in it changes nothing. It is not signed and disappears with the file, so use it as a convenience and the fleet entry as the guarantee.
 - A value the gate does not know (a misspelt class, `"enforced"`) is an error, never a silent shadow.
 - Every change of a mode is recorded as a `GATE_MODE_SET` event.
@@ -286,7 +310,7 @@ Paths on which an enforced call runs and the gate records nothing, because the g
 
 - A hook that cannot start, crashes before it reads its input or is killed (node missing, the built CLI deleted or being rebuilt, the machine out of memory): Claude Code shows a failed hook and runs the call. Only an install with `--strict` blocks the call then. `awp gate status` shows the project as `installed but not running` when the entry or node is missing.
 - A fleet workspace that cannot be written at all (a read-only or full disk) while `onError` is `allow`: the call passes and neither the counter nor the log can take the note.
-- A session without the enforcing hook: another project, settings in which the hook entry was removed, `claude --bare`.
+- A session without the enforcing hook: another project, settings in which the hook entry was removed, a worktree that has no entry (see [Worktrees](#worktrees)), `claude --bare`.
 
 The hook prints nothing but the decision, always exits 0, and gives its answer within 5 s plus `waitSeconds`.
 
@@ -355,7 +379,10 @@ The gate governs a program that runs as you, with your rights. It cannot take th
 | Replace the approver key with its own (`approver-key.json`, `approver.json`, a new policy signature, its own grants) | Swapping the files alone stops every risky call (the event log pinned another key). Setting the gate up again with a key of its own, which records a new pin, **works, if it gets past `gate-tamper`, unless the public key is in a system file** (below). `awp gate status` shows it as `KEY RESET`. |
 | Delete the private key file and change a mode "without a key" | Refused: a fleet with a trusted or pinned key does not change modes without the key file and its passphrase. |
 | Run the hook entry itself with another session's id | It can use up that session's one-time approval (nothing runs; the session has to ask again) and create requests under other session ids. It does not get a call of its own through that way. Not prevented. |
-| Remove the hook from `.claude/settings.local.json` | **Works, if it gets past `gate-tamper`.** Running sessions pick up the changed settings. |
+| Remove the hook from `.claude/settings.local.json` | **Works, if it gets past `gate-tamper`.** Running sessions pick up the changed settings. The same holds for the copy in each worktree: `gate-tamper` refuses writes to any `.claude/settings*.json`, a worktree's included. `awp gate status` lists a worktree without the entry. |
+| Remove a whole worktree (`git worktree remove`, `rm -rf` of its directory) | Not refused. Nothing runs there any more; `status` drops it or lists it as `directory missing`. |
+| Create a fresh worktree to get a directory without the hook | Not refused. The session that made it keeps the hooks of the settings it started with when its shell `cd`s there (from Claude Code's documentation, not tested here), and project modes apply there (see [Worktrees](#worktrees)). With the gate's `post-checkout` hook the new worktree gets the entry; with `git worktree add --no-checkout` or `-c core.hooksPath=…` it does not, and a session started there with `claude` runs without the hook. `status` lists such a worktree as `NO GATE HOOK`; nothing stops it. |
+| Delete or empty the gate's `post-checkout` hook or `awp-gate-worktree`, or set `core.hooksPath` | Not refused: the git directory is not protected. New worktrees then get no entry; `status` says `New worktrees: NOT COVERED`. |
 | Delete the built CLI, or break `node` on the `PATH` | **Works, and deleting the CLI is not even refused** (a rebuild does it): the hook cannot start and Claude Code runs the call, unless the hook was installed with `--strict`. |
 | Make the gate fail (hold the lock, damage `approvals.json`, remove `.awp/workspace.json`, leave a commit record that cannot be finished) | A fail-open by default, counted and shown; a stop with `onError: deny`. |
 | Do the risky thing through a route the classifier does not see | **Works.** See [Not covered](#not-covered). |
@@ -451,7 +478,7 @@ In the order in which they would remove the limits above:
 - Tools the gate has no rule for, among them `np`, `brew bump-formula-pr`, `promptfoo`, `codex`, and a package started under another name than its command (`npx aws-cdk@2 deploy`).
 - Paid API calls made with a key from the environment by a program whose name does not show it, a model named only in a flag, and SMS, payment or mail sends from libraries (`smtplib`) or CLIs the gate has no rule for (`twilio`, `slack`). A webhook URL held in a variable.
 - MCP tools other than: Slack and email sends, pull request merges and file writes to `main`, and tools named like a purchase. MCP tools that deploy, change a database or charge money are counted as other calls.
-- Sessions in projects where the hook is not installed, or where its entry is gone (see `awp gate status`).
+- Sessions in projects where the hook is not installed, or where its entry is gone, and in worktrees without the entry (see `awp gate status` and [Worktrees](#worktrees)).
 - Size: the event log grows by one line per risky part and is never pruned.
 
 ## Dashboard
