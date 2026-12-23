@@ -903,12 +903,13 @@ describe("CLI E2E — templates", () => {
           const r = await runCli(["manifesto", "validate", path], WS);
           expect(r.stderr).not.toContain("validation failed");
           expect(r.code).toBe(0);
-          return;
+        } else {
+          // `awp validate` has no command for a lone experiment file
+          expect(data.type).toBe("experiment");
         }
 
-        // `awp validate` has no command for a lone experiment file
-        expect(data.type).toBe("experiment");
-        const schema = JSON.parse(await readFile(getSchemaPath("experiment.schema.json"), "utf-8"));
+        // `awp manifesto validate` checks fewer rules than the schema, so check both
+        const schema = JSON.parse(await readFile(getSchemaPath(`${data.type}.schema.json`), "utf-8"));
         const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
         validate(data);
         expect(validate.errors ?? []).toEqual([]);
