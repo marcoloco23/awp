@@ -46,6 +46,19 @@ async function pendingWorkspace() {
   return root;
 }
 
+it.each([
+  ["null", "null"],
+  ["an array", "[]"],
+  ["no JSON", "{"],
+])("answers a body that is %s with 400", async (_name, body) => {
+  const root = await pendingWorkspace();
+  try {
+    expect((await post(body, SAME_ORIGIN)).status).toBe(400);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("refuses to decide a request past its expiry with 409 and writes nothing", async () => {
   const root = await mkdtemp(join(tmpdir(), "awp-dashboard-route-"));
   delete process.env.AWP_STORE_URL;

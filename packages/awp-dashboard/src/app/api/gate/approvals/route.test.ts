@@ -177,6 +177,32 @@ it.each(["approved", "denied"])("refuses to decide a request past its expiry (%s
   expect((await gateApprovals(fleet).list())[0]).toMatchObject({ id: "approval:old", status: "pending", expired: true });
 });
 
+it.each([
+  ["null", "null"],
+  ["an array", "[]"],
+  ["a string", '"approve"'],
+  ["no JSON", "{"],
+  ["nothing", ""],
+])("answers a body that is %s with 400", async (_name, body) => {
+  expect((await post(body, SAME_ORIGIN)).status).toBe(400);
+});
+
+it("answers 503 with a plain reason while the ledger's last line is cut off, and decides once it is whole", async () => {
+  await seed([gateRecord("approval:torn")]);
+  const { appendWorkspaceEvents } = await import("@agent-workspace/store");
+  await appendWorkspaceEvents(fleet, [{ type: "GATE_SHADOW_OBSERVED", actorDid: "session:x", payload: {} }]);
+  const { appendFileSync, readFileSync, writeFileSync } = await import("node:fs");
+  const file = join(fleet, ".awp", "store", "events.jsonl");
+  const whole = readFileSync(file, "utf-8");
+  appendFileSync(file, '{"seq":2,"type":"GATE_SHA');
+  const res = await decide({ approvalId: "approval:torn", status: "approved" });
+  expect(res.status).toBe(503);
+  expect((await res.json()).error).toMatch(/last line is incomplete.*repairs itself at the next recorded call/);
+  expect((await gateApprovals(fleet).list().catch(() => [{ status: "pending" }]))[0].status).toBe("pending");
+  writeFileSync(file, whole);
+  expect((await decide({ approvalId: "approval:torn", status: "approved" })).status).toBe(200);
+});
+
 it("shows a pending request past its expiry as expired", () => {
   const item = toGateItem(gateRecord("approval:old", { expiresAt: new Date(Date.now() - 1000).toISOString() }));
   expect(item.expired).toBe(true);

@@ -3,7 +3,7 @@ import { ApprovalDecisionError } from "@agent-workspace/agent";
 import { ApprovalAlreadyDecidedError } from "@agent-workspace/store";
 import { GateDecisionInputError, gateApprovals } from "@/lib/gate/approvals";
 import { gateContext } from "@/lib/gate/service";
-import { ApprovalExpiredError } from "@/lib/governance";
+import { ApprovalExpiredError, LedgerIncompleteError } from "@/lib/governance";
 import { guardResponse } from "@/lib/request-guard";
 
 export const dynamic = "force-dynamic";
@@ -36,21 +36,28 @@ export async function POST(request: Request) {
     const ctx = gateContext();
     if (!ctx.exists)
       return NextResponse.json({ error: `No fleet workspace at ${ctx.fleet}` }, { status: 404 });
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const body: unknown = await request.json().catch(() => undefined);
+    if (body === null || typeof body !== "object" || Array.isArray(body))
+      return NextResponse.json({ error: "The body must be a JSON object" }, { status: 400 });
     const item = await gateApprovals(ctx.fleet).decide({
-      approvalId: typeof body.approvalId === "string" ? body.approvalId : "",
-      status: body.status as "approved" | "denied",
-      reason: typeof body.reason === "string" ? body.reason : undefined,
+      approvalId: "approvalId" in body && typeof body.approvalId === "string" ? body.approvalId : "",
+      status: ("status" in body ? body.status : undefined) as "approved" | "denied",
+      reason: "reason" in body && typeof body.reason === "string" ? body.reason : undefined,
     });
     if (!item)
-      return NextResponse.json({ error: `Approval "${String(body.approvalId)}" not found` }, { status: 404 });
+      return NextResponse.json(
+        { error: `Approval "${String((body as { approvalId?: unknown }).approvalId)}" not found` },
+        { status: 404 }
+      );
     return NextResponse.json({ item });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to record the decision" },
       {
         status:
-          err instanceof GateDecisionInputError
+          err instanceof LedgerIncompleteError
+            ? 503
+            : err instanceof GateDecisionInputError
             ? 400
             : err instanceof ApprovalDecisionError
               ? 403

@@ -291,6 +291,23 @@ describe("approvals queue", () => {
     expect(posts[1]).toMatchObject({ status: "denied", reason: "not before the release" });
   });
 
+  it("shows why a decision was not taken while the ledger's last line is incomplete", async () => {
+    const message = "The ledger's last line is incomplete (a writer was stopped mid-line); it repairs itself at the next recorded call.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === "POST" ? Response.json({ error: message }, { status: 503 }) : Response.json({ items: [request("1")] })
+      )
+    );
+    render(<GateQueue mode="shadow" initialItems={[request("1")]} now="2026-12-23T12:00:00.000Z" />);
+    fireEvent.keyDown(window, { key: "a" });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Yes, approve"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain(message);
+    expect(screen.getAllByRole("button", { name: /Approve/ }).length).toBeGreaterThan(0);
+  });
+
   it("offers no decision for a request routed only to its requester or past its expiry", () => {
     render(
       <GateQueue
