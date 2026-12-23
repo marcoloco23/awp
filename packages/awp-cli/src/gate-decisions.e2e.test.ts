@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PolicyEngine } from "@agent-workspace/agent";
@@ -10,14 +10,17 @@ import {
   withWorkspaceStore,
   type EventRecord,
 } from "@agent-workspace/store";
+import { withStoreLock } from "@agent-workspace/utils";
 import { afterEach, beforeAll, expect, it } from "vitest";
 import { CLI_PATH, runCli } from "./helpers/cli.js";
 
 /**
  * Approval decisions on the fleet workspace while gate hooks record observations
- * in separate processes. A decision appends to the event log and holds the store
- * lock briefly however long the log is, so no observation waits past the hook's
- * lock budget because of it.
+ * in separate processes. A decision appends to the event log, which it never
+ * rewrites, and holds the store lock briefly however long the log is, so no
+ * observation waits past the hook's lock budget (`GATE_LOCK_BUDGET_MS`, 800 ms)
+ * because of it. Both are measured directly; counting dropped observations alone
+ * depends on how busy the machine is.
  */
 
 const HOOK_PATH = join(dirname(CLI_PATH), "gate-hook.js");
@@ -26,6 +29,8 @@ const LOG_EVENTS = Number(process.env.AWP_GATE_TEST_LOG_EVENTS ?? 20_000);
 const OBSERVATIONS = Number(process.env.AWP_GATE_TEST_OBSERVATIONS ?? 36);
 const AT_ONCE = 6;
 const DECISIONS = Number(process.env.AWP_GATE_TEST_DECISIONS ?? 5);
+/** Longest a decision may hold the store lock: well under the hook's 800 ms wait */
+const MAX_HOLD_MS = 250;
 
 let base: string | undefined;
 
@@ -107,29 +112,47 @@ it(`records each of ${OBSERVATIONS} observations once while ${DECISIONS} decisio
       tool_input: { command: "git push origin main" },
       tool_use_id: `toolu_${i}`,
     });
+  const logPath = join(fleet, ".awp", "store", "events.jsonl");
+  const logBefore = await readFile(logPath);
+  const { ino } = await stat(logPath);
+
   let next = 0;
   const hooks = Promise.all(
     Array.from({ length: AT_ONCE }, async () => {
       while (next < OBSERVATIONS) await runHook(input(next++), env);
     })
   );
-  // Decided the way the dashboard decides: a store session on the fleet workspace
+  // Decided the way the dashboard decides: a store session on the fleet workspace.
+  // The session re-enters the lock taken here, so the time inside is the time it holds it.
+  const held: number[] = [];
   const decisions = (async () => {
     for (const id of ids) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      await withWorkspaceStore(
-        fleet,
-        (store) =>
-          new PolicyEngine({ store }).decideApproval(id, {
-            status: "approved",
-            decisionBy: "user:owner",
-            decidedVia: "dashboard",
-          }),
-        { mutate: true, sections: ["approvals", "events"], ignoreEnvStore: true }
-      );
+      await withStoreLock(fleet, async () => {
+        const started = performance.now();
+        await withWorkspaceStore(
+          fleet,
+          (store) =>
+            new PolicyEngine({ store }).decideApproval(id, {
+              status: "approved",
+              decisionBy: "user:owner",
+              decidedVia: "dashboard",
+            }),
+          { mutate: true, sections: ["approvals", "events"], ignoreEnvStore: true }
+        );
+        held.push(performance.now() - started);
+      });
     }
   })();
   await Promise.all([hooks, decisions]);
+
+  // The log was appended to, never written again
+  expect((await stat(logPath)).ino).toBe(ino);
+  expect((await readFile(logPath)).subarray(0, logBefore.length).equals(logBefore)).toBe(true);
+  expect(held).toHaveLength(DECISIONS);
+  expect(Math.max(...held), `lock held for ${held.map((ms) => Math.round(ms)).join(", ")} ms`).toBeLessThan(
+    MAX_HOLD_MS
+  );
 
   const tallyDir = join(fleet, "gate", "tally");
   const tallied: string[] = [];
