@@ -1314,6 +1314,41 @@ describe("PolicyEngine", () => {
       ).toBe("approved");
     });
 
+    it("refuses to decide, or to honour, an approval whose expiry is not a valid date", async () => {
+      const did = await seedAgent(store, "unclear");
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 1 } };
+      const created = (await engine.authorizeToolCall(call)).approval!;
+      const unclear = { ...created, id: "approval:unclear", expiresAt: "next tuesday" };
+      await store.approvals.create(unclear);
+      const logBefore = await store.events.list();
+
+      const refusal = engine.decideApproval(unclear.id, { status: "approved", decisionBy: "user:owner" });
+      await expect(refusal).rejects.toBeInstanceOf(ApprovalExpiredError);
+      await expect(refusal).rejects.toThrow(
+        'Approval "approval:unclear" has an expiry that is not a valid date ("next tuesday"); it can no longer be decided'
+      );
+      expect((await store.approvals.get(unclear.id))?.status).toBe("pending");
+      expect(await store.events.list()).toEqual(logBefore);
+
+      // An approved record with such an expiry, written some other way, authorizes nothing
+      await store.approvals.create({
+        ...unclear,
+        id: "approval:unclear-approved",
+        status: "approved",
+        decisionBy: "user:owner",
+      });
+      expect(
+        await engine.authorizeToolCall({ ...call, approvalId: "approval:unclear-approved" })
+      ).toMatchObject({ allowed: false, reason: 'Approval "approval:unclear-approved" has expired' });
+      expect((await store.approvals.get("approval:unclear-approved"))?.status).toBe("approved");
+    });
+
     it("accepts decisions only from the designated approver or escalation path, never the requester", async () => {
       const now = currentTime.toISOString();
       await store.orgs.upsert({

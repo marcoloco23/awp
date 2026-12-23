@@ -419,13 +419,23 @@ export class ApprovalDecisionError extends Error {
 
 /**
  * Thrown by `PolicyEngine.decideApproval` when the request is still pending but
- * its `expiresAt` is at or before the engine's current time. Nothing is written.
+ * its `expiresAt` is at or before the engine's current time, or is not a valid
+ * date. Nothing is written.
  */
 export class ApprovalExpiredError extends Error {
   constructor(id: string, expiresAt: string) {
-    super(`Approval "${id}" expired at ${expiresAt}; it can no longer be decided`);
+    super(
+      Number.isNaN(new Date(expiresAt).getTime())
+        ? `Approval "${id}" has an expiry that is not a valid date (${JSON.stringify(expiresAt)}); it can no longer be decided`
+        : `Approval "${id}" expired at ${expiresAt}; it can no longer be decided`
+    );
     this.name = "ApprovalExpiredError";
   }
+}
+
+/** Has a record with this `expiresAt` run out at `nowMs`? An expiry that is not a valid date has. */
+function isPastExpiry(expiresAt: string | undefined, nowMs: number): boolean {
+  return expiresAt !== undefined && !(new Date(expiresAt).getTime() > nowMs);
 }
 
 export class PolicyEngine {
@@ -1901,8 +1911,7 @@ export class PolicyEngine {
 
       const nowMs = this.now().getTime();
       const isExpired =
-        existing.status === "expired" ||
-        (existing.expiresAt !== undefined && new Date(existing.expiresAt).getTime() <= nowMs);
+        existing.status === "expired" || isPastExpiry(existing.expiresAt, nowMs);
 
       if (isExpired) {
         return this.emitDecision({
@@ -2106,7 +2115,7 @@ export class PolicyEngine {
    * designated approver or a member of its escalation path may decide, and
    * never the requesting agent; a refused decision appends
    * `APPROVAL_DECISION_REJECTED` and throws. A pending request at or past its
-   * `expiresAt` can no longer be decided: that throws
+   * `expiresAt`, or whose `expiresAt` is not a valid date, can no longer be decided: that throws
    * `ApprovalExpiredError` and writes nothing.
    */
   async decideApproval(
@@ -2157,7 +2166,7 @@ export class PolicyEngine {
     if (
       existing.status === "pending" &&
       existing.expiresAt !== undefined &&
-      new Date(existing.expiresAt).getTime() <= this.now().getTime()
+      isPastExpiry(existing.expiresAt, this.now().getTime())
     ) {
       throw new ApprovalExpiredError(existing.id, existing.expiresAt);
     }
