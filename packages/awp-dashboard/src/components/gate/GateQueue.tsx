@@ -33,6 +33,9 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const reasonRefs = useRef(new Map<string, HTMLInputElement>());
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  /** The row to focus after the next render: an id, or "current" for whichever is current then */
+  const [focusRow, setFocusRow] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const res = await fetch("/api/gate/approvals", { cache: "no-store" });
@@ -66,6 +69,23 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
     [items]
   );
   const current = pending.find((p) => p.id === selected) ?? pending[0] ?? null;
+  useEffect(() => {
+    if (focusRow === null) return;
+    const id = focusRow === "current" ? current?.id : focusRow;
+    setFocusRow(null);
+    if (id) document.getElementById(`request-${id}`)?.focus();
+  }, [focusRow, current]);
+
+  // The confirmation takes focus on its primary button: Enter approves, Esc cancels
+  useEffect(() => {
+    if (confirming) confirmRef.current?.focus();
+  }, [confirming]);
+
+  const cancelConfirm = useCallback(() => {
+    setFocusRow(confirming);
+    setConfirming(null);
+  }, [confirming]);
+
   const decidable = (item: GateApprovalItem) => item.status === "pending" && !item.expired && item.decider !== null;
 
   const decide = useCallback(
@@ -91,9 +111,11 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
         setNotice(`${status === "approved" ? "Approved" : "Denied"} ${item.class ?? item.tool} ${item.target ?? ""}`.trim());
         const index = pending.findIndex((p) => p.id === item.id);
         setSelected(pending[index + 1]?.id ?? pending[index - 1]?.id ?? null);
+        setFocusRow("current");
         await refresh().catch(() => undefined);
       } catch (err) {
         setError(err instanceof Error ? err.message : "The decision was not recorded");
+        setFocusRow(item.id);
       } finally {
         setBusy(false);
         setConfirming(null);
@@ -106,7 +128,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
     function onKey(event: KeyboardEvent) {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (confirming) {
-        if (event.key === "Escape") setConfirming(null);
+        if (event.key === "Escape") cancelConfirm();
         return;
       }
       if (isTyping(event.target) || !current) return;
@@ -116,6 +138,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
         const next = pending[Math.min(pending.length - 1, Math.max(0, index + (event.key === "j" ? 1 : -1)))];
         if (next) {
           setSelected(next.id);
+          setFocusRow(next.id);
           document.getElementById(`request-${next.id}`)?.scrollIntoView?.({ block: "nearest" });
         }
       } else if (event.key === "a" && decidable(current)) {
@@ -128,7 +151,7 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [confirming, current, pending]);
+  }, [confirming, current, pending, cancelConfirm]);
 
   return (
     <div className="space-y-5">
@@ -186,8 +209,13 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
                       <li
                         key={item.id}
                         id={`request-${item.id}`}
+                        tabIndex={isCurrent ? 0 : -1}
                         aria-current={isCurrent ? "true" : undefined}
+                        aria-label={`${item.class ?? item.capability}/${item.kind ?? item.tool} ${item.target ?? "(no target)"}${item.repo ? `, ${item.repo}` : ""}, session ${item.sessionId ?? "?"}, waiting ${fmtAge(item.createdAt, now).replace(" ago", "")}${item.expired ? ", expired" : ""}`}
                         onClick={() => setSelected(item.id)}
+                        onFocus={(e) => {
+                          if (e.target === e.currentTarget) setSelected(item.id);
+                        }}
                         className={`px-4 py-3 border-t border-[var(--border-subtle)] first:border-t-0 space-y-2 ${isCurrent ? "bg-[var(--accent-glow)] ring-1 ring-inset ring-[var(--accent)]" : ""}`}
                       >
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -214,15 +242,15 @@ export function GateQueue({ mode, initialItems, now: initialNow }: GateQueueProp
                               Approve this one call?
                             </span>
                             <button
+                              ref={confirmRef}
                               type="button"
-                              autoFocus
                               disabled={busy}
                               onClick={() => decide(item, "approved")}
                               className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-white"
                             >
                               <CheckCircle2 size={14} aria-hidden /> Yes, approve
                             </button>
-                            <button type="button" onClick={() => setConfirming(null)} className="rounded-md px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                            <button type="button" onClick={cancelConfirm} className="rounded-md px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
                               Cancel (Esc)
                             </button>
                           </div>

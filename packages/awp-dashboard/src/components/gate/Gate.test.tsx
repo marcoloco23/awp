@@ -291,6 +291,44 @@ describe("approvals queue", () => {
     expect(posts[1]).toMatchObject({ status: "denied", reason: "not before the release" });
   });
 
+  it("puts focus where the keys act: the confirm button after a, the row after Esc or a decision", async () => {
+    let items = [request("1"), request("2"), request("3", { target: "s3 cp" })];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body));
+          const found = items.find((i) => i.id === body.approvalId) as GateApprovalItem;
+          const item = { ...found, status: body.status, decidedAt: "2026-12-23T12:01:00.000Z" };
+          items = items.map((i) => (i.id === item.id ? item : i));
+          return Response.json({ item });
+        }
+        return Response.json({ items });
+      })
+    );
+    render(<GateQueue mode="shadow" initialItems={items} now="2026-12-23T12:00:00.000Z" />);
+    const row = (id: string) => document.getElementById(`request-${id}`) as HTMLElement;
+    // Rows can take focus and say what they are
+    expect(row("1").tabIndex).toBe(0);
+    expect(row("2").tabIndex).toBe(-1);
+    expect(row("1").getAttribute("aria-label")).toMatch(/cloud-prod\/aws ecs update-service @prod, infra, session sess-1, waiting/);
+    fireEvent.keyDown(window, { key: "j" });
+    expect(document.activeElement).toBe(row("2"));
+    fireEvent.keyDown(window, { key: "a" });
+    expect(document.activeElement?.textContent).toMatch(/Yes, approve/);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(document.activeElement).toBe(row("2"));
+    fireEvent.keyDown(window, { key: "a" });
+    await act(async () => {
+      // Enter on the focused button clicks it
+      fireEvent.click(document.activeElement as HTMLElement);
+    });
+    expect(screen.getByText(/Decided and expired · 1/)).toBeTruthy();
+    // Focus moves on to the row that is current now
+    expect(document.activeElement?.id).toMatch(/^request-(1|3)$/);
+  });
+
   it("shows why a decision was not taken while the ledger's last line is incomplete", async () => {
     const message = "The ledger's last line is incomplete (a writer was stopped mid-line); it repairs itself at the next recorded call.";
     vi.stubGlobal(
