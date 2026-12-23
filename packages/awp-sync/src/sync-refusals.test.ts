@@ -295,6 +295,17 @@ describe("signal sync with a reputation profile that is not readable", () => {
     expect(await readFile(join(local, "reputation", "README.md"), "utf-8")).toBe("Local notes.\n");
   });
 
+  it("a sync that imports nothing leaves every profile byte-identical", async () => {
+    await writeFile(join(remote, "reputation", "subj.md"), profile("did:awp:subj", "did:awp:remote"));
+    await writeFile(join(remote, "reputation", "other.md"), BROKEN);
+    const engine = new SyncEngine(local);
+    expect((await engine.pullSignals("peer")).imported).toBe(1);
+    const before = await readFile(join(local, "reputation", "did-awp-subj.md"));
+    // The broken file holds the watermark, so the same signal comes again
+    expect((await engine.pullSignals("peer")).imported).toBe(0);
+    expect((await readFile(join(local, "reputation", "did-awp-subj.md"))).equals(before)).toBe(true);
+  });
+
   it("a pull does not move the push watermark: a signal logged before a pull is still pushed", async () => {
     await writeFile(join(local, "reputation", "bob.md"), profile("did:awp:bob", "did:awp:local"));
     await writeFile(join(remote, "reputation", "alice.md"), profile("did:awp:alice", "did:awp:remote", LATER));

@@ -252,6 +252,9 @@ async function updateExistingProfile(
       imported++;
     }
 
+    // Nothing new: the profile is left as it is
+    if (imported === 0) return;
+
     data.signals = existingSignals;
     data.lastUpdated = new Date().toISOString();
 
