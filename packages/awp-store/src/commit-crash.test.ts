@@ -18,6 +18,7 @@ import { verifyEventChain } from "./event-hash.js";
 import { assertWriteContained, commitTarget } from "./markdown-snapshot.js";
 import type { AgentRecord, ApprovalRecord, EventRecord } from "./types.js";
 import { appendWorkspaceEvents, withWorkspaceStore } from "./workspace-session.js";
+import { interruptedCommitPending } from "./index.js";
 
 /**
  * A process killed in the middle of a store session's commit: the event log must
@@ -192,6 +193,16 @@ describe("a store session killed while it commits", () => {
       ).rejects.toThrow(/already approved/);
     }
   );
+
+  it("is reported as pending until the next writing session finishes it", async () => {
+    expect(await interruptedCommitPending(root)).toBe(false);
+    expect(await killedSession("approvals.json")).toBe("SIGKILL");
+    expect(await interruptedCommitPending(root)).toBe(true);
+    await withWorkspaceStore(root, (s) => s.approvals.list(), { sections: ["approvals"] });
+    expect(await interruptedCommitPending(root)).toBe(true);
+    await stateAfterRecovery();
+    expect(await interruptedCommitPending(root)).toBe(false);
+  });
 
   it("finishes the commit also when other writers appended to the log after it", async () => {
     expect(await killedSession("approvals.json")).toBe("SIGKILL");

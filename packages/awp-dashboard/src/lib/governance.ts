@@ -8,6 +8,7 @@
 
 import { ApprovalDecisionError, PolicyEngine } from "@agent-workspace/agent";
 import {
+  interruptedCommitPending,
   MarkdownConflictError,
   withWorkspaceStore,
   type AgentRecord,
@@ -84,6 +85,22 @@ export function getDashboardStoreMode(): DashboardStoreMode {
     storeUrlConfigured,
     workspaceRoot: getWorkspaceRoot(),
   };
+}
+
+/**
+ * One line for the approvals pages when a store session of the workspace files was
+ * stopped in the middle of a commit: until the next decision (or other writing
+ * session) finishes it, the files read here can be one step behind the event log.
+ * Null when there is none, and when the approvals come from a live store.
+ */
+export async function interruptedCommitNotice(
+  workspace?: ApprovalWorkspace
+): Promise<string | null> {
+  if (getDashboardStoreMode().storeUrlConfigured && !workspace?.ignoreEnvStore) return null;
+  const pending = await interruptedCommitPending(workspace?.root ?? getWorkspaceRoot());
+  return pending
+    ? "An interrupted commit is pending (.awp/store/commit.json): what is shown here can be one step behind the event log until the next decision finishes it."
+    : null;
 }
 
 /**

@@ -2011,6 +2011,16 @@ function commitRecordPath(workspaceRoot: string): string {
 }
 
 /**
+ * Whether a store session of this workspace was stopped in the middle of a commit
+ * that logged events (its record, `.awp/store/commit.json`, is there): until the
+ * next writing session finishes it, files can be one step behind the event log.
+ * Reading sessions do not finish it; this only checks that the record exists.
+ */
+export function interruptedCommitPending(workspaceRoot: string): Promise<boolean> {
+  return entryExists(commitRecordPath(workspaceRoot));
+}
+
+/**
  * The file an entry of a commit record names, joined to its root. Throws when the
  * entry names no file, or one a store session does not write: a path with an empty
  * segment, `..`, a segment that starts with a dot (except the manifest and the JSON

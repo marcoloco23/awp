@@ -4,7 +4,7 @@
  * Tests for live `SocietyStore` read view and HitL approval triage in `awp-dashboard`.
  */
 
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
@@ -14,6 +14,7 @@ import { createGovernancePolicy } from "@agent-workspace/utils";
 import {
   decideLiveApproval,
   getDashboardStoreMode,
+  interruptedCommitNotice,
   readLiveApprovals,
   readLiveGovernanceOverview,
 } from "./governance";
@@ -27,6 +28,27 @@ describe("Dashboard live SocietyStore & HitL approval triage", () => {
     else process.env.AWP_STORE_URL = originalStoreUrl;
     if (originalWorkspace === undefined) delete process.env.AWP_WORKSPACE;
     else process.env.AWP_WORKSPACE = originalWorkspace;
+  });
+
+  it("notes an interrupted commit of the workspace files in one line, and nothing otherwise", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "awp-dashboard-commit-"));
+    try {
+      delete process.env.AWP_STORE_URL;
+      process.env.AWP_WORKSPACE = dir;
+      expect(await interruptedCommitNotice()).toBeNull();
+      expect(await interruptedCommitNotice({ root: dir, ignoreEnvStore: true })).toBeNull();
+      await mkdir(join(dir, ".awp", "store"), { recursive: true });
+      await writeFile(join(dir, ".awp", "store", "commit.json"), "{}\n");
+      const notice = await interruptedCommitNotice();
+      expect(notice).toMatch(/interrupted commit.*\.awp\/store\/commit\.json/);
+      expect(notice).not.toContain("\n");
+      expect(await interruptedCommitNotice({ root: dir, ignoreEnvStore: true })).toBe(notice);
+      // A live store does not read the workspace files
+      process.env.AWP_STORE_URL = "sqlite://:memory:";
+      expect(await interruptedCommitNotice()).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("reports workspace-files mode when AWP_STORE_URL is unset and live-store mode when configured", () => {
