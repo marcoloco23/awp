@@ -694,6 +694,7 @@ function printReport(report: GateReport, tornLastLine: boolean): void {
 export async function gateReportCommand(options: {
   since?: string;
   json?: boolean;
+  enforce?: boolean;
 }): Promise<void> {
   const fleet = fleetDir();
   if (!isFleetWorkspace(fleet)) fail(`No fleet workspace at ${fleet}. Run "awp gate init" first.`);
@@ -716,9 +717,14 @@ export async function gateReportCommand(options: {
         {
           ...report,
           tornLastLine: ledger.tornLastLine,
-          ...(ledger.damagedLines?.length ? { damagedLines: ledger.damagedLines } : {}),
-          enforceReplay: replay,
-          enforcement,
+          // The shadow report keeps its shape: the dashboard derives the same object
+          ...(options.enforce
+            ? {
+                ...(ledger.damagedLines?.length ? { damagedLines: ledger.damagedLines } : {}),
+                enforceReplay: replay,
+                enforcement,
+              }
+            : {}),
         },
         null,
         2

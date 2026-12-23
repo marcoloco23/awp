@@ -540,7 +540,7 @@ orgMember
   .option("--seat <seat>", "Accountability seat (accountable, contributor, tool)")
   .option(
     "--min-reputation <spec...>",
-    "Reputation gate (dimension:score or domain-competence:domain:score)",
+    "Reputation gate (dimension:score or domain-competence:domain:score)"
   )
   .action(orgMemberAddCommand);
 
@@ -551,9 +551,7 @@ orgMember
   .argument("<did>", "Member agent DID")
   .action(orgMemberRemoveCommand);
 
-const orgCapability = org
-  .command("capability")
-  .description("Manage organization capability scope");
+const orgCapability = org.command("capability").description("Manage organization capability scope");
 
 orgCapability
   .command("grant")
@@ -620,7 +618,7 @@ org
   .option("--veto-power <bool>", "Whether the human owner can veto (true/false)")
   .option(
     "--auto-escalate-irreversible <bool>",
-    "Auto-escalate every irreversible action (true/false)",
+    "Auto-escalate every irreversible action (true/false)"
   )
   .action(orgEscalationSetCommand);
 
@@ -645,9 +643,14 @@ program
 // awp dashboard
 program
   .command("dashboard")
-  .description("Launch the governance dashboard (web UI that shows the workspace and decides approval requests)")
+  .description(
+    "Launch the governance dashboard (web UI that shows the workspace and decides approval requests)"
+  )
   .option("-p, --port <port>", "Port number", "3000")
-  .option("--host <addr>", "Address to listen on (default 127.0.0.1; anything else is reachable from the network)")
+  .option(
+    "--host <addr>",
+    "Address to listen on (default 127.0.0.1; anything else is reachable from the network)"
+  )
   .option("--dev", "Run the Next.js development server instead of the production build")
   .option("-w, --workspace <path>", "Path to AWP workspace (defaults to cwd)")
   .action(dashboardCommand);
@@ -659,7 +662,10 @@ program
     "Run a reproducible headless experiment or 2026 Society Attack Pack from YAML/JSON config"
   )
   .requiredOption("-c, --config <path>", "Path to experiment YAML or JSON configuration file")
-  .option("-o, --out <dir>", "Output directory for manifest, results, comparison tables, and JSONL traces")
+  .option(
+    "-o, --out <dir>",
+    "Output directory for manifest, results, comparison tables, and JSONL traces"
+  )
   .option("--export <dir>", "Alias for --out <dir>")
   .option("-q, --quiet", "Suppress stdout summary logging")
   .action(runExperimentCommand);
@@ -842,7 +848,9 @@ sync
 // awp gate (shadow gate over Claude Code tool calls)
 const gate = program
   .command("gate")
-  .description("Shadow gate: record what the policy engine would decide for a session's tool calls");
+  .description(
+    "Shadow gate: record what the policy engine would decide for a session's tool calls"
+  );
 
 gate
   .command("init")
@@ -877,6 +885,10 @@ gate
   .description("Summarise the recorded tool calls and how often the gate would have asked")
   .option("--since <span>", "Period to report: 7d, 36h, 90m or a date", "7d")
   .option("--json", "Output as JSON")
+  .option(
+    "--enforce",
+    "With --json: add the replay under enforce and what the enforcing hook did (the text report always shows them)"
+  )
   .action(gateReportCommand);
 
 gate
@@ -892,10 +904,15 @@ gate
 
 gate
   .command("mode")
-  .description("Show the mode of each class, or set one: shadow (record) or enforce (stop until approved)")
+  .description(
+    "Show the mode of each class, or set one: shadow (record) or enforce (stop until approved)"
+  )
   .argument("[class]", "Class, or <class>/<kind>")
   .argument("[mode]", "shadow or enforce")
-  .option("--project <dir>", "Set it for one project only, in the signed fleet policy; a project can only add enforce")
+  .option(
+    "--project <dir>",
+    "Set it for one project only, in the signed fleet policy; a project can only add enforce"
+  )
   .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
   .option("--json", "Output as JSON")
   .action(gateModeCommand);
@@ -929,7 +946,11 @@ gate
   .option("--minutes <n>", "Length of a session or repo grant, at most 1440")
   .option("--note <text>", "Note stored with the decision")
   .option("--passphrase-stdin", "Read the approver's passphrase from stdin instead of the terminal")
-  .option("--via <channel>", "Channel recorded with the decision, for a program that calls this", "cli")
+  .option(
+    "--via <channel>",
+    "Channel recorded with the decision, for a program that calls this",
+    "cli"
+  )
   .option("--yes", "Do not ask again when the line does more than the classified part")
   .action(gateApproveCommand);
 
@@ -938,7 +959,11 @@ gate
   .description("Deny a waiting request")
   .argument("<id>", "Approval id")
   .option("--reason <text>", "Reason stored with the decision")
-  .option("--via <channel>", "Channel recorded with the decision, for a program that calls this", "cli")
+  .option(
+    "--via <channel>",
+    "Channel recorded with the decision, for a program that calls this",
+    "cli"
+  )
   .action(gateDenyCommand);
 
 gate
@@ -949,7 +974,9 @@ gate
 
 gate
   .command("hook")
-  .description("Claude Code hook: reads the PreToolUse JSON from stdin; prints nothing and always exits 0")
+  .description(
+    "Claude Code hook: reads the PreToolUse JSON from stdin; prints nothing and always exits 0"
+  )
   .action(gateHookCommand);
 
 // A failing command prints one "Error: ..." line and exits 1, like the per-command handlers.

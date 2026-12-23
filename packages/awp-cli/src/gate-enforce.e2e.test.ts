@@ -386,6 +386,19 @@ describe("the enforcing hook when it cannot check", () => {
     };
     expect(json.log.damagedLines).toEqual([3]);
   });
+
+  it("keeps report --json as the shadow report and adds the enforce evidence only when asked", async () => {
+    await enforcePush();
+    const plain = JSON.parse((await expectOk(gate(["report", "--json"]))).stdout) as object;
+    expect(Object.keys(plain)).not.toContain("enforceReplay");
+    expect(Object.keys(plain)).not.toContain("enforcement");
+    const more = JSON.parse((await expectOk(gate(["report", "--json", "--enforce"]))).stdout) as {
+      enforceReplay: { classes: unknown };
+      enforcement: { failOpen: { total: number } };
+    };
+    expect(more.enforceReplay).toBeDefined();
+    expect(more.enforcement.failOpen.total).toBe(0);
+  });
 });
 
 describe("what the person who decides gets to see and do", () => {
