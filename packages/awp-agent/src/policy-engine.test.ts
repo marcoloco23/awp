@@ -924,6 +924,72 @@ describe("PolicyEngine", () => {
       expect(approvalAllows).toHaveLength(1);
     });
 
+    it("tells race losers the approval is used, not that the budget is exhausted, and debits none of them", async () => {
+      await store.orgs.upsert({
+        slug: "treasury",
+        frontmatter: makeOrg("treasury", {
+          humanOwner: "user:cfo",
+          budget: { currency: "USD", allocation: { toolCalls: 5 }, consumption: {} },
+        }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "treasurer", { orgId: "org:treasury" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:cfo" });
+      const eventsBefore = (await store.events.list()).length;
+
+      const results = await Promise.all(
+        Array.from({ length: 16 }, () => engine.authorizeToolCall({ ...call, approvalId }))
+      );
+      const outcomes = results.map((r) => `${r.outcome}/${r.rule}`).sort();
+      expect(outcomes).toEqual([
+        "allow/budget",
+        ...Array.from({ length: 15 }, () => "require_approval/capability_approval"),
+      ]);
+      const org = await store.orgs.get("treasury");
+      expect(org?.frontmatter.budget?.consumption.toolCalls).toBe(1);
+      const newEvents = (await store.events.list()).slice(eventsBefore);
+      expect(newEvents.filter((e) => e.type === "BUDGET_EXCEEDED")).toHaveLength(0);
+      expect(
+        newEvents.filter((e) => e.type === "policy_decision" && e.payload.rule === "budget")
+      ).toHaveLength(1);
+    });
+
+    it("keeps the approval when the budget refuses the approved call", async () => {
+      await store.orgs.upsert({
+        slug: "treasury",
+        frontmatter: makeOrg("treasury", {
+          humanOwner: "user:cfo",
+          budget: { currency: "USD", allocation: { toolCalls: 1 }, consumption: { toolCalls: 1 } },
+        }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "treasurer", { orgId: "org:treasury" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      const approvalId = (await engine.authorizeToolCall(call)).approval!.id;
+      await engine.decideApproval(approvalId, { status: "approved", decisionBy: "user:cfo" });
+
+      const refused = await engine.authorizeToolCall({ ...call, approvalId });
+      expect(refused).toMatchObject({ allowed: false, outcome: "deny", rule: "budget" });
+      expect((await store.approvals.get(approvalId))?.status).toBe("approved");
+      expect((await store.orgs.get("treasury"))?.frontmatter.budget?.consumption.toolCalls).toBe(1);
+    });
+
     it("opens one request per call context, and an approval authorizes only its own context", async () => {
       for (const [slug, owner] of [["team-a", "user:alice"], ["team-b", "user:bob"]]) {
         await store.orgs.upsert({
