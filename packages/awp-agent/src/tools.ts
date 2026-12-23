@@ -7,11 +7,15 @@
  * boundary rather than via LLM prompts.
  */
 
-import { AWP_VERSION, SMP_VERSION } from "@agent-workspace/core";
+import { lstat, realpath } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { AWP_VERSION, MEMORY_DIR, SMP_VERSION } from "@agent-workspace/core";
 import type { ArtifactFrontmatter } from "@agent-workspace/core";
 import { withWorkspaceStore, type ContractStatus } from "@agent-workspace/store";
 import {
   assertPathSegment,
+  assertRelativeKey,
   assertSlug,
   getAgentDid,
   isConstitutionPath,
@@ -444,6 +448,54 @@ export async function executeToolCall(
 // Tool Implementations (backed by @agent-workspace/store)
 // ─────────────────────────────────────────────────────────────────────────────
 
+async function lstatIfExists(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw err;
+  }
+}
+
+/**
+ * The one rule for where the agent's document tools may write, checked under the
+ * workspace lock right before the write. The key must be a relative path of safe
+ * segments (no `..`, no absolute path, no backslash, no NUL); no segment may start
+ * with "." (no dotfile or dot-directory at any depth: `.env`, `.git/`, `.github/`,
+ * `.awp/`, `.claude/`); the target must not be a symbolic link; and the deepest part
+ * of the path that exists must resolve, symbolic links followed, to a place inside
+ * the workspace that is not under a dot-directory either. There is no allowlist:
+ * nothing the agent legitimately writes through these tools has a dot path.
+ */
+async function assertAgentWritablePath(workspace: string, key: string): Promise<void> {
+  const refuse = (why: string) => new Error(`Refusing to write "${key}": ${why}`);
+  assertRelativeKey(key, "document path");
+  if (key.split("/").some((segment) => segment.startsWith("."))) {
+    throw refuse("agents may not write dotfiles or into dot-directories.");
+  }
+  const target = join(workspace, key);
+  let existing = target;
+  let info = await lstatIfExists(existing);
+  while (!info) {
+    existing = dirname(existing);
+    info = await lstatIfExists(existing);
+  }
+  if (existing === target && info.isSymbolicLink()) {
+    throw refuse("the target is a symbolic link.");
+  }
+  const root = await realpath(workspace);
+  let resolved: string;
+  try {
+    resolved = relative(root, await realpath(existing));
+  } catch {
+    throw refuse("part of the path is a symbolic link that cannot be resolved.");
+  }
+  if (isAbsolute(resolved) || resolved.split(sep).some((segment) => segment.startsWith("."))) {
+    throw refuse("a symbolic link leads outside the workspace or into a dot-directory.");
+  }
+}
+
 async function executeDocumentWrite(
   workspace: string,
   docKey: string,
@@ -457,6 +509,7 @@ async function executeDocumentWrite(
   await withWorkspaceStore(
     workspace,
     async (store) => {
+      await assertAgentWritablePath(workspace, docKey);
       const existing = await store.documents.get(docKey);
       await store.documents.upsert({
         key: docKey,
@@ -473,7 +526,8 @@ async function executeDocumentWrite(
         updatedAt: now,
       });
     },
-    { mutate: true, sections: ["documents"] }
+    // A memory/ key belongs to the memory section; with "documents" alone it was never written
+    { mutate: true, sections: [docKey.startsWith(`${MEMORY_DIR}/`) ? "memory" : "documents"] }
   );
 
   return { result: `Updated ${docKey}` };
