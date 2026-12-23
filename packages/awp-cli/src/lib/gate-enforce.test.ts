@@ -1173,3 +1173,57 @@ describe("evidence", () => {
     expect(summary.decisions).toEqual({ blocked: 2, approved: 1, grant: 1, deny: 1 });
   });
 });
+
+describe("the .worktreeinclude of an installed project", () => {
+  const include = (): string => join(project, ".worktreeinclude");
+  const edits = (): GateCall[] => [
+    { ...call(""), tool: "Write", input: { file_path: include(), content: "" } },
+    {
+      ...call(""),
+      tool: "Edit",
+      input: { file_path: include(), old_string: ".claude", new_string: ".x" },
+    },
+    call("rm .worktreeinclude"),
+    call(`echo > ${include()}`),
+    call("sed -i '' '/settings/d' .worktreeinclude"),
+    call("mv .worktreeinclude /tmp/x"),
+    call("git checkout -- .worktreeinclude"),
+  ];
+  /** Ordinary work in the same repository that must pass */
+  const ordinary = (): GateCall[] => [
+    call("cat .worktreeinclude"),
+    call("git status"),
+    call("git checkout -- src"),
+    call("git checkout -- ."),
+    call("git stash -u"),
+    call("git clean -fd"),
+    call("git restore src/a.ts"),
+    call("rm -rf node_modules dist"),
+    call("git add -A && git commit -m 'update .worktreeinclude docs'"),
+    { ...call(""), tool: "Write", input: { file_path: join(project, "README.md"), content: "x" } },
+  ];
+
+  it("refuses to change or remove it once the repository has an installed project", async () => {
+    await enforcePush();
+    await writeFile(include(), ".claude/settings.local.json\n");
+    await writeFile(
+      join(fleet, "gate", "user-repos"),
+      `${await realpath(join(project, ".git"))}\n`
+    );
+    for (const attempt of edits()) {
+      const d = await decide(attempt);
+      expect(d, JSON.stringify(attempt.input)).toMatchObject({ action: "deny", via: "tamper" });
+      expect(d.reason).toContain(".worktreeinclude");
+    }
+    for (const c of ordinary())
+      expect((await decide(c)).via, JSON.stringify(c.input)).toBe("not-enforced");
+  });
+
+  it("leaves it alone in a repository that has no installed project", async () => {
+    await enforcePush();
+    await writeFile(include(), ".env\n");
+    await writeFile(join(fleet, "gate", "user-repos"), "/somewhere/else/.git\n");
+    for (const attempt of [...edits(), ...ordinary()])
+      expect((await decide(attempt)).via, JSON.stringify(attempt.input)).toBe("not-enforced");
+  });
+});

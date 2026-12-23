@@ -273,6 +273,33 @@ export function userScopeAllows(
   }
 }
 
+/**
+ * The `.worktreeinclude` files that hand the gate's hook entry to the
+ * worktrees Claude Code creates, when the repository that contains `cwd` has
+ * an installed project (`gate/user-repos`): the main checkout's and the one at
+ * the top of the checkout `cwd` is in. Empty elsewhere. Never throws.
+ */
+export function installedIncludeFiles(fleet: string, cwd: string): string[] {
+  try {
+    const common = gitCommonDir(cwd);
+    if (common === undefined) return [];
+    if (!readFileSync(join(fleet, USER_REPOS_FILE), "utf-8").split("\n").includes(common))
+      return [];
+    const files = new Set<string>();
+    if (basename(common) === ".git") files.add(join(dirname(common), ".worktreeinclude"));
+    for (let at = resolve(cwd); ; at = dirname(at)) {
+      if (existsSync(join(at, ".git"))) {
+        files.add(join(at, ".worktreeinclude"));
+        break;
+      }
+      if (dirname(at) === at) break;
+    }
+    return [...files];
+  } catch {
+    return [];
+  }
+}
+
 /** Claude Code's user settings, where `awp gate install --user` writes */
 export const userSettingsFile = (): string => join(homedir(), ".claude", "settings.json");
 

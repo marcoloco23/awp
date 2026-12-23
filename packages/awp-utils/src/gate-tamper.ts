@@ -69,6 +69,12 @@ export interface TamperContext {
   roots: readonly ProtectedRoot[];
   /** Protected files outside those trees: settings files a link points at */
   files?: readonly string[];
+  /**
+   * Protected files whose directory is not protected with them: a file at the
+   * root of a checkout (`.worktreeinclude`), whose directory ordinary work
+   * names all the time (`git checkout -- .`)
+   */
+  leafFiles?: readonly string[];
   /** The system trust file with the approver's public key, when there is one */
   trustFile?: string;
   /**
@@ -361,6 +367,7 @@ interface Named {
 class Checker {
   private readonly roots: ProtectedRoot[];
   private readonly files: string[];
+  private readonly leafFiles: string[];
   private readonly markers: { re: RegExp; label: string }[];
   private readonly flags: string;
   private readonly trust: string[];
@@ -382,6 +389,11 @@ class Checker {
     }
     this.files = [
       ...new Set((ctx.files ?? []).flatMap((f) => [normalize("/", f), real(normalize("/", f))])),
+    ];
+    this.leafFiles = [
+      ...new Set(
+        (ctx.leafFiles ?? []).flatMap((f) => [normalize("/", f), real(normalize("/", f))])
+      ),
     ];
     this.trust = ctx.trustFile
       ? [...new Set([normalize("/", ctx.trustFile), real(normalize("/", ctx.trustFile))])]
@@ -451,7 +463,7 @@ class Checker {
       if (
         SETTINGS_FILE.test(candidate) ||
         MANAGED_SETTINGS.test(candidate) ||
-        this.files.some((f) => this.same(f, candidate))
+        [...this.files, ...this.leafFiles].some((f) => this.same(f, candidate))
       ) {
         return {
           kind: "claude-settings",
@@ -512,6 +524,9 @@ class Checker {
       for (const file of this.files) {
         if (pattern.test(file) || pattern.test(file.slice(0, file.lastIndexOf("/"))))
           return { kind: "claude-settings", target: "settings", path };
+      }
+      for (const file of this.leafFiles) {
+        if (pattern.test(file)) return { kind: "claude-settings", target: "settings", path };
       }
       // `.claude/settings*.json`, `.claude/*`, `.cl*`: the pattern can produce a settings file
       for (let up = 0, at = dir; up < 3; up++, at = at.slice(0, at.lastIndexOf("/"))) {
