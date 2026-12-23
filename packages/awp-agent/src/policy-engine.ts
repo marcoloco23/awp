@@ -417,6 +417,17 @@ export class ApprovalDecisionError extends Error {
   }
 }
 
+/**
+ * Thrown by `PolicyEngine.decideApproval` when the request is still pending but
+ * its `expiresAt` is at or before the engine's current time. Nothing is written.
+ */
+export class ApprovalExpiredError extends Error {
+  constructor(id: string, expiresAt: string) {
+    super(`Approval "${id}" expired at ${expiresAt}; it can no longer be decided`);
+    this.name = "ApprovalExpiredError";
+  }
+}
+
 export class PolicyEngine {
   private readonly store: SocietyStore;
   private readonly policy: GovernancePolicy;
@@ -2094,7 +2105,9 @@ export class PolicyEngine {
    * `APPROVAL_DECIDED` to the hash-chained EventLog. Only the request's
    * designated approver or a member of its escalation path may decide, and
    * never the requesting agent; a refused decision appends
-   * `APPROVAL_DECISION_REJECTED` and throws.
+   * `APPROVAL_DECISION_REJECTED` and throws. A pending request at or past its
+   * `expiresAt` can no longer be decided: that throws
+   * `ApprovalExpiredError` and writes nothing.
    */
   async decideApproval(
     approvalId: string,
@@ -2139,6 +2152,14 @@ export class PolicyEngine {
       throw new ApprovalDecisionError(
         `Decision on approval "${existing.id}" by ${decisionBy} rejected: ${refusal}`
       );
+    }
+
+    if (
+      existing.status === "pending" &&
+      existing.expiresAt !== undefined &&
+      new Date(existing.expiresAt).getTime() <= this.now().getTime()
+    ) {
+      throw new ApprovalExpiredError(existing.id, existing.expiresAt);
     }
 
     const decided = await this.store.approvals.decide(approvalId, {
