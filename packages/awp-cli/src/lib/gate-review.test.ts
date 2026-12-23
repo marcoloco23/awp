@@ -24,7 +24,7 @@ import {
   readChainIndex,
   type ChainIndex,
 } from "./gate-chain.js";
-import { gatePaths } from "./gate-fast.js";
+import { gatePaths, repoIdentity } from "./gate-fast.js";
 import { readTally } from "./gate.js";
 import {
   decideGateApproval,
@@ -350,6 +350,28 @@ describe("5. project-level enforcement lives in the signed fleet policy", () => 
     const other = join(base, "other");
     await makeProject(other, "https://github.com/acme/other.git");
     expect((await decide(call(PUSH, { cwd: other }))).via).toBe("not-enforced");
+  });
+
+  it("reads the host of a remote without regard to case, and the path as written", async () => {
+    await initApproverKey(fleet, PASS, { now: T0 });
+    await setProjectMode(fleet, project, "push-merge-main", "enforce", {
+      passphrase: PASS,
+      now: T0,
+    });
+    const clone = join(base, "spelled-otherwise");
+    await makeProject(clone, "git@GitHub.com:acme/webapp.git");
+    expect(repoIdentity(clone)).toBe("git:github.com/acme/webapp");
+    expect((await decide(call(PUSH, { cwd: clone }))).action).toBe("block");
+    const other = join(base, "other-path");
+    await makeProject(other, "https://GITHUB.COM/Acme/webapp.git");
+    expect(repoIdentity(other)).toBe("git:github.com/Acme/webapp");
+    expect((await decide(call(PUSH, { cwd: other }))).via).toBe("not-enforced");
+    // An entry recorded with another spelling of the host still covers the repository
+    const policy = JSON.parse(await readFile(gatePaths(fleet).policy, "utf-8"));
+    policy.gate.projects[project].repoId = "git:GitHub.com/acme/webapp";
+    await writeFile(gatePaths(fleet).policy, JSON.stringify(policy));
+    await signFleetPolicy(fleet, PASS, at(1));
+    expect((await decide(call(PUSH, { cwd: clone }), at(2))).action).toBe("block");
   });
 
   it("needs the passphrase in both directions, and an edited policy is refused", async () => {
@@ -750,6 +772,9 @@ describe("7. grants and digest are bound to the repository and to where a push g
       git("remote", "set-url", "origin", "git@github.com:acme/webapp.git");
       git("config", "--unset", "remote.origin.push");
       expect(pushDestination(project, "origin")).toBe("github.com/acme/webapp");
+      // The host reads the same in any case; the path does not
+      git("remote", "set-url", "origin", "https://GitHub.COM:443/Acme/webapp.git");
+      expect(pushDestination(project, "origin")).toBe("github.com:443/Acme/webapp");
     });
 
     it("asks again when the push URL changes after the approval", async () => {

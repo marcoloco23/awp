@@ -43,7 +43,15 @@ import {
   GATE_TAMPER_KINDS,
 } from "@agent-workspace/utils/gate-tamper";
 import { readChainIndex, type ChainIndex } from "./gate-chain.js";
-import { cleanName, gatePaths, gitInfo, logGateLine, repoIdentity, tally } from "./gate-fast.js";
+import {
+  cleanName,
+  gatePaths,
+  gitInfo,
+  logGateLine,
+  lowerHost,
+  repoIdentity,
+  tally,
+} from "./gate-fast.js";
 import type { GateVerdict } from "./gate.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -298,7 +306,7 @@ export function projectGateFor(settings: GateSettings, dir: string): ProjectGate
         inside(real, projectDir) ||
         (entry.repoId !== undefined &&
           entry.repoId.startsWith("git:") &&
-          (repoId ??= repoIdentity(at)) === entry.repoId);
+          (repoId ??= repoIdentity(at)) === `git:${lowerHost(entry.repoId.slice(4))}`);
       if (!hit) continue;
       for (const [key, mode] of Object.entries(entry.modes))
         if (mode === "enforce") modes[key] = "enforce";
@@ -784,7 +792,7 @@ export function pushDestination(dir: string, remote: string): string {
   const urls = (git("remote", "get-url", "--push", "--all", remote) ?? "")
     .split("\n")
     .filter((l) => l.trim() !== "")
-    .map(clean);
+    .map((url) => lowerHost(clean(url)));
   if (urls.length === 0) return "unresolved";
   const refspecs = (git("config", "--get-all", `remote.${remote}.push`) ?? "")
     .split("\n")

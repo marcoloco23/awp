@@ -190,6 +190,10 @@ export function gitInfo(dir: string): { branch?: string; repo?: string } {
   }
 }
 
+/** `host/path` with the host in lower case: a host name reads the same in any case, a path does not */
+export const lowerHost = (url: string): string =>
+  url.replace(/^[^/]+/, (host) => host.toLowerCase());
+
 /**
  * What identifies the repository that contains `dir`, for an approval: the URL
  * of its `origin` remote without scheme, user part and `.git` (so two clones
@@ -231,7 +235,7 @@ export function repoIdentity(dir: string): string {
           .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
           .replace(/\.git\/?$/, "")
           .replace(/\/+$/, "");
-        return `git:${url}`;
+        return `git:${lowerHost(url)}`;
       }
       if (dirname(at) === at) return `dir:${resolve(dir)}`;
     }
