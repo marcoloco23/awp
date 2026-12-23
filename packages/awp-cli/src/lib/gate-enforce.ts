@@ -46,10 +46,12 @@ import { callDigest, renderCall } from "@agent-workspace/utils/gate-digest";
 import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
 import { forgetChainKeys, grantSpentInLog, readChainIndex } from "./gate-chain.js";
 import {
+  callRecorded,
   cleanName,
   gatePaths,
   gitInfo,
   logGateLine,
+  noteRecorded,
   repoIdentity,
   tally,
   TALLY_OVERFLOW,
@@ -156,10 +158,11 @@ export interface DecideOptions {
    */
   onEnforced?: (parts: GatePart[], closedOnError: boolean, counted?: boolean) => void;
   /**
-   * A shadow hook of the same call records its observations (the session runs
-   * both): only the events of the enforced parts are written here
+   * What names the call (`callKey` of the hook input). Another hook process
+   * of the same call decides it too: the records of a decision are written
+   * once, and an approval this call used lets it through for each of them.
    */
-  shadowRecorded?: boolean;
+  callKey?: string;
 }
 
 const ID_MAX = 64;
@@ -334,7 +337,7 @@ export async function decideGateCall(
     options.onEnforced?.(parts, closed, true);
     // Without a workspace there is no event log to write to
     if (cause !== "fleet")
-      await record(fleet, actorDid, now, options, [
+      await record(fleet, actorDid, now, options, "decided:rejected", [
         {
           type: closed ? GATE_EVENTS.failClosed : GATE_EVENTS.failOpen,
           payload: {
@@ -401,6 +404,7 @@ export async function decideGateCall(
       actorDid,
       now,
       options,
+      "decided:tamper",
       tampering.map((p) => ({
         type: GATE_EVENTS.enforced,
         payload: { ...observation(p), decision: "deny" },
@@ -424,7 +428,7 @@ export async function decideGateCall(
     const closed = enforced.some((p) => onErrorOf(settings, p.class) === "deny");
     tallyFailure(fleet, !closed, parts, now);
     logGateLine(fleet, closed ? "fail-closed" : "fail-open", `${cause}: ${error}`, now);
-    await record(fleet, actorDid, now, options, [
+    await record(fleet, actorDid, now, options, "decided:fail", [
       {
         type: closed ? GATE_EVENTS.failClosed : GATE_EVENTS.failOpen,
         payload: { ...context, cause, error, parts: enforced.map(stripPart) },
@@ -475,28 +479,46 @@ export async function decideGateCall(
           { sections: ["orgs", "agents"], ignoreEnvStore: true }
         );
         riskyParts.forEach((p, i) => (p.verdict = verdicts[i]));
-        const events: GateEventInput[] = options.shadowRecorded ? [] : shadowEvents();
+        const events: GateEventInput[] = shadowEvents();
+        /** What the expiry sweep closed: recorded by whichever process did it */
+        let swept: GateEventInput[] = [];
+        const key = options.callKey;
         const finish = async (
           decision: GateDecision,
           own: GateEventInput[]
         ): Promise<GateDecision> => {
           cause = "log";
-          await appendWorkspaceEvents(
-            fleet,
-            [...events, ...own].map((e) => ({ actorDid, timestamp: now.toISOString(), ...e })),
-            undefined,
-            {
-              repairTornTail: true,
-              onRepair: (savedTo) => {
-                tally(fleet, TALLY_REPAIRED, now);
-                logGateLine(
-                  fleet,
-                  "log",
-                  `the last line of the event log was cut off; saved to ${savedTo}`
-                );
-              },
-            }
-          );
+          // Another hook process of this call may have decided it already: its records stand
+          const decided = `decided:${decision.via}`;
+          const observedBefore =
+            key !== undefined && events.length > 0 && callRecorded(fleet, key, "observed");
+          const decidedBefore = key !== undefined && callRecorded(fleet, key, decided);
+          const write = [
+            ...(observedBefore ? [] : events),
+            ...swept,
+            ...(decidedBefore ? [] : own),
+          ];
+          if (write.length > 0)
+            await appendWorkspaceEvents(
+              fleet,
+              write.map((e) => ({ actorDid, timestamp: now.toISOString(), ...e })),
+              undefined,
+              {
+                repairTornTail: true,
+                onRepair: (savedTo) => {
+                  tally(fleet, TALLY_REPAIRED, now);
+                  logGateLine(
+                    fleet,
+                    "log",
+                    `the last line of the event log was cut off; saved to ${savedTo}`
+                  );
+                },
+              }
+            );
+          if (key !== undefined) {
+            if (events.length > 0 && !observedBefore) noteRecorded(fleet, key, "observed");
+            if (!decidedBefore) noteRecorded(fleet, key, decided);
+          }
           // The log's index knows of a use or an expiry before the lock is given up
           readChainIndex(fleet, now);
           options.onRecorded?.();
@@ -581,10 +603,27 @@ export async function decideGateCall(
             refused: boolean;
             granted: boolean;
           }> => {
-            const own: GateEventInput[] = await sweepExpired(fleet, store, now);
+            swept = await sweepExpired(fleet, store, now);
+            const own: GateEventInput[] = [];
             const mine = (await store.approvals.list({ actorDid })).filter(
               (r) => isGateApproval(r) && argsOf(r).digest === digest
             );
+            // Another hook process of this very call used an approval for it: the call goes through
+            const used =
+              key === undefined
+                ? undefined
+                : mine.find(
+                    (r) => r.status === "consumed" && callRecorded(fleet, key, `consumed:${r.id}`)
+                  );
+            if (used !== undefined)
+              return {
+                record: used,
+                own,
+                consumed: true,
+                ignored: 0,
+                refused: false,
+                granted: false,
+              };
             // A person said no: that holds for this call by this session for a while,
             // also against a grant that would cover it
             const refused = mine
@@ -741,6 +780,8 @@ export async function decideGateCall(
         }
         const approvalId = outcome.record.id;
         if (outcome.consumed) {
+          // A second hook process of this call finds that it used the approval
+          if (key !== undefined) noteRecorded(fleet, key, `consumed:${approvalId}`);
           return finish({ action: "pass", via: "approval", parts, approvalId }, [
             ...outcome.own,
             ...enforcedEvents("approved", { approvalId }),
@@ -809,25 +850,39 @@ export async function decideGateCall(
   }
 }
 
-/** Append events outside a decision's own lock; a failure is logged and never thrown */
+/**
+ * Append events outside a decision's own lock; a failure is logged and never
+ * thrown. `decided` names the decision: with `options.callKey`, its events are
+ * written once whatever the number of hook processes of the call.
+ */
 async function record(
   fleet: string,
   actorDid: string,
   now: Date,
   options: DecideOptions,
+  decided: string,
   events: GateEventInput[]
 ): Promise<void> {
+  const key = options.callKey;
   try {
-    await appendWorkspaceEvents(
+    await withStoreLock(
       fleet,
-      events.map((e) => ({ actorDid, timestamp: now.toISOString(), ...e })),
+      async () => {
+        if (key !== undefined && callRecorded(fleet, key, decided)) return;
+        await appendWorkspaceEvents(
+          fleet,
+          events.map((e) => ({ actorDid, timestamp: now.toISOString(), ...e })),
+          undefined,
+          { repairTornTail: true }
+        );
+        if (key !== undefined) noteRecorded(fleet, key, decided);
+      },
       {
         timeout: Math.max(
           1,
           Math.min(ENFORCE_LOCK_BUDGET_MS, (options.remaining?.() ?? Infinity) - 600)
         ),
-      },
-      { repairTornTail: true }
+      }
     );
     readChainIndex(fleet, now);
     options.onRecorded?.();

@@ -4,19 +4,22 @@
  * risky class costs one small append.
  */
 
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
   linkSync,
-  mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmdirSync,
   statSync,
   unlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -149,7 +152,11 @@ export function logGateError(
  * its holder is gone; this spares them the wait. Never throws.
  */
 export function releaseOwnLocksSync(fleet: string): void {
-  for (const lock of [join(fleet, ".awp", "store.sync.lock"), `${gatePaths(fleet).tally}.lock`]) {
+  for (const lock of [
+    join(fleet, ".awp", "store.sync.lock"),
+    `${gatePaths(fleet).tally}.lock`,
+    callLockPath(fleet),
+  ]) {
     try {
       const holder = JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown };
       if (holder.pid === process.pid) unlinkSync(lock);
@@ -165,6 +172,11 @@ export function releaseOwnLocksSync(fleet: string): void {
     } catch {
       // No queue, or others are waiting in it
     }
+  }
+  try {
+    unlinkSync(`${callLockPath(fleet)}.${process.pid}`);
+  } catch {
+    // Not waiting for the list of calls
   }
 }
 
@@ -394,39 +406,31 @@ export function repoIdentity(dir: string): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Where the hook processes of one tool call find each other: a session whose
- * worktree has the gate's entry may also run its parent session's hook, and
- * Claude Code starts the matching hooks of a call in parallel.
+ * The calls whose records are written. A session whose worktree has the
+ * gate's entry may also run its parent session's hook, and Claude Code starts
+ * the matching hooks of a call in parallel: each hook process decides the call
+ * itself, and this list keeps its records from being written twice. One line
+ * per record, `<call key> <what> <written at> <pid>`, and one when the process
+ * that wrote it exits, `end <pid> <exited at>` (times in milliseconds since the
+ * epoch). A record counts as written for a hook process that started before
+ * the writer exited; without its end line, before `CALL_SPAN_MS` after it was
+ * written. A hook that starts after the writer exited is an identical call
+ * made again, or a hook of the same call that started late: it records again.
  */
-export const callsDir = (fleet: string): string => join(gatePaths(fleet).dir, "calls");
-/** How long the files of a call are kept; the hooks of one call start together */
-const CALL_KEEP_MS = 10 * 60_000;
-/** Longest session or tool call id in the name of a call's file */
-const CALL_ID_MAX = 64;
-
-/** What the process that took a call left when it finished */
-export interface CallFinish {
-  /** When it finished, milliseconds since the epoch */
-  at: number;
-  /** What it answered Claude Code (enforcing hook); "" for nothing */
-  output?: string;
-}
-
-/** This process takes the call, or another one already has it */
-export type CallClaim =
-  | {
-      own: true;
-      /** Say what this process answered; written once, also on exit */
-      finish: (output?: string) => void;
-    }
-  | {
-      own: false;
-      /** `shadow` or `enforce`: the hook that took it */
-      kind: string;
-      pid: number;
-      /** Set when it has finished */
-      finished?: CallFinish;
-    };
+export const callLedgerPath = (fleet: string): string => join(gatePaths(fleet).dir, "calls.log");
+const callLockPath = (fleet: string): string => join(gatePaths(fleet).dir, "calls.lock");
+/** The longest a hook process runs: the 60 s timeout of the gate's entries */
+export const CALL_SPAN_MS = 60_000;
+/** When this process started, milliseconds since the epoch */
+export const processStart = (): number => performance.timeOrigin;
+/** Size at which the list is cut back to the records of the last two `CALL_SPAN_MS` */
+const CALL_LEDGER_MAX_BYTES = 64 * 1024;
+/** Size above which the list is not read before it is cut back: every hook then records */
+const CALL_LEDGER_READ_MAX_BYTES = 4 * CALL_LEDGER_MAX_BYTES;
+/** Longest wait for the list's lock, which is held for a read and an append; then the hook records */
+const CALL_LOCK_WAIT_MS = 50;
+/** A lock older than this, or this far in the future, is broken: it is held for microseconds */
+const CALL_LOCK_STALE_MS = 5000;
 
 const alive = (pid: number): boolean => {
   try {
@@ -437,137 +441,226 @@ const alive = (pid: number): boolean => {
   }
 };
 
-function readFinish(file: string): CallFinish | undefined {
+/**
+ * What names one tool call: a SHA-256 over the session and tool call ids, the
+ * tool, its input and the directory, as Claude Code sent them. Undefined
+ * without a `tool_use_id`: such a call is recorded by every hook, as before.
+ */
+export function callKey(input: unknown): string | undefined {
+  const i = input as {
+    session_id?: unknown;
+    tool_use_id?: unknown;
+    tool_name?: unknown;
+    tool_input?: unknown;
+    cwd?: unknown;
+  } | null;
+  if (typeof i?.tool_use_id !== "string" || i.tool_use_id === "") return undefined;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        i.session_id ?? null,
+        i.tool_use_id,
+        i.tool_name ?? null,
+        i.tool_input ?? null,
+        i.cwd ?? null,
+      ])
+    )
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** Run `fn` holding the list's lock; undefined when the lock is not had within `CALL_LOCK_WAIT_MS` */
+function withCallLock<T>(fleet: string, fn: () => T): { value: T } | undefined {
+  const lock = callLockPath(fleet);
+  const mine = `${lock}.${process.pid}`;
+  const until = Date.now() + CALL_LOCK_WAIT_MS;
   try {
-    const done = JSON.parse(readFileSync(file, "utf-8")) as { at?: unknown; output?: unknown };
-    if (typeof done.at !== "number") return undefined;
-    return { at: done.at, ...(typeof done.output === "string" ? { output: done.output } : {}) };
+    writeFileSync(mine, JSON.stringify({ pid: process.pid }));
   } catch {
     return undefined;
   }
-}
-
-/** Delete the files of calls older than `CALL_KEEP_MS`, at most once in that time */
-function pruneCalls(dir: string, now: number): void {
-  const stamp = join(dir, "@pruned");
   try {
-    if (now - statSync(stamp).mtimeMs < CALL_KEEP_MS) return;
-    utimesSync(stamp, now / 1000, now / 1000);
-  } catch {
-    writeFileSync(stamp, "");
-  }
-  for (const name of readdirSync(dir)) {
-    if (name === "@pruned") continue;
+    for (;;) {
+      try {
+        // A link is made whole or not at all: the lock is never seen without its holder
+        linkSync(mine, lock);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+      }
+      try {
+        const age = Date.now() - statSync(lock).mtimeMs;
+        const { pid } = JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown };
+        if (
+          Math.abs(age) > CALL_LOCK_STALE_MS ||
+          typeof pid !== "number" ||
+          (pid !== process.pid && !alive(pid))
+        ) {
+          unlinkSync(lock);
+          continue;
+        }
+      } catch {
+        // Released meanwhile, or not a lock this process can read
+      }
+      if (Date.now() >= until) return undefined;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
     try {
-      if (now - statSync(join(dir, name)).mtimeMs > CALL_KEEP_MS) unlinkSync(join(dir, name));
+      return { value: fn() };
+    } finally {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // Broken by another process after it waited too long
+      }
+    }
+  } finally {
+    try {
+      unlinkSync(mine);
     } catch {
       // Gone already
     }
   }
 }
 
-/**
- * Take one tool call (`session_id` and `tool_use_id` of the hook input) for
- * this process, or learn which process has it. The first process to link its
- * claim file takes it; another one that started before the first had finished
- * is a second hook of the same call. A claim whose process finished before
- * this one started, or died without finishing, is an earlier call with the
- * same ids, and is taken over. `kind` says what this process does with it;
- * `onExit` is the output recorded when it exits without saying. Undefined when
- * the files cannot be written: the caller then handles the call, as before.
- * Never throws.
- */
-export function claimCall(
-  fleet: string,
-  sessionId: string,
-  toolUseId: string,
-  kind: "shadow" | "enforce",
-  options: { startedAt?: number; onExit?: string } = {}
-): CallClaim | undefined {
+/** Whether `<key> <what>` is in the list, written since `startedAt`; called holding the lock */
+function inLedger(fleet: string, key: string, what: string, startedAt: number): boolean {
+  const file = callLedgerPath(fleet);
   try {
-    const dir = callsDir(fleet);
-    const key = `${cleanName(sessionId, CALL_ID_MAX)}@${cleanName(toolUseId, CALL_ID_MAX)}`;
-    const file = join(dir, key);
-    const doneFile = `${file}@done`;
-    const startedAt = options.startedAt ?? performance.timeOrigin;
-    const tmp = `${file}@${process.pid}`;
-    try {
-      writeFileSync(tmp, `${kind} ${process.pid}\n`);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(tmp, `${kind} ${process.pid}\n`);
-    }
-    try {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          // A link is made whole or not at all: the claim is never seen half written
-          linkSync(tmp, file);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-          const [holderKind, pidText] = readFileSync(file, "utf-8").trim().split(" ");
-          const pid = Number(pidText);
-          const finished = readFinish(doneFile);
-          const same = finished ? startedAt < finished.at : pid !== process.pid && alive(pid);
-          if (same) return { own: false, kind: holderKind, pid, ...(finished ? { finished } : {}) };
-          // An earlier call with the same ids, or a process that died on it
-          for (const old of [doneFile, file]) {
-            try {
-              unlinkSync(old);
-            } catch {
-              // Another process took it over first
-            }
-          }
-          continue;
-        }
-        let written = false;
-        const finish = (output?: string): void => {
-          if (written) return;
-          written = true;
-          try {
-            const part = `${doneFile}@${process.pid}`;
-            writeFileSync(
-              part,
-              JSON.stringify({ at: Date.now(), ...(output !== undefined ? { output } : {}) })
-            );
-            renameSync(part, doneFile);
-          } catch {
-            // A second hook then waits for this one to exit, and takes the call over
-          }
-        };
-        process.on("exit", () => finish(options.onExit));
-        pruneCalls(dir, Date.now());
-        return { own: true, finish };
-      }
-      return undefined;
-    } finally {
-      unlinkSync(tmp);
-    }
+    if (statSync(file).size > CALL_LEDGER_READ_MAX_BYTES) return false;
   } catch {
-    return undefined;
+    return false;
+  }
+  const text = readFileSync(file, "utf-8");
+  const needle = `${key} ${what} `;
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+    if (at > 0 && text[at - 1] !== "\n") continue;
+    const eol = text.indexOf("\n", at);
+    if (eol === -1) break;
+    const [written, pid] = text
+      .slice(at + needle.length, eol)
+      .split(" ")
+      .map(Number);
+    // Written long after this process started: a clock that jumped
+    if (!(written - CALL_SPAN_MS <= startedAt)) continue;
+    const end = `end ${pid} `;
+    let exited = written + CALL_SPAN_MS;
+    for (let e = text.indexOf(end, eol); e !== -1; e = text.indexOf(end, e + 1)) {
+      if (text[e - 1] !== "\n") continue;
+      exited = Number(text.slice(e + end.length, text.indexOf("\n", e)));
+      break;
+    }
+    if (startedAt <= exited) return true;
+  }
+  return false;
+}
+
+let endNoted = false;
+/** Write this process's end line when it exits, once it has written a record */
+function noteEnd(fleet: string): void {
+  if (endNoted) return;
+  endNoted = true;
+  process.on("exit", () => {
+    try {
+      appendFileSync(callLedgerPath(fleet), `end ${process.pid} ${Date.now()}\n`);
+    } catch {
+      // Then the record holds for CALL_SPAN_MS
+    }
+  });
+}
+
+/**
+ * Whether a record `what` of the call `key` was written by a process that had
+ * not exited when this one started (`startedAt`). False when the list cannot be read in time: a record
+ * written twice is better than none. Never throws.
+ */
+export function callRecorded(
+  fleet: string,
+  key: string,
+  what: string,
+  startedAt: number = processStart()
+): boolean {
+  try {
+    return withCallLock(fleet, () => inLedger(fleet, key, what, startedAt))?.value === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Note that the record `what` of the call `key` is written. Never throws. */
+export function noteRecorded(fleet: string, key: string, what: string): void {
+  try {
+    noteEnd(fleet);
+    withCallLock(fleet, () =>
+      appendFileSync(callLedgerPath(fleet), `${key} ${what} ${Date.now()} ${process.pid}\n`)
+    );
+  } catch {
+    // A second hook of the call then records it again
   }
 }
 
 /**
- * Wait until the process that took a call has finished, or is gone without
- * finishing (undefined), or `ms` have passed (undefined).
+ * Count one call (`tally`) unless another hook of the same call has counted
+ * it. The look and the count are made under the list's lock; without the lock
+ * the call is counted. Returns what `tally` returns, false when not counted.
  */
-export async function waitForCall(
+export function tallyCall(
   fleet: string,
-  sessionId: string,
-  toolUseId: string,
-  pid: number,
-  ms: number
-): Promise<CallFinish | undefined> {
-  const doneFile = join(
-    callsDir(fleet),
-    `${cleanName(sessionId, CALL_ID_MAX)}@${cleanName(toolUseId, CALL_ID_MAX)}@done`
-  );
-  const until = Date.now() + ms;
-  for (;;) {
-    const finished = readFinish(doneFile);
-    if (finished) return finished;
-    if (!alive(pid) || Date.now() >= until) return readFinish(doneFile);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  name: string,
+  key: string | undefined,
+  startedAt: number = processStart()
+): boolean {
+  if (key === undefined) return tally(fleet, name);
+  try {
+    const done = withCallLock(fleet, () => {
+      if (inLedger(fleet, key, "tally", startedAt)) return false;
+      const first = tally(fleet, name);
+      noteEnd(fleet);
+      appendFileSync(callLedgerPath(fleet), `${key} tally ${Date.now()} ${process.pid}\n`);
+      return first;
+    });
+    return done === undefined ? tally(fleet, name) : done.value;
+  } catch {
+    return tally(fleet, name);
+  }
+}
+
+/**
+ * Cut the list back once it is over its size: to the calls of the last
+ * two `CALL_SPAN_MS` among its newest `CALL_LEDGER_MAX_BYTES / 2` bytes, so that
+ * a pass reads a bounded part whatever the size, and stamps from a clock that
+ * jumped go too. Run after a hook has answered, never before. Never throws.
+ */
+export function trimCallLedger(fleet: string, now: number = Date.now()): void {
+  try {
+    const file = callLedgerPath(fleet);
+    if (statSync(file).size <= CALL_LEDGER_MAX_BYTES) return;
+    withCallLock(fleet, () => {
+      const fd = openSync(file, "r");
+      let tail: string;
+      try {
+        const size = fstatSync(fd).size;
+        const length = Math.min(size, CALL_LEDGER_MAX_BYTES / 2);
+        const buffer = Buffer.alloc(length);
+        readSync(fd, buffer, 0, length, size - length);
+        tail = buffer.toString("utf-8");
+      } finally {
+        closeSync(fd);
+      }
+      // The first line of the tail may be cut
+      const kept = tail
+        .split("\n")
+        .slice(1)
+        .filter((line) => {
+          // `<key> <what> <written at> <pid>` and `end <pid> <exited at>`
+          const stamp = Number(line.split(" ")[2]);
+          return line !== "" && Math.abs(now - stamp) <= 2 * CALL_SPAN_MS;
+        });
+      const part = `${file}.${process.pid}`;
+      writeFileSync(part, kept.map((line) => `${line}\n`).join(""));
+      renameSync(part, file);
+    });
+  } catch {
+    // Tried again after the next call
   }
 }

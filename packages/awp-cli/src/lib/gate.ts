@@ -19,9 +19,11 @@ import {
 import { atomicWriteFile, withFileLock, withStoreLock } from "@agent-workspace/utils";
 import { gatePolicyAction, type GateClassification } from "@agent-workspace/utils/gate";
 import {
+  callRecorded,
   GATE_HOOK_MARK,
   gatePaths,
   localDay,
+  noteRecorded,
   USER_REPOS_FILE,
   TALLY_DROPPED,
   TALLY_ERROR,
@@ -171,7 +173,9 @@ export function gateActor(ctx: Pick<GateCallContext, "harness" | "sessionId">): 
  * the log. Returns `dropped` when the workspace lock was not free within
  * `lockTimeoutMs`; nothing is written then. `onAppended` is called as soon as
  * the events are in the log. A last line of the log that a crash cut off is
- * set aside (`onRepair`). An error carries its cause as `gateCause`.
+ * set aside (`onRepair`). An error carries its cause as `gateCause`. With
+ * `callKey`, a call another hook process has already recorded is not recorded
+ * again; that is looked up under the same lock as the append.
  */
 export async function recordObservations(
   fleet: string,
@@ -184,6 +188,8 @@ export async function recordObservations(
     moreParts?: number;
     onAppended?: () => void;
     onRepair?: (savedTo: string) => void;
+    /** What names the call (`callKey`) */
+    callKey?: string;
   }
 ): Promise<"recorded" | "dropped"> {
   const { policy, ref } = await step("policy", () => loadFleetPolicy(fleet));
@@ -193,6 +199,10 @@ export async function recordObservations(
     await withStoreLock(
       fleet,
       async () => {
+        if (options.callKey !== undefined && callRecorded(fleet, options.callKey, "observed")) {
+          options.onAppended?.();
+          return;
+        }
         // The verdicts come from a session that is not written back (see evaluateGate)
         const verdicts = await step("store", () =>
           withWorkspaceStore(
@@ -223,6 +233,7 @@ export async function recordObservations(
         );
         // Runs before any timer can: from here on the call counts as recorded
         options.onAppended?.();
+        if (options.callKey !== undefined) noteRecorded(fleet, options.callKey, "observed");
       },
       { timeout: options.lockTimeoutMs }
     );

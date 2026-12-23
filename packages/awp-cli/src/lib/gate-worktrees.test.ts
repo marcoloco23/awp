@@ -1,9 +1,18 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callsDir, claimCall, repoIdentity, userScopeAllows } from "./gate-fast.js";
+import {
+  callKey,
+  callRecorded,
+  localDay,
+  noteRecorded,
+  repoIdentity,
+  tallyCall,
+  trimCallLedger,
+  userScopeAllows,
+} from "./gate-fast.js";
 import { parseGateSettings, projectGateFor } from "./gate-enforce-fast.js";
 import {
   addIncludeLines,
@@ -285,45 +294,126 @@ describe(".worktreeinclude", () => {
 });
 
 describe("one tool call, several hook processes", () => {
-  it("lets the first process take a call, and a later call with the same ids take it over", async () => {
+  const input = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    session_id: "s1",
+    tool_use_id: "toolu_1",
+    tool_name: "Bash",
+    tool_input: { command: "git push origin main" },
+    cwd: "/repo",
+    ...over,
+  });
+  const gateDir = async (): Promise<string> => {
     const fleet = join(base, "fleet");
-    const now = Date.now();
-    const first = claimCall(fleet, "s1", "toolu_1", "enforce", { startedAt: now });
-    expect(first).toMatchObject({ own: true });
-    if (!first?.own) throw new Error("not taken");
-    first.finish("the answer");
-    // A second hook that started before the first had finished gets its answer
-    expect(claimCall(fleet, "s1", "toolu_1", "shadow", { startedAt: now - 1 })).toMatchObject({
-      own: false,
-      kind: "enforce",
-      pid: process.pid,
-      finished: { output: "the answer" },
-    });
-    // Started after the first had finished: another call with the same ids
-    expect(
-      claimCall(fleet, "s1", "toolu_1", "shadow", { startedAt: Date.now() + 1000 })
-    ).toMatchObject({ own: true });
-    // Another session, or another call, is another claim
-    expect(claimCall(fleet, "s2", "toolu_1", "shadow")).toMatchObject({ own: true });
-    expect(claimCall(fleet, "s1", "toolu_2", "shadow")).toMatchObject({ own: true });
+    await mkdir(join(fleet, "gate", "tally"), { recursive: true });
+    return fleet;
+  };
+  const tallied = async (fleet: string): Promise<string[]> =>
+    (
+      await readFile(join(fleet, "gate", "tally", `${localDay(new Date())}.log`), "utf-8").catch(
+        () => ""
+      )
+    )
+      .split("\n")
+      .filter(Boolean);
+
+  it("names a call by its raw ids, tool, input and directory", () => {
+    const key = callKey(input());
+    expect(key).toMatch(/^[0-9a-f]{32}$/);
+    expect(callKey(input())).toBe(key);
+    // Ids that a cleaned name would make equal stay apart
+    const ids = ["a/b", "a@b", "a b", "a_b"];
+    expect(new Set(ids.map((id) => callKey(input({ tool_use_id: id })))).size).toBe(4);
+    expect(new Set(ids.map((id) => callKey(input({ session_id: id })))).size).toBe(4);
+    // Another call with the same ids is another call
+    for (const over of [
+      { tool_name: "Read" },
+      { tool_input: { command: "git push origin feature" } },
+      { cwd: "/repo/wt" },
+    ])
+      expect(callKey(input(over))).not.toBe(key);
+    expect(callKey(input({ tool_use_id: undefined }))).toBeUndefined();
+    expect(callKey(input({ tool_use_id: "" }))).toBeUndefined();
   });
 
-  it("takes over the call of a process that died without finishing, never one that is running", async () => {
-    const fleet = join(base, "fleet");
-    await mkdir(callsDir(fleet), { recursive: true });
+  it("counts a call once for the hooks that started before it was counted, and every call without a key", async () => {
+    const fleet = await gateDir();
+    const key = callKey(input()) as string;
+    // Two hooks of one call, both started before either counted it
+    const started = Date.now() - 1;
+    expect(tallyCall(fleet, "Read", key, started)).toBe(true);
+    expect(tallyCall(fleet, "Read", key, started)).toBe(false);
+    tallyCall(fleet, "Read", callKey(input({ tool_use_id: "toolu_2" })), started);
+    tallyCall(fleet, "Read", undefined);
+    tallyCall(fleet, "Read", undefined);
+    expect(await tallied(fleet)).toEqual(["Read", "Read", "Read", "Read"]);
+    // A hook that starts after the process that counted it exited counts it again, as before
+    const ledger = join(fleet, "gate", "calls.log");
+    await writeFile(ledger, `${await readFile(ledger, "utf-8")}end ${process.pid} ${Date.now()}\n`);
+    await new Promise((r) => setTimeout(r, 5));
+    tallyCall(fleet, "Read", key, Date.now());
+    expect(await tallied(fleet)).toHaveLength(5);
+    // While that process runs, a hook started after the count still finds it
+    expect(tallyCall(fleet, "Read", key, Date.now())).toBe(false);
+    expect(await tallied(fleet)).toHaveLength(5);
+    // What was recorded is kept apart by kind
+    expect(callRecorded(fleet, key, "tally", started)).toBe(true);
+    expect(callRecorded(fleet, key, "observed", started)).toBe(false);
+    noteRecorded(fleet, key, "observed");
+    expect(callRecorded(fleet, key, "observed", started)).toBe(true);
+  });
+
+  it("matches no record from before the hook started or from a clock far ahead, and counts when the list cannot be locked", async () => {
+    const fleet = await gateDir();
+    const key = callKey(input()) as string;
+    const ledger = join(fleet, "gate", "calls.log");
+    const started = Date.now() - 1;
+    // Written by a process that exited before this hook started, by one that would have run
+    // past its timeout, or a day ahead by a clock that went back
+    await writeFile(
+      ledger,
+      `${key} tally ${started - 50} 1\nend 1 ${started - 10}\n` +
+        `${key} tally ${started - 120_000} 2\n` +
+        `${key} observed ${started + 86_400_000} 3\n`
+    );
+    expect(callRecorded(fleet, key, "tally", started)).toBe(false);
+    expect(callRecorded(fleet, key, "observed", started)).toBe(false);
+    // A lock held by a process that is gone is broken
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
-    await writeFile(join(callsDir(fleet), "s1@toolu_dead"), `enforce ${dead}\n`);
-    expect(claimCall(fleet, "s1", "toolu_dead", "enforce")).toMatchObject({ own: true });
-    await writeFile(join(callsDir(fleet), "s1@toolu_live"), `enforce ${process.ppid}\n`);
-    expect(claimCall(fleet, "s1", "toolu_live", "shadow")).toMatchObject({
-      own: false,
-      pid: process.ppid,
-    });
-  });
-
-  it("says it cannot tell when the workspace cannot be written", async () => {
+    await writeFile(join(fleet, "gate", "calls.lock"), JSON.stringify({ pid: dead }));
+    expect(tallyCall(fleet, "Read", key, started)).toBe(true);
+    expect(tallyCall(fleet, "Read", key, started)).toBe(false);
+    // A lock held by a running process: after a short wait the call is counted anyway
+    await writeFile(join(fleet, "gate", "calls.lock"), JSON.stringify({ pid: process.ppid }));
+    const before = Date.now();
+    tallyCall(fleet, "Read", key, started);
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(await tallied(fleet)).toEqual(["Read", "Read"]);
+    expect(callRecorded(fleet, key, "tally", started)).toBe(false);
+    await rm(join(fleet, "gate", "calls.lock"));
+    // A workspace that cannot be written: counted as before
     const file = join(base, "not-a-dir");
     await writeFile(file, "");
-    expect(claimCall(file, "s1", "toolu_1", "shadow")).toBeUndefined();
+    expect(callRecorded(file, key, "tally", started)).toBe(false);
+  });
+
+  it("cuts the list back after its size, reading a bounded part, and keeps the recent calls", async () => {
+    const fleet = await gateDir();
+    const ledger = join(fleet, "gate", "calls.log");
+    const key = callKey(input()) as string;
+    const started = Date.now() - 1;
+    const old = `${"1".repeat(32)} tally ${Date.now() - 3600_000}\n`;
+    const ahead = `${"2".repeat(32)} tally ${Date.now() + 86_400_000}\n`;
+    await writeFile(ledger, old.repeat(50_000) + ahead.repeat(1000));
+    noteRecorded(fleet, key, "tally");
+    // Too large to be read before an answer: not found, so recorded again
+    expect(callRecorded(fleet, key, "tally", started)).toBe(false);
+    trimCallLedger(fleet);
+    const left = (await readFile(ledger, "utf-8")).split("\n").filter(Boolean);
+    expect(left).toHaveLength(1);
+    expect(left[0]).toMatch(new RegExp(`^${key} tally \\d+ ${process.pid}$`));
+    expect(callRecorded(fleet, key, "tally", started)).toBe(true);
+    // Under its size: left alone
+    trimCallLedger(fleet);
+    expect((await readFile(ledger, "utf-8")).split("\n").filter(Boolean)).toHaveLength(1);
   });
 });
