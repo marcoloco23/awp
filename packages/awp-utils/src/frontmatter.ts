@@ -72,11 +72,14 @@ function splitFrontmatter(raw: string): ParsedDocument | null {
   } catch (err) {
     strictError = err;
   }
-  try {
-    const lenient = mappingBlock(LENIENT_FRONTMATTER_REGEX.exec(raw));
-    if (lenient) return lenient;
-  } catch {
-    // The strict rule's result (error or no frontmatter) stands
+  const lenientMatch = LENIENT_FRONTMATTER_REGEX.exec(raw);
+  if (lenientMatch) {
+    try {
+      // A mapping, or null: a block that is not a mapping was body text before 0.12 too
+      return mappingBlock(lenientMatch);
+    } catch {
+      // Not YAML under the old rule either: the strict rule's result stands
+    }
   }
   if (strictError !== undefined) throw strictError;
   return null;
