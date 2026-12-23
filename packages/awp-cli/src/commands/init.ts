@@ -400,6 +400,45 @@ timezone: ""
 The more you know, the better you can help. But remember — you're learning about a person, not building a dossier.
 `;
 
+const AGENTS_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "operations"
+sessionStartup:
+  - "Read SOUL.md"
+  - "Read USER.md"
+  - "Read recent memory (today + yesterday)"
+memoryPolicy:
+  dailyLogs: true
+  longTermCompaction: true
+  compactionInterval: "weekly"
+---
+
+# Operating Instructions
+
+*How you work in this workspace: what to read at the start of a session, when to write memory, what needs a human's approval.*
+`;
+
+const TOOLS_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "tools"
+---
+
+# Local Tools
+
+*Your specifics: device names, SSH hosts, API endpoints and other context that is unique to this setup. Skills define how tools work; this file says what is here.*
+`;
+
+const HEARTBEAT_TEMPLATE = `---
+awp: "${AWP_VERSION}"
+type: "heartbeat"
+tasks: []
+---
+
+# Heartbeat
+
+*Periodic checks. Leave \`tasks\` empty to skip them; add entries with an \`id\` and a \`description\` when there is something to check regularly.*
+`;
+
 /** Write a workspace file unless it already exists. Returns false if the existing file was kept. */
 async function createFile(root: string, relPath: string, content: string): Promise<boolean> {
   try {
@@ -466,7 +505,10 @@ export async function initCommand(
   await createFile(root, "SOUL.md", SOUL_TEMPLATE);
 
   // Create optional files
+  await createFile(root, "AGENTS.md", AGENTS_TEMPLATE);
   await createFile(root, "USER.md", USER_TEMPLATE);
+  await createFile(root, "TOOLS.md", TOOLS_TEMPLATE);
+  await createFile(root, "HEARTBEAT.md", HEARTBEAT_TEMPLATE);
 
   // Create directories
   await createDir(root, "memory");

@@ -62,6 +62,34 @@ describe("CLI E2E — workspace bootstrap", () => {
     await access(join(WS, "IDENTITY.md"));
     await access(join(WS, "SOUL.md"));
     await access(join(WS, "USER.md"));
+    await access(join(WS, "AGENTS.md"));
+    await access(join(WS, "TOOLS.md"));
+    await access(join(WS, "HEARTBEAT.md"));
+  });
+
+  it("init keeps existing optional files and validate/status warn about missing ones", async () => {
+    await writeFile(join(WS, "TOOLS.md"), "# My tools\n");
+    await runCli(["init", "."], WS);
+    expect(await readFile(join(WS, "TOOLS.md"), "utf-8")).toBe("# My tools\n");
+
+    const fresh = await runCli(["validate"], WS);
+    expect(fresh.code).toBe(0);
+    expect(fresh.stdout).toMatch(/\[PASS\] AGENTS\.md/);
+    expect(fresh.stdout).toMatch(/\[PASS\] HEARTBEAT\.md/);
+    expect(fresh.stdout).not.toContain("missing");
+    expect((await runCli(["status"], WS)).stdout).toContain("All systems nominal");
+
+    await rm(join(WS, "AGENTS.md"));
+    await rm(join(WS, "HEARTBEAT.md"));
+    const r = await runCli(["validate"], WS);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("[WARN] AGENTS.md — optional file missing");
+    expect(r.stdout).toContain("[WARN] HEARTBEAT.md — optional file missing");
+    expect(r.stdout).toContain("Validation PASSED");
+    const status = await runCli(["status", "--json"], WS);
+    expect(JSON.parse(status.stdout).health.warnings).toEqual([
+      "Optional files missing: AGENTS.md, HEARTBEAT.md",
+    ]);
   });
 
   it("init --with-examples creates example files", async () => {

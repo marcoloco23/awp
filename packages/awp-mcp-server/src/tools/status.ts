@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { MEMORY_DIR } from "@agent-workspace/core";
+import { MEMORY_DIR, SCAFFOLD_FILES } from "@agent-workspace/core";
 import {
   describeUnloadableFiles,
   listUnloadableFiles,
@@ -112,6 +112,10 @@ export function registerStatusTools(server: McpServer): void {
 
           if (!filesStatus["IDENTITY.md"]) warnings.push("IDENTITY.md missing");
           if (!filesStatus["SOUL.md"]) warnings.push("SOUL.md missing");
+          const missingOptional = SCAFFOLD_FILES.filter((f) => !filesStatus[f]);
+          if (missingOptional.length > 0) {
+            warnings.push(`Optional files missing: ${missingOptional.join(", ")}`);
+          }
 
           for (const contract of contracts) {
             if (

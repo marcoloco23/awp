@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { AWP_VERSION, MEMORY_DIR, ARTIFACTS_DIR } from "@agent-workspace/core";
+import { AWP_VERSION, MEMORY_DIR, ARTIFACTS_DIR, SCAFFOLD_FILES } from "@agent-workspace/core";
 import { inspectWorkspace } from "../lib/workspace.js";
 import { requireWorkspaceRoot } from "../lib/cli-utils.js";
 import { listProfiles, computeDecayedScore } from "../lib/reputation.js";
@@ -173,6 +173,14 @@ export async function statusCommand(options?: { json?: boolean }): Promise<void>
   if (!allRequired) {
     const missing = info.files.required.filter((f) => !f.exists || !f.valid).map((f) => f.file);
     warnings.push(`Required files missing or invalid: ${missing.join(", ")}`);
+  }
+
+  // Check the optional files `awp init` creates
+  const missingOptional = info.files.optional
+    .filter((f) => !f.exists && (SCAFFOLD_FILES as readonly string[]).includes(f.file))
+    .map((f) => f.file);
+  if (missingOptional.length > 0) {
+    warnings.push(`Optional files missing: ${missingOptional.join(", ")}`);
   }
 
   // Check contracts past deadline
