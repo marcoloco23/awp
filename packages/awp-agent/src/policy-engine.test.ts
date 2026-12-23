@@ -1055,6 +1055,52 @@ describe("PolicyEngine", () => {
       expect(own.allowed).toBe(true);
     });
 
+    it("an approval stored by 0.11.0 is usable in the context it was requested in, and only there", async () => {
+      await store.orgs.upsert({
+        slug: "treasury",
+        frontmatter: makeOrg("treasury", { humanOwner: "user:cfo" }),
+        body: "",
+        updatedAt: currentTime.toISOString(),
+      });
+      const did = await seedAgent(store, "treasurer", { orgId: "org:treasury" });
+      const engine = new PolicyEngine({
+        store,
+        mode: "enforced",
+        policy: { approvals: { highBlastRadiusTools: ["wire_money"] } },
+        now: () => currentTime,
+      });
+      // The record 0.11.0 created for this call, approved
+      const stored = async (id: string) =>
+        store.approvals.create({
+          id,
+          status: "approved",
+          actorDid: did,
+          orgId: "org:treasury",
+          capability: "wire_money",
+          toolName: "wire_money",
+          toolArgs: { amount: 100 },
+          irreversible: false,
+          approver: "user:cfo",
+          escalationPath: ["user:cfo"],
+          reason: 'Tool "wire_money" is classified as high blast radius',
+          createdAt: currentTime.toISOString(),
+          decisionBy: "user:cfo",
+          decidedAt: currentTime.toISOString(),
+        });
+      const call = { actorDid: did, toolName: "wire_money", toolArgs: { amount: 100 } };
+      await stored("approval:from-0.11");
+      expect(await engine.authorizeToolCall({ ...call, approvalId: "approval:from-0.11" })).toMatchObject({
+        allowed: true,
+      });
+      await stored("approval:from-0.11-b");
+      const elsewhere = await engine.authorizeToolCall({
+        ...call,
+        capability: "pay:large",
+        approvalId: "approval:from-0.11-b",
+      });
+      expect(elsewhere.allowed).toBe(false);
+    });
+
     it("keeps the approval when its consumption event cannot be written", async () => {
       const did = await seedAgent(store, "treasurer");
       const engine = new PolicyEngine({

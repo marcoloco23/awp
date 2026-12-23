@@ -160,6 +160,11 @@ export function registerContractTools(server: McpServer): void {
           // A delegate profile that exists but cannot be read must not be mistaken for a
           // missing one: stop before the contract is marked evaluated and the signal is lost.
           // Names that differ only in case are one file on a case-insensitive file system.
+          // They are compared without case on every file system, as the store's case-collision
+          // rule does: the result does not depend on where the workspace lives, and a workspace
+          // copied or synced to a case-insensitive one cannot lose the signal there. On a
+          // case-sensitive file system this refuses also for a different file of that name,
+          // until it is fixed or renamed.
           const profilePath = `${REPUTATION_DIR}/${contract.frontmatter.delegateSlug}.md`;
           const unreadable = (await listUnloadableFiles(root, ["reputation"])).find(
             (file) => file.path.toLowerCase() === profilePath.toLowerCase()
