@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  computeEventHash,
   verifyEventChain,
   withWorkspaceStore,
   type ApprovalRecord,
@@ -17,6 +19,14 @@ import {
   unlockApproverKey,
 } from "@agent-workspace/utils/gate-approval";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  anchoredSpending,
+  CHAIN_LIMITS,
+  chainIndexFile,
+  chainSeal,
+  readChainIndex,
+  type ChainIndex,
+} from "./gate-chain.js";
 import { gatePaths } from "./gate-fast.js";
 import { GATE_EVENT, readTally } from "./gate.js";
 import {
@@ -1334,6 +1344,97 @@ describe("two hook processes of one call", () => {
     expect(blocked.action).toBe("block");
     return blocked.approvalId as string;
   };
+  const logFile = (): string => join(fleet, ".awp", "store", "events.jsonl");
+  const logLines = async (): Promise<string[]> =>
+    (await readFile(logFile(), "utf-8")).split("\n").filter(Boolean);
+  /** Where the log spends the grant of `id` first, as an index into its lines; -1 for nowhere */
+  const spendingAt = (lines: string[], id: string): number =>
+    lines.findIndex(
+      (l) =>
+        l.includes(`"grantId":"${grantIdOf(id)}"`) &&
+        /"type":"GATE_(APPROVAL_CONSUMED|GRANT_REVOKED|APPROVAL_EXPIRED)"/.test(l)
+    );
+  /**
+   * Make the log say that the call KEY used `id` at `when`. The line that spent
+   * its grant is rewritten in place, its hash left as it was or computed again
+   * for it and every line after it, so that the chain holds. Without such a line,
+   * one is appended to the chain.
+   */
+  async function forgeUse(id: string, when: Date, rehash: boolean): Promise<void> {
+    const lines = await logLines();
+    let i = spendingAt(lines, id);
+    if (i < 0) {
+      const last = JSON.parse(lines[lines.length - 1]) as EventRecord;
+      lines.push(
+        JSON.stringify({
+          seq: last.seq + 1,
+          timestamp: when.toISOString(),
+          type: GATE_EVENTS.consumed,
+          actorDid: ACTOR,
+          payload: { approvalId: id, grantId: grantIdOf(id), callKey: KEY },
+          prevHash: last.eventHash,
+          eventHash: "",
+        })
+      );
+      i = lines.length - 1;
+      rehash = true;
+    } else {
+      const e = JSON.parse(lines[i]) as EventRecord;
+      lines[i] = JSON.stringify({
+        ...e,
+        type: GATE_EVENTS.consumed,
+        timestamp: when.toISOString(),
+        actorDid: ACTOR,
+        payload: { ...e.payload, approvalId: id, callKey: KEY },
+      });
+    }
+    if (rehash)
+      for (let j = i; j < lines.length; j++) {
+        const e = JSON.parse(lines[j]) as EventRecord;
+        const prevHash = j === 0 ? e.prevHash : (JSON.parse(lines[j - 1]) as EventRecord).eventHash;
+        lines[j] = JSON.stringify({
+          ...e,
+          prevHash,
+          eventHash: computeEventHash({ ...e, prevHash }),
+        });
+      }
+    await writeFile(logFile(), lines.join("\n") + "\n");
+  }
+  /** Make the log's index say the grant of `id` was used at `when`, with its seal computed again */
+  async function editChain(id: string, when: Date): Promise<void> {
+    const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as ChainIndex;
+    index.spent[grantIdOf(id)] = { how: "used", at: when.toISOString() };
+    index.seal = chainSeal(index);
+    await writeFile(chainIndexFile(fleet), JSON.stringify(index) + "\n");
+  }
+  /** The log's index rewritten to fit the log as it is now: its size, last line and seal */
+  async function refitChain(): Promise<void> {
+    const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as ChainIndex;
+    const log = await readFile(logFile());
+    index.size = log.length;
+    index.lastStart = log.lastIndexOf(0x0a, log.length - 2) + 1;
+    index.lastHash = createHash("sha256").update(log.subarray(index.lastStart)).digest("hex");
+    index.seal = chainSeal(index);
+    await writeFile(chainIndexFile(fleet), JSON.stringify(index) + "\n");
+  }
+  type ChainEdit = "untouched" | "edited" | "deleted" | "refitted";
+  /** The record, the log and maybe its index edited, while the process of the call KEY runs */
+  async function forgeAll(
+    id: string,
+    when: Date,
+    how: { rehash: boolean; chain: ChainEdit }
+  ): Promise<void> {
+    await edit(id, {
+      status: "consumed",
+      consumedBy: ACTOR,
+      consumedAt: when.toISOString(),
+      consumedCall: KEY,
+    });
+    await forgeUse(id, when, how.rehash);
+    if (how.chain === "edited") await editChain(id, when);
+    if (how.chain === "deleted") await rm(chainIndexFile(fleet));
+    if (how.chain === "refitted") await refitChain();
+  }
 
   /**
    * Store states, each with main's answer to the call KEY. The one row where
@@ -1485,6 +1586,103 @@ describe("two hook processes of one call", () => {
     },
   ];
 
+  /**
+   * The states above, with the approval record and the event log edited while
+   * the process runs so that they say this call used the approval. Main gives
+   * the same answer for each, whatever the edits: the event log's line must
+   * verify, link to its neighbours and be covered by the log's index as it
+   * stood, so none of these passes.
+   */
+  const forged: {
+    state: string;
+    setup: () => Promise<{ id: string; now: Date; startedAt: number; when: Date }>;
+  }[] = [
+    {
+      state: "an approval an earlier call used",
+      setup: async () => {
+        const id = await blockedFirst(OTHER_KEY);
+        await approve(id, at(2));
+        expect((await run(OTHER_KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        return { id, now: at(3), startedAt: ms(at(3), -100), when: at(3) };
+      },
+    },
+    {
+      state: "an approval this call used before this process started",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        expect((await run(KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        return { id, now: at(4), startedAt: ms(at(3), 1000), when: at(4) };
+      },
+    },
+    {
+      state: "a revoked approval, its revocation the log's last line",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        await revokeGateGrant(fleet, id, { now: at(3) });
+        const lines = await logLines();
+        expect(spendingAt(lines, id)).toBe(lines.length - 1);
+        return { id, now: at(4), startedAt: ms(at(3), -100), when: at(3) };
+      },
+    },
+    {
+      // The one row that passes. A line appended to the chain changes no line
+      // the index holds, and this process's own read of the log, before the
+      // lock, takes it into the index. It is not a gain over main: main lets
+      // this call through with this approval anyway, writing its use, and the
+      // record was edited to say it is used
+      state: "an approval not used yet, with a use appended to the chain",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        return { id, now: at(3), startedAt: ms(at(3), -100), when: at(3) };
+      },
+    },
+  ];
+  const chainEdits: Record<ChainEdit, string> = {
+    untouched: "",
+    edited: ", and the index edited to call the grant used",
+    deleted: ", and the index deleted",
+    refitted: ", and the index rewritten to fit the log",
+  };
+  for (const f of forged)
+    for (const rehash of [false, true])
+      for (const chain of Object.keys(chainEdits) as ChainEdit[]) {
+        if (!rehash && (f.state.includes("appended") || chain === "refitted")) continue;
+        const how = `${rehash ? "the line rewritten with its hash and the hashes after it computed again" : "the line rewritten in place, its hash left broken"}${chainEdits[chain]}`;
+        it(`answers as main does: ${f.state}, record and log edited while this process ran: ${how}`, async () => {
+          await enforcePush();
+          const { id, now, startedAt, when } = await f.setup();
+          await forgeAll(id, when, { rehash, chain });
+          const consumed = eventsOf(GATE_EVENTS.consumed).length;
+          const requested = eventsOf(GATE_EVENTS.requested).length;
+          const d = await run(KEY, now, startedAt);
+          if ((f.state.includes("appended") && chain === "untouched") || chain === "refitted") {
+            // What remains possible: the record, the log with every hash computed
+            // again, and the index fitted to it, all three rewritten while this
+            // process runs (main's comparable route takes four files); and the
+            // appended use described above
+            expect(d).toMatchObject({ action: "pass", via: "approval" });
+            expect(eventsOf(GATE_EVENTS.consumed).length - consumed).toBe(0);
+            expect(eventsOf(GATE_EVENTS.requested).length - requested).toBe(0);
+            return;
+          }
+          if (f.state.includes("last line") && !rehash) {
+            // A last line that does not verify stops every append, on main too
+            expect(d.via).toBe("fail-open");
+            expect(eventsOf(GATE_EVENTS.consumed).length - consumed).toBe(0);
+            return;
+          }
+          expect(d.action).toBe("block");
+          expect(eventsOf(GATE_EVENTS.consumed).length - consumed).toBe(0);
+          expect(eventsOf(GATE_EVENTS.requested).length - requested).toBe(1);
+          expect(await readFile(join(fleet, "gate", "hook.log"), "utf-8")).toMatch(
+            /event-log: .*not taken/
+          );
+        });
+      }
+
   for (const row of rows)
     for (const planted of [false, true])
       it(`answers as main does: ${row.state}${planted ? ", with planted lines in the list of calls" : ""}`, async () => {
@@ -1504,6 +1702,161 @@ describe("two hook processes of one call", () => {
           row.state.startsWith("an approval this call used while") ? 0 : 1
         );
       });
+
+  /**
+   * Each check of the overlap pass, alone against a state that every other
+   * check lets through. The second process of the call KEY starts before the
+   * first one uses the approval, at at(3).
+   */
+  it("names the call in the request it makes", async () => {
+    await enforcePush();
+    const id = await blockedFirst(KEY);
+    expect(eventsOf(GATE_EVENTS.requested).map((e) => e.payload)).toEqual([
+      expect.objectContaining({ approvalId: id, callKey: KEY }),
+    ]);
+  });
+
+  describe("each check of the overlap pass", () => {
+    async function usedAlongside(key = KEY): Promise<string> {
+      const id = await blockedFirst(key);
+      await approve(id, at(2));
+      expect((await run(key, at(3), ms(at(3), -100))).action).toBe("pass");
+      return id;
+    }
+    const retired = (id: string): string =>
+      join(approvalPaths(fleet).revoked, `${grantIdOf(id)}.json`);
+    async function second(now = at(3)): Promise<GateDecision> {
+      const consumed = eventsOf(GATE_EVENTS.consumed).length;
+      const d = await run(KEY, now, ms(at(3), -50));
+      expect(eventsOf(GATE_EVENTS.consumed).length - consumed).toBe(0);
+      return d;
+    }
+
+    it("passes when nothing was changed", async () => {
+      await enforcePush();
+      await usedAlongside();
+      expect(await second()).toMatchObject({ action: "pass", via: "approval" });
+    });
+
+    it("the use named in the record (consumedCall) is another call's", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      await edit(id, { consumedCall: OTHER_KEY });
+      expect((await second()).action).toBe("block");
+    });
+
+    it("the record says the gate closed the approval (consumedBy)", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      await edit(id, { consumedBy: "system:gate:revoked" });
+      expect((await second()).action).toBe("block");
+    });
+
+    it("the grant's signature does not verify", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      const grant = JSON.parse(await readFile(retired(id), "utf-8")) as { issuedAt: string };
+      grant.issuedAt = new Date(Date.parse(grant.issuedAt) - 1000).toISOString();
+      await writeFile(retired(id), JSON.stringify(grant, null, 2));
+      expect((await second()).action).toBe("block");
+    });
+
+    it("the grant in its place is a signed grant for another approval of the same call", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      const next = await run(OTHER_KEY, at(4), ms(at(4), -100));
+      expect(next.action).toBe("block");
+      await approve(next.approvalId as string, at(4));
+      expect((await run(OTHER_KEY, at(5), ms(at(5), -100))).action).toBe("pass");
+      await writeFile(retired(id), await readFile(retired(next.approvalId as string)));
+      expect((await second(at(6))).action).toBe("block");
+    });
+
+    it("the log's index says the grant was revoked, not used", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as ChainIndex;
+      index.spent[grantIdOf(id)] = { ...index.spent[grantIdOf(id)], how: "revoked" };
+      index.seal = chainSeal(index);
+      await writeFile(chainIndexFile(fleet), JSON.stringify(index) + "\n");
+      // The index is believed without reading the whole log, as for a long log
+      const whole = CHAIN_LIMITS.wholeLogBytes;
+      CHAIN_LIMITS.wholeLogBytes = 0;
+      try {
+        expect((await second()).action).toBe("block");
+      } finally {
+        CHAIN_LIMITS.wholeLogBytes = whole;
+      }
+    });
+
+    it("an approval an earlier call used, its record edited to look used by this call while this process ran (the log's first use)", async () => {
+      await enforcePush();
+      const id = await usedAlongside(OTHER_KEY);
+      await edit(id, { consumedCall: KEY });
+      expect((await second()).action).toBe("block");
+    });
+
+    it("the use came before this process started, though the index took it in only now", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      // An index that never took the use in, as after a store that failed
+      const index = JSON.parse(await readFile(chainIndexFile(fleet), "utf-8")) as ChainIndex;
+      delete index.spent[grantIdOf(id)];
+      index.seal = chainSeal(index);
+      await writeFile(chainIndexFile(fleet), JSON.stringify(index) + "\n");
+      expect((await run(KEY, at(4), ms(at(3), 1000))).action).toBe("block");
+    });
+
+    it("the index took in the use before this process started: edits stamped ahead, read by another hook first", async () => {
+      await enforcePush();
+      const id = await usedAlongside(OTHER_KEY);
+      // Record and log say this call used it at at(5); another hook reads the log at at(4)
+      await forgeAll(id, at(5), { rehash: true, chain: "untouched" });
+      readChainIndex(fleet, at(4));
+      const d = await run(KEY, at(5), ms(at(4), 30_000));
+      expect(d.action).toBe("block");
+      expect(await readFile(join(fleet, "gate", "hook.log"), "utf-8")).toMatch(
+        /took in the grant's spending before this process started/
+      );
+    });
+
+    it("the log no longer holds the last line its index covered, when the line is looked at", async () => {
+      await enforcePush();
+      const id = await usedAlongside();
+      const index = readChainIndex(fleet, at(3));
+      // The use's line changed after the read, by one character, with every hash after it computed again
+      const lines = await logLines();
+      const i = spendingAt(lines, id);
+      lines[i] = lines[i].replace(
+        /"toolUseId":"toolu_(.)/,
+        (_m, c: string) => `"toolUseId":"toolu_${c === "x" ? "y" : "x"}`
+      );
+      for (let j = i; j < lines.length; j++) {
+        const e = JSON.parse(lines[j]) as EventRecord;
+        const prevHash = (JSON.parse(lines[j - 1]) as EventRecord).eventHash;
+        lines[j] = JSON.stringify({
+          ...e,
+          prevHash,
+          eventHash: computeEventHash({ ...e, prevHash }),
+        });
+      }
+      await writeFile(logFile(), lines.join("\n") + "\n");
+      expect(
+        anchoredSpending(fleet, grantIdOf(id), index, computeEventHash, ms(at(3), -50)).problem
+      ).toMatch(/no longer holds the line its index last read/);
+    });
+
+    it("the use's line is beyond what the stored index covered when the log was read", async () => {
+      await enforcePush();
+      const id = await blockedFirst(KEY);
+      await approve(id, at(2));
+      await forgeUse(id, at(3), true);
+      const index = readChainIndex(fleet, at(3));
+      expect(
+        anchoredSpending(fleet, grantIdOf(id), index, computeEventHash, ms(at(3), -50)).problem
+      ).toMatch(/not yet covered by the index/);
+    });
+  });
 
   it("never leaves out a use of an approval for a line in the list of calls, so a grant cannot be used twice", async () => {
     await enforcePush();

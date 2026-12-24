@@ -14,6 +14,7 @@ import { basename, join, resolve } from "node:path";
 import type { PartialGovernancePolicy } from "@agent-workspace/core";
 import {
   appendWorkspaceEvents,
+  computeEventHash,
   withWorkspaceStore,
   type ApprovalRecord,
   type EventInput,
@@ -46,11 +47,12 @@ import {
 import { callDigest, renderCall } from "@agent-workspace/utils/gate-digest";
 import { GATE_TAMPER_CLASS } from "@agent-workspace/utils/gate-tamper";
 import {
+  anchoredSpending,
   callEventInLog,
   forgetChainKeys,
-  grantSpending,
   grantSpentInLog,
   readChainIndex,
+  type ChainIndex,
 } from "./gate-chain.js";
 import {
   callRecorded,
@@ -642,6 +644,7 @@ export async function decideGateCall(
                       sessionId: call.sessionId,
                       anchor,
                       now,
+                      chain,
                       spentHow,
                     })
                   );
@@ -773,6 +776,7 @@ export async function decideGateCall(
                   strategy,
                   expiresAt: pending.expiresAt,
                   parts: need.map(stripPart),
+                  ...keyed,
                 },
               });
             }
@@ -949,7 +953,15 @@ function withoutDuplicateEnforced(
  *   ran when it happened, so it is not a later replay of the call;
  * - the signed grant verifies for this approval, call and session, as it had
  *   to for the use;
- * - the event log says the grant was spent by exactly that use.
+ * - the event log says the grant was spent by exactly that use, in a line
+ *   that verifies in the log's hash chain up to the end of what the log's
+ *   index covered when this process read it under the lock, and no read
+ *   found the log cut back or changed while this process ran
+ *   (`anchoredSpending`). When that fails, `gate/hook.log` says so, as it does
+ *   for a log that was cut back.
+ *
+ * Each check is there for a state the others let through; the tests name
+ * them ("each check of the overlap pass").
  */
 function usedByThisCall(
   fleet: string,
@@ -962,6 +974,7 @@ function usedByThisCall(
     sessionId: string;
     anchor: Parameters<typeof grantProblem>[1];
     now: Date;
+    chain: ChainIndex;
     spentHow: (grantId: string) => string | undefined;
   }
 ): boolean {
@@ -980,8 +993,23 @@ function usedByThisCall(
     grant.approvalId !== record.id
   )
     return false;
-  if (c.spentHow(grant.grantId) !== "used") return false;
-  const spending = grantSpending(fleet, grant.grantId);
+  if (c.spentHow(grantId) !== "used") return false;
+  const { event: spending, problem } = anchoredSpending(
+    fleet,
+    grantId,
+    c.chain,
+    computeEventHash,
+    c.startedAt
+  );
+  if (problem !== undefined) {
+    logGateLine(
+      fleet,
+      "event-log",
+      `${problem}; the use of ${record.id} by another hook process of this call is not taken`,
+      c.now
+    );
+    return false;
+  }
   return (
     spending?.type === GATE_EVENTS.consumed &&
     spending.actorDid === c.actorDid &&
