@@ -289,27 +289,49 @@ export function userScopeAllows(
   }
 }
 
+/** The git directories of the repositories with an installed project (`gate/user-repos`) */
+function installedRepos(fleet: string): string[] {
+  try {
+    return readFileSync(join(fleet, USER_REPOS_FILE), "utf-8")
+      .split("\n")
+      .filter((line) => line !== "");
+  } catch {
+    return [];
+  }
+}
+
+/** True when `dir` is in a repository with an installed project. Never throws. */
+export function inInstalledRepo(fleet: string, dir: string): boolean {
+  try {
+    const common = gitCommonDir(dir);
+    return common !== undefined && installedRepos(fleet).includes(common);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The `.worktreeinclude` files that hand the gate's hook entry to the
- * worktrees Claude Code creates, when the repository that contains `cwd` has
- * an installed project (`gate/user-repos`): the main checkout's and the one at
- * the top of the checkout `cwd` is in. Empty elsewhere. Never throws.
+ * worktrees Claude Code creates: the main checkout's of every repository with
+ * an installed project (`gate/user-repos`), wherever the call runs, and the
+ * one at the top of the checkout `cwd` is in when that repository has one.
+ * Empty when no project is installed. Never throws.
  */
 export function installedIncludeFiles(fleet: string, cwd: string): string[] {
   try {
-    const common = gitCommonDir(cwd);
-    if (common === undefined) return [];
-    if (!readFileSync(join(fleet, USER_REPOS_FILE), "utf-8").split("\n").includes(common))
-      return [];
+    const repos = installedRepos(fleet);
     const files = new Set<string>();
-    if (basename(common) === ".git") files.add(join(dirname(common), ".worktreeinclude"));
-    for (let at = resolve(cwd); ; at = dirname(at)) {
-      if (existsSync(join(at, ".git"))) {
-        files.add(join(at, ".worktreeinclude"));
-        break;
+    for (const common of repos)
+      if (basename(common) === ".git") files.add(join(dirname(common), ".worktreeinclude"));
+    const common = gitCommonDir(cwd);
+    if (common !== undefined && repos.includes(common))
+      for (let at = resolve(cwd); ; at = dirname(at)) {
+        if (existsSync(join(at, ".git"))) {
+          files.add(join(at, ".worktreeinclude"));
+          break;
+        }
+        if (dirname(at) === at) break;
       }
-      if (dirname(at) === at) break;
-    }
     return [...files];
   } catch {
     return [];

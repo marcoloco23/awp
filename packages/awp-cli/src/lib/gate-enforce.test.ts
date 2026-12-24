@@ -1210,6 +1210,12 @@ describe("the .worktreeinclude of an installed project", () => {
     call("git clean --dry-run -fdX"),
     call("git stash"),
     call("git stash pop"),
+    call("git stash show -a"),
+    call("git stash list -a"),
+    call("git stash list --all"),
+    call("git log --all"),
+    call("git branch -a"),
+    call("git clean -n -x"),
     call(`python3 -c "print(open('.worktreeinclude').read())"`),
     call("git restore src/a.ts"),
     call("rm -rf node_modules dist"),
@@ -1231,6 +1237,48 @@ describe("the .worktreeinclude of an installed project", () => {
     }
     for (const c of ordinary())
       expect((await decide(c)).via, JSON.stringify(c.input)).toBe("not-enforced");
+  });
+
+  it("refuses to change or remove it from any directory, and leaves other repositories alone", async () => {
+    await enforcePush();
+    await writeFile(include(), ".claude/settings.local.json\n");
+    await writeFile(
+      join(fleet, "gate", "user-repos"),
+      `${await realpath(join(project, ".git"))}\n`
+    );
+    const other = join(base, "other");
+    await mkdir(join(other, ".git"), { recursive: true });
+    await writeFile(join(other, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const from = (command: string, cwd = other): GateCall => call(command, { cwd });
+    for (const attempt of [
+      from(`rm ${include()}`),
+      from(`python3 -c "import os; os.remove('${include()}')"`),
+      from(`git -C ${project} clean -fdx`),
+      from(`git -C ${project} stash -a`),
+      from(`cd ${project} && git clean -fdx`),
+      from(`git --git-dir=${project}/.git --work-tree=${project} clean -fdx`),
+      from(`git --git-dir ${project}/.git --work-tree ${project} clean -fdx`),
+      from(`git --git-dir=${project}/.git stash --all`, project),
+      from(`git -C ${project} checkout -- .worktreeinclude`),
+      from(`cd ${project} && python3 -c "open('.worktreeinclude','w')"`),
+      from(`rm ${include()}`, base),
+    ]) {
+      const d = await decide(attempt);
+      expect(d, `${attempt.cwd}: ${JSON.stringify(attempt.input)}`).toMatchObject({
+        action: "deny",
+        via: "tamper",
+      });
+    }
+    for (const c of [
+      from("git clean -fdx"),
+      from("git stash -a"),
+      from(`python3 -c "open('.worktreeinclude','w')"`),
+      from("rm .worktreeinclude"),
+      from(`git -C ${other} clean -fdx`),
+      from(`cd ${other} && git clean -fdX`),
+      from(`git -C ${project} stash list --all`),
+    ])
+      expect((await decide(c)).via, `${c.cwd}: ${JSON.stringify(c.input)}`).toBe("not-enforced");
   });
 
   it("leaves it alone in a repository that has no installed project", async () => {
