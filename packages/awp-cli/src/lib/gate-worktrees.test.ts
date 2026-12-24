@@ -1,7 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   callKey,
@@ -396,6 +397,57 @@ describe("one tool call, several hook processes", () => {
     const file = join(base, "not-a-dir");
     await writeFile(file, "");
     expect(callRecorded(file, key, "tally", started)).toBe(false);
+  });
+
+  it("breaks a lock it cannot read once it is old, and gives up at once on a directory, noting it once", async () => {
+    const fleet = await gateDir();
+    const key = callKey(input()) as string;
+    const lock = join(fleet, "gate", "calls.lock");
+    const started = Date.now() - 1;
+    for (const content of ["garbage", "", "null", "{}"]) {
+      await writeFile(lock, content);
+      const old = new Date(Date.now() - 10_000);
+      await utimes(lock, old, old);
+      const k = `${key.slice(0, 30)}${content.length}x`;
+      tallyCall(fleet, "Read", k, started);
+      // Counted under the lock: the list holds it
+      expect(callRecorded(fleet, k, "tally", started), content).toBe(true);
+    }
+    // Fresh and unreadable: not broken yet; the call is counted after the short wait
+    await writeFile(lock, "garbage");
+    const before = Date.now();
+    tallyCall(fleet, "Read", key, started);
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(callRecorded(fleet, key, "tally", started)).toBe(false);
+    await rm(lock);
+    // A directory: no wait at all, and one line in the log
+    await mkdir(lock);
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) tallyCall(fleet, "Read", key, started);
+    expect(performance.now() - t0).toBeLessThan(200);
+    const log = await readFile(join(fleet, "gate", "hook.log"), "utf-8");
+    expect(log.match(/calls\.lock is a directory/g)).toHaveLength(1);
+  });
+
+  it("writes a process's end line when it exits, also when it is ended with SIGTERM", async () => {
+    const fleet = await gateDir();
+    const dist = join(dirname(fileURLToPath(import.meta.url)), "../../dist/lib/gate-fast.js");
+    const key = callKey(input()) as string;
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(dist)}); m.tallyCall(${JSON.stringify(fleet)}, "Read", ${JSON.stringify(key)}); console.log("counted"); setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] }
+    );
+    await new Promise<void>((resolve) => child.stdout?.once("data", () => resolve()));
+    child.kill("SIGTERM");
+    await new Promise((resolve) => child.on("close", resolve));
+    const lines = (await readFile(join(fleet, "gate", "calls.log"), "utf-8")).split("\n");
+    expect(lines[0]).toMatch(new RegExp(`^${key} tally \\d+ ${child.pid}$`));
+    expect(lines[1]).toMatch(new RegExp(`^end ${child.pid} \\d+$`));
   });
 
   it("cuts the list back after its size, reading a bounded part, and keeps the recent calls", async () => {

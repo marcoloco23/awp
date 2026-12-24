@@ -409,7 +409,10 @@ export function repoIdentity(dir: string): string {
  * The calls whose records are written. A session whose worktree has the
  * gate's entry may also run its parent session's hook, and Claude Code starts
  * the matching hooks of a call in parallel: each hook process decides the call
- * itself, and this list keeps its records from being written twice. One line
+ * itself, and this list keeps two of its records, the tally line of a call in
+ * no class and the shadow observation, from being written twice. No answer is
+ * ever read from it, and it holds back no other event: a line that is planted
+ * or lost can only drop such a duplicate or let one through. One line
  * per record, `<call key> <what> <written at> <pid>`, and one when the process
  * that wrote it exits, `end <pid> <exited at>` (times in milliseconds since the
  * epoch). A record counts as written for a hook process that started before
@@ -469,7 +472,15 @@ export function callKey(input: unknown): string | undefined {
     .slice(0, 32);
 }
 
-/** Run `fn` holding the list's lock; undefined when the lock is not had within `CALL_LOCK_WAIT_MS` */
+let lockDirNoted = false;
+
+/**
+ * Run `fn` holding the list's lock; undefined when the lock is not had within
+ * `CALL_LOCK_WAIT_MS`. A lock whose holder has exited, that is older than
+ * `CALL_LOCK_STALE_MS` or as far in the future, or that cannot be read and is
+ * that old, is broken. A directory in its place is left alone: the lock is
+ * then not had at all, and `gate/hook.log` says so once per process.
+ */
 function withCallLock<T>(fleet: string, fn: () => T): { value: T } | undefined {
   const lock = callLockPath(fleet);
   const mine = `${lock}.${process.pid}`;
@@ -488,19 +499,33 @@ function withCallLock<T>(fleet: string, fn: () => T): { value: T } | undefined {
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
       }
+      let stale = false;
       try {
-        const age = Date.now() - statSync(lock).mtimeMs;
-        const { pid } = JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown };
-        if (
-          Math.abs(age) > CALL_LOCK_STALE_MS ||
-          typeof pid !== "number" ||
-          (pid !== process.pid && !alive(pid))
-        ) {
+        const st = statSync(lock);
+        if (st.isDirectory()) {
+          if (!lockDirNoted) {
+            lockDirNoted = true;
+            logGateLine(
+              fleet,
+              "calls",
+              "gate/calls.lock is a directory; duplicates are not looked for"
+            );
+          }
+          return undefined;
+        }
+        stale = Math.abs(Date.now() - st.mtimeMs) > CALL_LOCK_STALE_MS;
+        let pid: unknown;
+        try {
+          pid = (JSON.parse(readFileSync(lock, "utf-8")) as { pid?: unknown } | null)?.pid;
+        } catch {
+          // Not a lock this process can read: broken once it is old enough
+        }
+        if (stale || (typeof pid === "number" && pid !== process.pid && !alive(pid))) {
           unlinkSync(lock);
           continue;
         }
       } catch {
-        // Released meanwhile, or not a lock this process can read
+        // Released meanwhile
       }
       if (Date.now() >= until) return undefined;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
@@ -556,17 +581,24 @@ function inLedger(fleet: string, key: string, what: string, startedAt: number): 
 }
 
 let endNoted = false;
-/** Write this process's end line when it exits, once it has written a record */
+/**
+ * Write this process's end line when it exits, once it has written a record:
+ * under the list's lock like every other line, so that a cut does not lose it,
+ * and also when the process is ended with SIGTERM.
+ */
 function noteEnd(fleet: string): void {
   if (endNoted) return;
   endNoted = true;
   process.on("exit", () => {
+    const line = `end ${process.pid} ${Date.now()}\n`;
     try {
-      appendFileSync(callLedgerPath(fleet), `end ${process.pid} ${Date.now()}\n`);
+      if (withCallLock(fleet, () => appendFileSync(callLedgerPath(fleet), line)) === undefined)
+        appendFileSync(callLedgerPath(fleet), line);
     } catch {
       // Then the record holds for CALL_SPAN_MS
     }
   });
+  process.once("SIGTERM", () => process.exit(143));
 }
 
 /**

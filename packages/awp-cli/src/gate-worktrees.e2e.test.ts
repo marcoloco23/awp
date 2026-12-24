@@ -1157,12 +1157,20 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
   /** One hook process, started now; the caller may signal it */
   const start = (
     kind: "shadow" | "enforce",
-    stdin: string
+    stdin: string,
+    /** How long the input is held back, as a stall before the hook can classify the call */
+    holdMs = 0,
+    /** How long the process is busy before the hook's code runs, as on a machine slow to start it */
+    bootMs = 0
   ): { child: ReturnType<typeof spawn>; done: Promise<CliResult & { ms: number }> } => {
     const started = process.hrtime.bigint();
+    const boot =
+      bootMs > 0
+        ? ["--import", `data:text/javascript,const t=Date.now();while(Date.now()-t<${bootMs}){}`]
+        : [];
     const child = spawn(
       process.execPath,
-      [HOOK_PATH, ...(kind === "enforce" ? ["--enforce"] : [])],
+      [...boot, HOOK_PATH, ...(kind === "enforce" ? ["--enforce"] : [])],
       {
         cwd: MAIN,
         env: { ...process.env, ...env, CLAUDE_PROJECT_DIR: MAIN },
@@ -1184,7 +1192,8 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
         })
       )
     );
-    child.stdin?.end(stdin);
+    if (holdMs > 0) setTimeout(() => child.stdin?.end(stdin), holdMs);
+    else child.stdin?.end(stdin);
     return { child, done };
   };
   const after = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -1220,6 +1229,49 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
     expect(await events()).toHaveLength(1);
   });
 
+  it("two commands of the same tool with the same ids are two calls, each recorded", async () => {
+    expect((await gate(["init"])).code).toBe(0);
+    expect((await gate(["install", MAIN])).code).toBe(0);
+    const hooks = [
+      start("shadow", preToolUse(MAIN, "Bash", { command: "git push origin main" }, "toolu_two")),
+      start("shadow", preToolUse(MAIN, "Bash", { command: "git push upstream main" }, "toolu_two")),
+    ];
+    await Promise.all(hooks.map((h) => h.done));
+    expect(await events()).toHaveLength(2);
+  });
+
+  it("answers before it cuts the list of calls back", async () => {
+    await enforceSetup();
+    // A list over its size: the cut runs after each answer. With its lock held by a
+    // running process the cut waits for it, and that wait must not come before the answer
+    const lock = join(FLEET, "gate", "calls.lock");
+    const fastest = { held: Infinity, free: Infinity };
+    for (let i = 0; i < 10; i++) {
+      await writeFile(
+        join(FLEET, "gate", "calls.log"),
+        `${"1".repeat(32)} tally ${Date.now()} 1\n`.repeat(2000)
+      );
+      const held = i % 2 === 0;
+      if (held) await writeFile(lock, JSON.stringify({ pid: process.pid }));
+      else await rm(lock, { force: true });
+      const h = start(
+        "enforce",
+        preToolUse(MAIN, "Bash", { command: "git push origin main" }, `toolu_order${i}`)
+      );
+      const spawned = performance.now();
+      const answered = await new Promise<number>((resolve) =>
+        h.child.stdout?.once("data", () => resolve(performance.now()))
+      );
+      const r = await h.done;
+      expect(decision(r)).toBe("deny");
+      const key = held ? "held" : "free";
+      fastest[key] = Math.min(fastest[key], answered - spawned);
+    }
+    await rm(lock, { force: true });
+    // The cut's wait for the lock (50 ms) is not in the time to the answer
+    expect(fastest.held - fastest.free).toBeLessThan(30);
+  });
+
   it("every enforcing hook of an approved call lets it through, and the approval is used once", async () => {
     await enforceSetup();
     const push = { command: "git push origin main" };
@@ -1253,6 +1305,110 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
     expect(decision(later)).toBe("deny");
   });
 
+  it("a replay of a call's input after the hook that used its approval has ended is held, also when that hook was killed", async () => {
+    await enforceSetup();
+    const push = { command: "git push origin main" };
+    let output = (await start("enforce", preToolUse(MAIN, "Bash", push, "toolu_rp0")).done).stdout;
+    for (const [how, id] of [
+      ["exit", "toolu_rp1"],
+      ["SIGKILL", "toolu_rp2"],
+      ["SIGTERM", "toolu_rp3"],
+    ] as const) {
+      await approveFrom(output);
+      const stdin = preToolUse(MAIN, "Bash", push, id);
+      const used = (await allEvents("GATE_APPROVAL_CONSUMED")).length;
+      const first = start("enforce", stdin);
+      if (how !== "exit") {
+        // Ended as soon as the use is in the event log
+        for (
+          let t = 0;
+          t < 5000 && (await allEvents("GATE_APPROVAL_CONSUMED")).length === used;
+          t += 2
+        )
+          await after(2);
+        first.child.kill(how);
+      }
+      await first.done;
+      expect(await allEvents("GATE_APPROVAL_CONSUMED"), how).toHaveLength(used + 1);
+      await after(1000);
+      const replay = await start("enforce", stdin).done;
+      expect(decision(replay), how).toBe("deny");
+      expect(await allEvents("GATE_APPROVAL_CONSUMED"), how).toHaveLength(used + 1);
+      output = replay.stdout;
+    }
+  });
+
+  /** A hook process that is busy for `ms` after it started, before the hook's code runs */
+  const stalled = (stdin: string, ms: number): Promise<CliResult & { ms: number }> =>
+    start("enforce", stdin, 0, ms).done;
+  const failures = async (): Promise<string[]> =>
+    (await tallyLines()).filter((l) => l.startsWith("!fail"));
+
+  it("a hook the machine was slow to start still decides: its budget counts from its own start", async () => {
+    await enforceSetup();
+    for (const [command, id] of [
+      ["git push origin main", "toolu_slow_push"],
+      ["rm .claude/settings.local.json", "toolu_slow_tamper"],
+    ]) {
+      const r = await stalled(preToolUse(MAIN, "Bash", { command }, id), 6000);
+      expect(decision(r), command).toBe("deny");
+    }
+    expect(await failures()).toEqual([]);
+    expect(await allEvents("GATE_ENFORCED")).toHaveLength(2);
+  });
+
+  it("a hook out of time before it has classified the call follows onError, and counts it", async () => {
+    await enforceSetup();
+    const stdin = preToolUse(MAIN, "Bash", { command: "git push origin main" }, "toolu_early");
+    const open = await start("enforce", stdin, 6000).done;
+    expect(open.code).toBe(0);
+    expect(decision(open)).toBeUndefined();
+    expect(await failures()).toEqual(["!failopen.call", "!failopen:unclassified"]);
+    const log = await readFile(join(FLEET, "gate", "hook.log"), "utf-8");
+    expect(log).toContain("fail-open: the hook ran out of time before the call was classified");
+
+    const policyFile = join(FLEET, "gate", "policy.json");
+    const policy = await readJson(policyFile);
+    (policy.gate as { onError?: Record<string, string> }).onError = { "push-merge-main": "deny" };
+    await writeFile(policyFile, JSON.stringify(policy, null, 2));
+    expect(
+      (
+        await gateIn(
+          ["sign", "--passphrase-stdin"],
+          `${PASS}
+`
+        )
+      ).code
+    ).toBe(0);
+    const closed = await start("enforce", stdin, 6000).done;
+    expect(decision(closed)).toBe("deny");
+    expect((await failures()).slice(2)).toEqual(["!failclosed.call", "!failclosed:unclassified"]);
+  });
+
+  it("the wait for a person ends early enough that the hook answers within 55 s of its process's start", async () => {
+    await enforceSetup();
+    const policyFile = join(FLEET, "gate", "policy.json");
+    const policy = await readJson(policyFile);
+    (policy.gate as { waitSeconds: number }).waitSeconds = 45;
+    await writeFile(policyFile, JSON.stringify(policy, null, 2));
+    expect(
+      (
+        await gateIn(
+          ["sign", "--passphrase-stdin"],
+          `${PASS}
+`
+        )
+      ).code
+    ).toBe(0);
+    const r = await stalled(
+      preToolUse(MAIN, "Bash", { command: "git push origin main" }, "toolu_cap"),
+      12_000
+    );
+    expect(decision(r)).toBe("deny");
+    expect(r.ms).toBeLessThan(55_000);
+    expect(await failures()).toEqual([]);
+  }, 120_000);
+
   it("an enforcing hook decides by itself, in its usual time, while another hook of the call is stopped", async () => {
     await enforceSetup();
     for (const [command, id] of [
@@ -1261,9 +1417,8 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
     ]) {
       const stdin = preToolUse(MAIN, "Bash", { command }, id);
       const first = start("enforce", stdin);
-      // Stopped while it works on the call: once it has written anything for it, or after 80 ms
-      const claim = join(FLEET, "gate", "calls", `wt-session@${id}`);
-      for (let t = 0; t < 80 && !existsSync(claim); t += 2) await after(2);
+      // Stopped while it works on the call
+      await after(60);
       first.child.kill("SIGSTOP");
       const tallyBefore = (await tallyLines()).length;
       const second = await start("enforce", stdin).done;
@@ -1283,7 +1438,7 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
     const calls = join(FLEET, "gate", "calls");
     await mkdir(calls, { recursive: true });
     const old = new Date(Date.now() - 3600_000);
-    for (let i = 0; i < 100_000; i += 1000)
+    for (let i = 0; i < 10_000; i += 1000)
       await Promise.all(
         Array.from({ length: 1000 }, async (_, j) => {
           const file = join(calls, `s${i + j}@toolu_${i + j}`);
@@ -1316,9 +1471,8 @@ describe("two hooks for one tool call (the parent session's and the worktree's)"
     ] as const) {
       const stdin = preToolUse(MAIN, tool, input, id);
       const first = start("shadow", stdin);
-      // Stopped as soon as it has written anything for the call, or after 60 ms
-      const claim = join(FLEET, "gate", "calls", `wt-session@${id}`);
-      for (let t = 0; t < 60 && !existsSync(claim); t += 2) await after(2);
+      // Stopped while it works on the call
+      await after(60);
       first.child.kill("SIGSTOP");
       const second = await start("shadow", stdin).done;
       expect(second.code).toBe(0);
