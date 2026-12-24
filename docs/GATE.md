@@ -58,7 +58,7 @@ Not covered, and how it shows:
 
 - A worktree made by a tool that neither runs a checkout through git (so no `post-checkout`) nor reads `.worktreeinclude`: `git worktree add --no-checkout`, `git worktree add` with `-c core.hooksPath=…`, other editors' and agents' worktree commands, and Claude Code with a `WorktreeCreate` hook, which its documentation says replaces the git logic, `.worktreeinclude` included. No entry; `status` lists it as `NO GATE HOOK`.
 - A repository with a tracked or read-only `.worktreeinclude` that does not name the settings file, until a person adds the line the install printed; a bare repository; a `.worktreeinclude` that is a link; a checkout root the install cannot write to.
-- Removing ignored files as a whole, by a person or by a tool outside a gated session: `git clean -fdx`, `git clean -fdX` and `git stash -a` take `.claude/settings.local.json` and `.worktreeinclude` away with the rest. `status` then shows `NO GATE HOOK` for the checkout and `New worktrees (Claude Code): NOT COVERED (… is missing)` with the command; inside a session of an installed project they are refused (see [Self-protection](#self-protection)).
+- Removing ignored files as a whole, by a person or by a tool outside a gated session: `git clean -fdx`, `git clean -fdX` and `git stash -a` take `.claude/settings.local.json` and `.worktreeinclude` away with the rest. `status` then shows `NO GATE HOOK` for the checkout and `New worktrees (Claude Code): NOT COVERED (… is missing)` with the command; inside a gated session they are refused when they run in a repository with an installed project (see [Self-protection](#self-protection)).
 - A session that runs inside a worktree and creates a further worktree from there: which `.worktreeinclude` Claude Code reads then (the main checkout's or the worktree's) was not measured.
 - A session started in a worktree whose settings file was removed or emptied afterwards, and a session started with `claude` in a worktree that has no entry: nothing runs the hook. `status` lists the worktree.
 - A session in a worktree that was created before the install and that `git worktree list` does not show (a worktree of another clone).
@@ -66,43 +66,72 @@ Not covered, and how it shows:
 
 ### One call, two hooks
 
-Claude Code's hooks page says "If you define the same handler in more than one settings file, it runs once" and "When an event fires, its matching hooks run in parallel". Whether a parent session's settings and its subagent's worktree settings count as two settings files of one session was not measured (see (c) above). The two handlers also differ when the two installs are of different kinds. So the gate does not rely on it. A call can reach two or more hook processes at once, and the gate is built so that this can only ever cause a duplicate record. It can never change a decision, make a hook wait for another process, or move work in front of the answer:
+Claude Code's hooks page says "If you define the same handler in more than one settings file, it runs once" and "When an event fires, its matching hooks run in parallel". Whether a parent session's settings and its subagent's worktree settings count as two settings files of one session was not measured (see (c) above). The two handlers also differ when the two installs are of different kinds. So the gate does not rely on it. A call can reach two or more hook processes at once. The gate is built so that this can at most cause a duplicate record or a missing duplicate record. It never changes an answer, makes a hook wait for another process, or puts work in front of the answer.
 
-- **Every enforcing hook decides the call itself**, exactly as on main, within its own budget. That budget is counted from the start of its process: 5 s, plus `waitSeconds` (at most 45 s) while it waits for a person, so 50 s at most, inside the entry's 60 s timeout. A hook that runs out of time answers by the class's `onError` and is counted (`!failopen`, `!failclosed`), as on main. No hook waits for another hook's answer or takes one over.
-- **What names a call** is a SHA-256 over the raw `session_id`, `tool_use_id` (Claude Code's id of the tool call, `toolu_…`), `tool_name`, `tool_input` and `cwd` of the hook input. Ids are not cleaned first, so `a/b`, `a@b` and `a b` stay apart. A different call that reuses the ids is a different key, decided and recorded on its own.
-- **Records are written once** per call key. `gate/calls.log` in the fleet workspace has one line per record (`<key> <what> <written at> <pid>`), and one line when the writing process exits (`end <pid> <exited at>`). A record counts as written for a hook process that started before its writer exited. Without an end line (a writer that was killed), it counts until 60 s after it was written; a record stamped further ahead than that (a clock that jumped) counts for nobody.
-  - The tally line of a call in no class is looked up and written under a lock (`gate/calls.lock`, held for one read and two appends). Without the lock within 50 ms, the hook counts the call anyway.
-  - Observations and the events of a decision are looked up and appended under the workspace store lock that the append already takes.
-  - The duplicates that remain all go the safe way: a writer killed between its record and its line in the list leaves the call to be recorded again; a hook that cannot read the list records.
-- **An approval is used once**, inside the decision and under its lock. The hook process that uses it notes `consumed:<approval>` for the call key. Another hook process of the same call that finds it answers "pass" too, without using anything. Another call, or the same ids with another input, does not match. Requests were already reused per call and session.
+- **Every enforcing hook decides the call itself**, within its own budget:
+  - The budget is 5 s from the start of the hook's code, plus `waitSeconds` (at most 45 s) while it waits for a person. A machine that is slow to start the process does not eat into it.
+  - No enforcing hook answers later than 55 s after its process started, inside the entry's 60 s timeout. The wait for a person is cut short to keep to that.
+  - A hook that runs out of time on a call it has classified answers by the classes' `onError`, as on main.
+  - A hook that runs out of time before it has classified the call (its input came late, say) cannot know the call's classes. It answers by the fleet policy's `onError`, read from disk: it stops the call when any class other than `gate-tamper` is set to `deny`, and lets it pass otherwise. It is counted as `!failopen:unclassified` or `!failclosed:unclassified` and written to `gate/hook.log`.
+  - No hook waits for another hook's answer or takes one over.
+- **What names a call** is a SHA-256 over the raw `session_id`, `tool_use_id` (Claude Code's id of the tool call, `toolu_…`), `tool_name`, `tool_input` and `cwd` of the hook input.
+  - Ids are not cleaned first, so `a/b`, `a@b` and `a b` stay apart.
+  - A different call that reuses the ids is a different key, decided and recorded on its own. Two commands of the same tool with the same ids are two calls.
+- **An approval is used once.** The hook process that uses it does so inside the decision, under the store lock. It stores the call key on the approval record (`consumedCall`, beside `consumedBy` and `consumedAt`) and in the `GATE_APPROVAL_CONSUMED` event (`callKey`).
+- **Another hook process of the same call** passes on that used approval only when all of the following hold. It reads them under the store lock, after the denial check, which runs first and wins:
+  - the record's `consumedCall` is this call's key;
+  - `consumedBy` is this session's actor and not one of the gate's own closings (`system:gate:*`);
+  - `consumedAt` falls between this process's start and now;
+  - the signed grant, current or retired, verifies for this approval, digest and session;
+  - the event log says the grant was spent by exactly that use (a `GATE_APPROVAL_CONSUMED` of this actor, approval and call key, at `consumedAt`).
+
+  Anything else is decided as on main: a revoked, expired, pending, edited or other call's approval gives main's answer.
+- **The replay window is a process's own lifetime.** A hook process that starts after the use cannot pass on it, at any delay. This holds when the first hook exited normally, was killed with SIGKILL or ended with SIGTERM. Only a clock that steps back between the use and the later process's start could open that window again, and only for the identical call input.
+- **Events that change state are never held back.** Every hook process writes what it did: a request, a use, an ignored decision, an expiry, a fail-open or a fail-closed.
+  - The one decision event left out is a second `GATE_ENFORCED`, and only when the event log already holds one for the same call key and decision, stamped after this process started.
+  - A hook that waited for a person and then decides again writes the second decision's events, as on main.
+- **The tally line and the shadow observation** of a call are written once, using `gate/calls.log` in the fleet workspace. It has one line per such record (`<key> <what> <written at> <pid>`), and one line when the writing process exits (`end <pid> <exited at>`, also on SIGTERM).
+  - A record counts as written for a hook process that started before its writer exited. Without an end line (a writer that was killed), it counts until 60 s after it was written. A record stamped further ahead than that (a clock that jumped) counts for nobody.
+  - The tally line is looked up and written under a lock (`gate/calls.lock`, held for one read and two appends). Without the lock within 50 ms, the hook counts the call anyway.
+  - A lock left behind is broken when its holder has exited, or when it is more than 5 s old, also when it cannot be read. A directory in its place is left alone. Hooks then look for no duplicates, and `gate/hook.log` says so once per process.
+- **`gate/calls.log` never decides an answer.** No answer is read from it, and it holds back no event but those two records.
+  - A lost line, or a writer that missed the lock or was stalled holding it, lets a duplicate through.
+  - A line planted there for a call's key keeps that call's tally line or observation out of the log. That takes knowing the call's ids, input and directory, and writing in the fleet workspace, which `gate-tamper` protects.
 - **Housekeeping comes after the answer.** The list is cut back once it passes 64 KiB, after the hook has answered: to the records of the last two minutes among its newest 32 KiB, so a pass reads a bounded part. Before an answer the list is read only when it is under 256 KiB, and no directory is listed.
 
 What this guarantees for two or more hook processes of one call that overlap in time:
 
-- one decision outcome per call key;
-- at most one use of an approval;
+- each process gives main's answer for the store state it reads, except a process that overlaps the use of an approval by this very call, which passes too;
+- at most one use of an approval and one request per call and session;
 - one tally line or one set of observation events;
-- one set of decision events per decision (`GATE_ENFORCED`, request, use). A hook that waited for a person and then decides again writes the second decision's events, as on main.
+- one `GATE_ENFORCED` per decision.
 
-The duplicate that remains is a hook that starts after the hook that recorded the call has exited. It records again. For an enforcing hook it also decides again: the same pending request is reused, but an approval the first hook already used is not found again. Measured on a development machine, with the second hook started a fixed time after the first, 15 runs each:
+The duplicates that remain:
 
-- For a call in no class, which the shadow hook handles in about 85 ms from spawn, the second hook counted it again 0 times in 15 at 0–30 ms apart, 5 at 40 ms, 14 at 60 ms, and always from 80 ms.
-- For a blocked push, an enforcing hook ran about 250 ms. A second `GATE_ENFORCED` came 0 times in 10 at 150 ms apart, 4 at 250 ms, and 10 at 400 ms. The two decisions were the same every time.
+- A hook that starts after the hook that recorded the call has exited records again. For an enforcing hook it also decides again: the same pending request is reused, but an approval the first hook already used does not let it pass. Claude Code starts the hooks of a call together, so they overlap unless the machine delays one process by about a whole hook run. Identical calls made one after the other are counted the same way: the test fixtures of this repository reuse ids, Claude Code does not.
+- A `GATE_ENFORCED` written before the second process started.
+- A tally line or observation whose lock was missed or whose line was lost.
 
-Claude Code starts the hooks of a call together, so they overlap unless the machine delays one process by about a whole hook run. That is also how identical calls made one after the other are counted, as before: the test fixtures of this repository reuse ids; Claude Code does not.
+Measured on a development machine, with the second hook started a fixed time after the first, 15 runs each, for a call in no class (which the shadow hook handles in about 85 ms from spawn): the second hook counted it again 0 times in 15 at 0–30 ms apart, 5 at 40 ms, 14 at 60 ms, and always from 80 ms.
 
 A hook input without `tool_use_id`, and a fleet workspace that cannot be written, are handled as before: such a call is counted by every hook.
 
-Cost per call, measured on a development machine under load:
+Cost per call, measured on a development machine under load (24.12.2026):
 
-- In the process (1,000 runs each), the lookup and append under the list's lock take a median of 0.65 ms for a tally line (95th percentile 0.93 ms), with an empty list and with one of 58 KiB alike. A lookup alone takes 0.58 ms, and the key 0.001 ms.
-- For the whole hook, 30 runs each, alternating with main, the median was:
-  - a call in no class: 86.0 ms against 84.9 ms;
-  - a recorded shadow push: 175 against 192 ms;
-  - an allowed enforced push: 132 against 120 ms;
-  - a blocked one: 283 against 295 ms.
+- In the process, 1,000 runs each:
+  - the lookup and append of a tally line under the list's lock take a median of 0.65 ms (95th percentile 0.93 ms);
+  - looking for an earlier `GATE_ENFORCED` of the call in the last 256 KiB of a 780 KiB event log takes 0.12 ms (0.28 ms);
+  - the key takes 0.001 ms.
+- For the whole hook, 30 runs each, alternating with main, the medians were (95th percentiles in brackets):
 
-  These differences are within the noise of that machine.
+  | Call | This version | main |
+  | --- | --- | --- |
+  | A call in no class | 82.5 ms (129) | 75.5 ms (143) |
+  | A recorded shadow push | 164 ms (246) | 158 ms (206) |
+  | An allowed enforced push | 97.7 ms (141) | 94.2 ms (146) |
+  | A blocked one | 238 ms (302) | 235 ms (335) |
+
+  That is 3–7 ms slower at the median. The steps above account for about 1 ms of it; where the rest goes was not measured. A review on the same machine measured 3–10 ms.
 
 ### A user-level hook (opt-in)
 
@@ -358,7 +387,7 @@ No fail-open under `onError` is silent. Each is counted without needing a lock (
 
 Not covered by `onError`:
 
-- When the hook runs out of time on a call it had already found it must stop (the policy does not match its signature, say), the call is stopped; when it runs out of time on an enforced call it could still have decided, `onError` of the classes decides. Both are counted and written to `gate/hook.log`.
+- When the hook runs out of time on a call it had already found it must stop (the policy does not match its signature, say), the call is stopped. When it runs out of time on an enforced call it could still have decided, `onError` of the classes decides. When it runs out of time before it has classified the call, it cannot know the classes: the fleet policy's `onError` decides, and it stops the call when any class other than `gate-tamper` is `deny`. All three are counted (the last as `unclassified`) and written to `gate/hook.log`.
 - Always stopped, whatever `onError` says: a policy that is missing, damaged, does not match its signature or is older than the newest signed one, and a trusted key that is gone or was swapped, once a key exists or the event log has pinned one (see [Modes](#modes)); and a call that cannot be checked while anything is enforced (see [What happens to a call](#what-happens-to-a-call)).
 - A cut-off last line of the event log: it is set aside and the gate goes on, as in shadow mode.
 
@@ -368,15 +397,15 @@ Paths on which an enforced call runs and the gate records nothing, because the g
 - A fleet workspace that cannot be written at all (a read-only or full disk) while `onError` is `allow`: the call passes and neither the counter nor the log can take the note.
 - A session without the enforcing hook: another project, settings in which the hook entry was removed, a worktree that has no entry (see [Worktrees](#worktrees)), `claude --bare`.
 
-The hook prints nothing but the decision, always exits 0, and gives its answer within 5 s plus `waitSeconds`.
+The hook prints nothing but the decision and always exits 0. It gives its answer within 5 s of the start of its code, plus `waitSeconds`, and never later than 55 s after its process started.
 
 ### Self-protection
 
 While anything is enforced, the class `gate-tamper` is too. It denies, from inside a session:
 
 - `awp gate approve`, `deny`, `revoke`, `mode <class> <mode>`, `install`, `uninstall`, `init`, `key init|rotate` and `sign`, under any program name and path, behind `npx`, `node <path>`, `sudo`, `env`, `bash -c`, `eval`, `xargs` and similar, and spelled inside inline code;
-- writing, moving, linking, changing the mode of, or editing anything in the fleet workspace or the built CLI, any `.claude/settings*.json` in any project and in the home directory, managed settings, the system trust file, a project's `.awp/gate.json`, and, in a repository with an installed project (`gate/user-repos`), the `.worktreeinclude` of its main checkout and of the checkout the call runs in, and deleting any of them except the built CLI: through redirections, `tee`, `sed -i`, `cp`, `mv`, `rm`, `ln`, `chmod`, editors, `git checkout`/`restore`/`rm`/`mv`/`clean`/`stash push` on those paths, `dd`, `curl -o`, inline `python`/`node`/`ruby` code that names the path (for `.worktreeinclude`, its name is enough) and writes or starts something, and the `Write`, `Edit`, `MultiEdit` and `NotebookEdit` tools and MCP tools that write files or run commands. Paths are resolved through `..` and symlinks; removing a parent directory (`rm -rf ~/.awp`, `mv .claude x`) and patterns (`rm ~/.aw*`) count;
-- in a repository with an installed project: `git clean` with `-x` or `-X` (a dry run with `-n` is let through) and `git stash -a`/`--all`, which remove every ignored file, the settings file and `.worktreeinclude` among them. `git clean -fd`, `git stash` and `git stash -u` leave ignored files alone and pass;
+- writing, moving, linking, changing the mode of, or editing anything in the fleet workspace or the built CLI, any `.claude/settings*.json` in any project and in the home directory, managed settings, the system trust file, a project's `.awp/gate.json`, and the `.worktreeinclude` of the main checkout of every repository with an installed project (`gate/user-repos`) wherever the call runs, and of the checkout the call runs in when that repository has one, and deleting any of them except the built CLI: through redirections, `tee`, `sed -i`, `cp`, `mv`, `rm`, `ln`, `chmod`, editors, `git checkout`/`restore`/`rm`/`mv`/`clean`/`stash push` on those paths, `dd`, `curl -o`, inline `python`/`node`/`ruby` code that names the path (for `.worktreeinclude`, its name is enough where the code runs in such a repository) and writes or starts something, and the `Write`, `Edit`, `MultiEdit` and `NotebookEdit` tools and MCP tools that write files or run commands. Paths are resolved through `..` and symlinks; removing a parent directory (`rm -rf ~/.awp`, `mv .claude x`) and patterns (`rm ~/.aw*`) count;
+- in a repository with an installed project: `git clean` with `-x` or `-X` (a dry run with `-n` is let through) and `git stash`, `git stash push` or `git stash save` with `-a`/`--all`, which remove every ignored file, the settings file and `.worktreeinclude` among them. Where git runs is taken from `-C`, `--work-tree`, `--git-dir` and a leading `cd`; a directory that cannot be known (`cd $X`) counts as such a repository when any project is installed. `git clean -fd`, `git stash`, `git stash -u`, and commands that only read (`git stash list --all`, `git stash show -a`, `git log --all`, `git branch -a`, `git clean -n -x`) pass;
 - running any command but a reader from inside those directories;
 - starting `claude` with `AWP_FLEET_DIR`, `AWP_MACHINE_ID_FILE` or an `AWP_GATE_*` variable set on the same command line: that session would run under another gate, or none;
 - starting `claude` with `--bare` or `disableAllHooks`.
@@ -440,8 +469,8 @@ The gate governs a program that runs as you, with your rights. It cannot take th
 | Remove the hook from `.claude/settings.local.json` | **Works, if it gets past `gate-tamper`.** Running sessions pick up the changed settings. The same holds for the copy in each worktree: `gate-tamper` refuses writes to any `.claude/settings*.json`, a worktree's included. `awp gate status` lists a worktree without the entry. |
 | Remove a whole worktree (`git worktree remove`, `rm -rf` of its directory) | Not refused. Nothing runs there any more; `status` drops it or lists it as `directory missing`. |
 | Create a fresh worktree to get a directory without the hook | Not refused. The session that made it keeps the hooks of the settings it started with when its shell `cd`s there (from Claude Code's documentation, not tested here), and a subagent in a worktree Claude Code created was measured to run its parent's hook; project modes apply there (see [Worktrees](#worktrees)). A worktree made with `git worktree add` gets the entry from the gate's `post-checkout` hook, and one Claude Code makes gets it through `.worktreeinclude`; with `git worktree add --no-checkout`, `-c core.hooksPath=…` or another tool it does not, and a session started there with `claude` runs without the hook. `status` lists such a worktree as `NO GATE HOOK`; nothing stops it. |
-| Edit or delete `.worktreeinclude`, remove ignored files, or a `.gitignore` line that un-ignores the settings file | In a repository with an installed project, `gate-tamper` refuses editing, moving or deleting the `.worktreeinclude` of the main checkout or of the call's own checkout, by tools, shell commands and inline code that names it. The same goes for `git clean -x`/`-X` and `git stash -a`/`--all`, which remove the settings file and `.worktreeinclude` with every other ignored file. Reading it passes, and so do `git checkout -- .`, `git stash`/`-u` and `git clean -fd`/`-n` at the root. Outside such repositories nothing is protected. Not refused: a `.gitignore` negation (`!.claude/settings.local.json`), and `git rm --cached .worktreeinclude`, which changes no file. Either way `status` says `New worktrees (Claude Code): NOT COVERED` with the reason, and worktrees Claude Code creates from then on have no entry of their own. A subagent there is still gated by its parent's hook. |
-| Make its tool calls reach the gate twice, or get a second decision for a call | Each hook process of a call decides it on its own, so a second process changes no decision and waits for nothing. Overlapping processes write one record and use an approval once (see [One call, two hooks](#one-call-two-hooks)). `gate/calls.log` is in the fleet workspace, which `gate-tamper` protects. A line planted there through a route it misses can do two things. It can make the gate skip recording an overlapping hook process of that exact call. With a planted `consumed:` line for an approval this session's identical call already used, it can make an overlapping hook process of the same call answer "pass": **works, if it gets past `gate-tamper`**, like every write to the fleet workspace. It cannot make another call pass. |
+| Edit or delete `.worktreeinclude`, remove ignored files, or a `.gitignore` line that un-ignores the settings file | `gate-tamper` refuses editing, moving or deleting the `.worktreeinclude` of the main checkout of every repository with an installed project, from any directory (paths compared after resolving links), and that of the call's own checkout in such a repository. This covers tools, shell commands, `git -C`/`--work-tree`, and inline code that names it (by its whole path anywhere, by its name alone inside such a repository). The same goes for `git clean -x`/`-X` and `git stash [push\|save] -a`/`--all` run in such a repository, which remove the settings file and `.worktreeinclude` with every other ignored file. Reading it passes, and so do `git checkout -- .`, `git stash`/`-u`, `git clean -fd`/`-n` and the reading stash commands. In repositories without an installed project nothing is protected. Not refused: a `.gitignore` negation (`!.claude/settings.local.json`), `git rm --cached .worktreeinclude`, which changes no file, and inline code that builds the path from parts. Either way `status` says `New worktrees (Claude Code): NOT COVERED` with the reason, and worktrees Claude Code creates from then on have no entry of their own. A subagent there is still gated by its parent's hook. |
+| Make its tool calls reach the gate twice, or get a second decision for a call | Each hook process of a call decides it on its own and waits for nothing. A second process gives main's answer, except that it passes on an approval this very call used while it was running, which it checks in the store and the event log (see [One call, two hooks](#one-call-two-hooks)). A replay of the call's input started after that use is decided as a new use and does not pass on it. `gate/calls.log` never affects an answer. A line planted there (it is in the fleet workspace, which `gate-tamper` protects) can only keep one call's tally line or shadow observation out of the log, and a lost line lets a duplicate through. Edits to the store or the event log that make an approval look used by this call are edits to the fleet workspace too, and the signed grant and the hash-chained log must agree with them. |
 | Delete, empty or overwrite the gate's `post-checkout` hook or `awp-gate-worktree`, or set `core.hooksPath` | Not refused: the git directory is not protected. Deleted: `status` says `New worktrees: NOT COVERED` with the reason (`… is missing`, `no gate entry in …`). Emptied or overwritten: `status` compares both files with what the install would write and says `New worktrees: MODIFIED`; an overwritten script runs whatever it now holds at the next `git worktree add`, and status cannot tell what that does. `core.hooksPath` set: `NOT COVERED (core.hooksPath …)`. Running the install again writes both files anew (a `post-checkout` that is no longer the gate's is left alone). |
 | Delete the built CLI, or break `node` on the `PATH` | **Works, and deleting the CLI is not even refused** (a rebuild does it): the hook cannot start and Claude Code runs the call, unless the hook was installed with `--strict`. |
 | Make the gate fail (hold the lock, damage `approvals.json`, remove `.awp/workspace.json`, leave a commit record that cannot be finished) | A fail-open by default, counted and shown; a stop with `onError: deny`. |
