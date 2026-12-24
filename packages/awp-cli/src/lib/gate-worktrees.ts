@@ -8,8 +8,19 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative } from "node:path";
 
 /** One entry of `git worktree list` */
 export interface GitWorktree {
@@ -289,4 +300,249 @@ export function worktreeHookState(layout: RepoLayout): {
       ...base,
     };
   return { covered: modified === undefined, ...(modified ? { reason: modified } : {}), ...base };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// .worktreeinclude for the worktrees Claude Code creates
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The file in the main checkout's root that lists the git-ignored files Claude
+ * Code copies into each worktree it creates (`--worktree`, subagent worktrees).
+ * Claude Code creates those without a checkout, so git's `post-checkout` does
+ * not run for them.
+ */
+export const WORKTREE_INCLUDE = ".worktreeinclude";
+/** The comment above the gate's line, when the file was there before */
+export const INCLUDE_NOTE =
+  "# awp-gate: Claude Code copies the gate's hook entry into the worktrees it creates; awp gate uninstall removes this line and the next";
+/** The comment above the gate's line, when the file held nothing else */
+export const INCLUDE_NOTE_CREATED =
+  "# awp-gate: created by awp gate install so that Claude Code copies the gate's hook entry into the worktrees it creates; awp gate uninstall removes this line and the next, and the file once nothing else is in it";
+
+/** The project's settings file, relative to the top of the checkout, with `/` (a backslash separates only on Windows) */
+export const includePath = (layout: RepoLayout): string =>
+  layout.rel === ""
+    ? ".claude/settings.local.json"
+    : `${process.platform === "win32" ? layout.rel.split("\\").join("/") : layout.rel}/.claude/settings.local.json`;
+
+/** The settings path as a `.gitignore` pattern; undefined for a path no pattern can name */
+export function includePattern(layout: RepoLayout): string | undefined {
+  const path = includePath(layout);
+  if (/[\r\n]/.test(path)) return undefined;
+  return path.replace(/[\\*?[]/g, "\\$&").replace(/^[#!]/, "\\$&");
+}
+
+/** The main checkout, where Claude Code reads `.worktreeinclude`; undefined for a bare repository */
+export function includeFile(layout: RepoLayout): string | undefined {
+  const main = layout.worktrees[0];
+  return main.bare ? undefined : join(main.path, WORKTREE_INCLUDE);
+}
+
+/** The line end of a text: CRLF when it has one, else LF */
+const lineEnd = (text: string): string => (text.includes("\r\n") ? "\r\n" : "\n");
+
+/** The text split into lines, each with its own line end ("" for a last line without one) */
+function linesOf(text: string): { line: string; end: string }[] {
+  const out: { line: string; end: string }[] = [];
+  for (const m of text.matchAll(/([^\n]*?)(\r?\n|$)/g)) {
+    if (m[0] === "" && m.index === text.length) break;
+    out.push({ line: m[1], end: m[2] });
+  }
+  return out;
+}
+
+/**
+ * The text with the gate's two lines appended: its note and `pattern`. The
+ * file's line end is kept, and so is a missing line end at its end: the
+ * gate's line then has none either, so that removing it gives the text back.
+ * `undefined` is a file that does not exist yet.
+ */
+export function addIncludeLines(text: string | undefined, pattern: string): string {
+  if (text === undefined) return `${INCLUDE_NOTE_CREATED}\n${pattern}\n`;
+  if (text === "") return `${INCLUDE_NOTE}\n${pattern}\n`;
+  const eol = lineEnd(text);
+  // Only the gate's lines so far, one of them in a file it created: this file is the gate's too
+  const ours = gateIncludeBlocks(text);
+  const note =
+    ours.length > 0 && ours.some((b) => b.created) && ours.length * 2 === linesOf(text).length
+      ? INCLUDE_NOTE_CREATED
+      : INCLUDE_NOTE;
+  const ended = text.endsWith("\n");
+  return `${text}${ended ? "" : eol}${note}${eol}${pattern}${ended ? eol : ""}`;
+}
+
+/** The gate's blocks in a `.worktreeinclude`: the note line, the pattern after it, and which note */
+function gateIncludeBlocks(text: string): { index: number; pattern: string; created: boolean }[] {
+  const lines = linesOf(text);
+  const blocks: { index: number; pattern: string; created: boolean }[] = [];
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const created = lines[i].line === INCLUDE_NOTE_CREATED;
+    if (created || lines[i].line === INCLUDE_NOTE)
+      blocks.push({ index: i, pattern: lines[i + 1].line, created });
+  }
+  return blocks;
+}
+
+/**
+ * The text without the gate's two lines for `pattern`. `removed` is false when
+ * they are not there; `text` is undefined when the file is to be deleted: the
+ * gate created it and nothing else is left in it.
+ */
+export function removeIncludeLines(
+  text: string,
+  pattern: string
+): { removed: boolean; text: string | undefined } {
+  const block = gateIncludeBlocks(text).find((b) => b.pattern === pattern);
+  if (!block) return { removed: false, text };
+  const lines = linesOf(text);
+  const last = lines[block.index + 1];
+  // The gate's line was the last one and had no line end: the line before it gave its up
+  if (last.end === "" && block.index > 0) lines[block.index - 1].end = "";
+  lines.splice(block.index, 2);
+  const rest = lines.map((l) => l.line + l.end).join("");
+  return { removed: true, text: rest === "" && block.created ? undefined : rest };
+}
+
+/**
+ * Whether the patterns of a `.worktreeinclude` text name `path` (relative to
+ * the checkout's top), as git reads `.gitignore` patterns: asked of git in an
+ * empty repository of its own, so that no other ignore file counts.
+ * Undefined when git cannot say.
+ */
+export function includeCovers(text: string, path: string): boolean | undefined {
+  let dir: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "awp-gate-include-"));
+    if (git(dir, ["init", "-q"]) === undefined) return undefined;
+    writeFileSync(join(dir, ".gitignore"), text);
+    const r = spawnSync(
+      "git",
+      ["-C", dir, "-c", "core.excludesFile=", "check-ignore", "-q", "--no-index", "--", path],
+      { stdio: "ignore", timeout: 15_000 }
+    );
+    return r.status === 0 ? true : r.status === 1 ? false : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Whether this process may write a file that is there */
+export function writable(file: string): boolean {
+  try {
+    accessSync(file, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A settings file of a worktree of the repository that git ignores through
+ * `pattern` in `info/exclude` and nothing else: it shows in `git status` once
+ * that line is gone. Undefined when there is none, or git cannot tell.
+ */
+export function settingsHeldByExclude(layout: RepoLayout, pattern: string): string | undefined {
+  for (const wt of layout.worktrees) {
+    if (wt.bare || !existsSync(wt.path)) continue;
+    const listed = spawnSync(
+      "git",
+      [
+        "-C",
+        wt.path,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+        ":(glob)**/.claude/settings.local.json",
+      ],
+      { encoding: "utf-8", timeout: 15_000 }
+    );
+    if (listed.status !== 0) continue;
+    for (const rel of listed.stdout.split("\0").filter(Boolean)) {
+      const why = spawnSync("git", ["-C", wt.path, "check-ignore", "-v", "-z", "--stdin"], {
+        input: `${rel}\0`,
+        encoding: "utf-8",
+        timeout: 15_000,
+      });
+      // `<source> NUL <line number> NUL <pattern> NUL <path> NUL`
+      const [source, , matched] = why.stdout?.split("\0") ?? [];
+      if (why.status === 0 && matched === pattern && /info[/\\]exclude$/.test(source))
+        return join(wt.path, rel);
+    }
+  }
+  return undefined;
+}
+
+/** Whether git tracks `path` in the checkout `dir`; undefined when git cannot say */
+export function gitTracks(dir: string, path: string): boolean | undefined {
+  const r = spawnSync("git", ["-C", dir, "ls-files", "--error-unmatch", "--", path], {
+    stdio: "ignore",
+    timeout: 15_000,
+  });
+  return r.status === 0 ? true : r.status === 1 ? false : undefined;
+}
+
+/** Whether the worktrees Claude Code creates get the project's settings file */
+export interface IncludeState {
+  covered: boolean;
+  /** `<main checkout>/.worktreeinclude`; undefined for a bare repository */
+  file?: string;
+  /** The line the file needs */
+  line?: string;
+  /** The file is tracked: the gate does not change it, a person adds the line */
+  tracked?: boolean;
+  /** The file is read-only: the gate does not change it, a person adds the line */
+  readOnly?: boolean;
+  /** Git does not ignore the settings file: a person has to ignore it, then install again */
+  notIgnored?: boolean;
+  /** Why not */
+  reason?: string;
+}
+
+/**
+ * Whether `.worktreeinclude` of the main checkout lists the project's settings
+ * file, and git ignores that file there (Claude Code copies only ignored files).
+ */
+export function worktreeIncludeState(layout: RepoLayout): IncludeState {
+  const file = includeFile(layout);
+  if (file === undefined)
+    return {
+      covered: false,
+      reason: "a bare repository has no main checkout to hold a .worktreeinclude",
+    };
+  const line = includePattern(layout);
+  if (line === undefined)
+    return { covered: false, file, reason: "the project's path cannot be written as a pattern" };
+  const main = dirname(file);
+  const tracked = gitTracks(main, WORKTREE_INCLUDE) === true ? { tracked: true } : {};
+  const text = lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readText(file) : undefined;
+  if (text === undefined || includeCovers(text, includePath(layout)) !== true)
+    return {
+      covered: false,
+      file,
+      line,
+      ...tracked,
+      ...(text !== undefined && !writable(file) ? { readOnly: true } : {}),
+      reason:
+        text === undefined
+          ? occupied(file)
+            ? `${file} is not a file the gate can read`
+            : `${file} is missing`
+          : `${file} does not list ${line}`,
+    };
+  if (gitIgnores(main, includePath(layout)) !== true)
+    return {
+      covered: false,
+      file,
+      line,
+      ...tracked,
+      notIgnored: true,
+      reason: `git does not ignore ${includePath(layout)}, and Claude Code copies only ignored files`,
+    };
+  return { covered: true, file, line, ...tracked };
 }

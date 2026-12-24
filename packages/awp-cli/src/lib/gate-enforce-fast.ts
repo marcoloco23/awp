@@ -48,6 +48,8 @@ import {
   gatePaths,
   gitCommonDir,
   gitInfo,
+  inInstalledRepo,
+  installedIncludeFiles,
   logGateLine,
   lowerHost,
   repoIdentity,
@@ -431,6 +433,9 @@ function tamperContext(
       ...(options.cliDir ? [{ path: options.cliDir, label: "cli" }] : []),
     ],
     files: [projectGateFile(call.cwd), ...(project ? [project] : [])],
+    // What gives the worktrees Claude Code creates the hook entry
+    leafFiles: installedIncludeFiles(fleet, call.cwd),
+    installedRepo: (dir: string): boolean => inInstalledRepo(fleet, dir),
     trustFile,
     realpath: (path: string): string => {
       // The nearest existing parent with links resolved, plus the rest

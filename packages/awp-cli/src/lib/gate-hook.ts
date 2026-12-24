@@ -12,10 +12,11 @@ import {
   type GateClassification,
   type GateToolCall,
 } from "@agent-workspace/utils/gate";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MANIFEST_PATH } from "@agent-workspace/core";
 import {
+  callKey,
   cleanName,
   enforcingUserHookTakes,
   fleetDir,
@@ -24,8 +25,11 @@ import {
   isFleetWorkspace,
   logGateError,
   logGateLine,
+  processStart,
   releaseOwnLocksSync,
   tally,
+  tallyCall,
+  trimCallLedger,
   userScopeAllows,
   TALLY_DROPPED,
   TALLY_LOST,
@@ -100,7 +104,8 @@ function capInput(toolInput: unknown): unknown {
  */
 export async function handleGateHookInput(
   raw: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  parsed?: unknown
 ): Promise<void> {
   const fleet = fleetDir(env);
   try {
@@ -109,7 +114,7 @@ export async function handleGateHookInput(
 
     let input: PreToolUseInput;
     try {
-      input = JSON.parse(raw) as PreToolUseInput;
+      input = (parsed ?? JSON.parse(raw)) as PreToolUseInput;
     } catch {
       // The parser's message quotes the input: log a fixed text
       logGateError(fleet, "input", "hook input is not JSON");
@@ -123,6 +128,8 @@ export async function handleGateHookInput(
 
     const cwd = text(input.cwd) ?? process.cwd();
     const git = gitInfo(cwd);
+    /** Another hook process of the same call records it only once */
+    const key = callKey(input);
     const call: GateToolCall = {
       harness: "claude-code",
       tool,
@@ -134,7 +141,7 @@ export async function handleGateHookInput(
 
     if (all.length === 0) {
       // Not risky: counted per tool and day, never recorded individually
-      const firstOfDay = tally(fleet, tool.replace(/^!+/, "_"));
+      const firstOfDay = tallyCall(fleet, tool.replace(/^!+/, "_"), key);
       const budget = Math.min(GATE_FOLD_BUDGET_MS, remaining() - GATE_RESERVE_MS);
       if (firstOfDay && budget > 0) {
         const { foldTally } = await import("./gate.js");
@@ -164,6 +171,7 @@ export async function handleGateHookInput(
       {
         lockTimeoutMs: Math.max(1, Math.min(GATE_LOCK_BUDGET_MS, remaining() - GATE_RESERVE_MS)),
         moreParts,
+        ...(key !== undefined ? { callKey: key } : {}),
         onAppended: () => (pending = undefined),
         onRepair: (savedTo) => {
           tally(fleet, TALLY_REPAIRED);
@@ -220,6 +228,32 @@ async function readStdin(): Promise<string | undefined> {
 
 /** After this long, plus the configured wait for a decision, the enforcing hook answers with what it has */
 export const GATE_ENFORCE_TIMEOUT_MS = 5000;
+/**
+ * No enforcing hook answers later than this after its process started, however
+ * long the machine took to start it: Claude Code waits 60 s for the entry
+ */
+export const GATE_ENFORCE_HARD_CAP_MS = 55_000;
+
+/**
+ * What a call the hook has not classified yet gets when the time runs out: it
+ * may be in any class, so the fleet policy's `onError` decides, read as it is
+ * on disk. Stopped when it sets `deny` for any class but `gate-tamper` (whose
+ * default does not count here), else let through.
+ */
+function unclassifiedClosed(fleet: string): boolean {
+  try {
+    const onError = (
+      JSON.parse(readFileSync(gatePaths(fleet).policy, "utf-8")) as {
+        gate?: { onError?: Record<string, unknown> };
+      }
+    ).gate?.onError;
+    return Object.entries(onError ?? {}).some(
+      ([cls, value]) => cls !== "gate-tamper" && value === "deny"
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** The decision as Claude Code reads it from a `PreToolUse` hook's stdout; nothing for a call that passes */
 export function claudeCodeOutput(decision: {
@@ -253,27 +287,49 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
   process.stdout.write = (() => true) as typeof process.stdout.write;
   process.stderr.write = (() => true) as typeof process.stderr.write;
   const fleet = fleetDir();
+  /** Housekeeping runs only once the answer is given */
+  const exit = (): never => {
+    trimCallLedger(fleet);
+    process.exit(0);
+  };
   const answer = (output: string): never => {
-    if (output === "") process.exit(0);
+    if (output === "") return exit();
     // Exit only when the decision is written: a pipe takes it asynchronously
-    print(output, () => process.exit(0));
+    print(output, exit);
     return undefined as never;
   };
   /** Set once the call is known to be enforced: what to answer when the time runs out */
-  let onTimeout: { closed: boolean; classes: string[]; counted?: boolean } | undefined;
+  let onTimeout:
+    | { closed: boolean; classes: string[]; counted?: boolean; early?: boolean }
+    | undefined;
   let budgetMs = GATE_ENFORCE_TIMEOUT_MS;
+  // The decision's budget counts from here; the hard cap from the process's start
   const begun = Date.now();
-  const giveUp = (): void => {
+  const sinceStart = (): number => Date.now() - processStart();
+  /** Milliseconds left: the budget, within the hard cap */
+  const left = (): number =>
+    Math.min(budgetMs - (Date.now() - begun), GATE_ENFORCE_HARD_CAP_MS - sinceStart());
+  /** Set once the call is known to be in no enforced class: then a timeout ends the hook silently */
+  let notEnforced = false;
+  const giveUp = (why = "the hook ran out of time"): void => {
     releaseOwnLocksSync(fleet);
     drop();
-    if (!onTimeout) process.exit(0);
+    if (!onTimeout && notEnforced) process.exit(0);
+    // Before the call was classified: it may be in any class
+    onTimeout ??= { closed: unclassifiedClosed(fleet), classes: ["unclassified"], early: true };
     // A call the gate had already refused to decide is counted where that was found
     if (!onTimeout.counted && onTimeout.classes.length > 0) {
       const prefix = onTimeout.closed ? "!failclosed" : "!failopen";
       tally(fleet, `${prefix}.call`);
       for (const cls of onTimeout.classes) tally(fleet, `${prefix}:${cls}`);
     }
-    logGateLine(fleet, onTimeout.closed ? "fail-closed" : "fail-open", "the hook ran out of time");
+    logGateLine(
+      fleet,
+      onTimeout.closed ? "fail-closed" : "fail-open",
+      onTimeout.early
+        ? `${why} before the call was classified; onError of the fleet policy decided`
+        : why
+    );
     answer(
       onTimeout.closed
         ? claudeCodeOutput({
@@ -285,11 +341,11 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
     );
   };
   const timer = setInterval(() => {
-    if (Date.now() - begun >= budgetMs) giveUp();
+    if (left() <= 0) giveUp();
   }, 50);
   timer.unref();
-  process.on("uncaughtException", giveUp);
-  process.on("unhandledRejection", giveUp);
+  process.on("uncaughtException", () => giveUp("the hook failed"));
+  process.on("unhandledRejection", () => giveUp("the hook failed"));
   try {
     const raw = await readStdin();
     if (entry.userScope && !inUserScope(fleet, raw, true)) process.exit(0);
@@ -312,7 +368,8 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
       summary: string,
       from: { session_id?: unknown; cwd?: unknown; tool_name?: unknown; tool_use_id?: unknown },
       /** The input when it can still be observed in part, as the shadow hook does */
-      observable?: string
+      observable?: string,
+      key?: string
     ): Promise<never> => {
       const call = fast.cleanCall({
         harness: "claude-code",
@@ -328,8 +385,9 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
         unchecked: { cause, summary },
       });
       if (triage.kind === "shadow") {
+        notEnforced = true;
         if (observable !== undefined) await handleGateHookInput(observable);
-        process.exit(0);
+        exit();
       }
       onTimeout = { closed: true, classes: [fast.UNCHECKED_CLASS] };
       const enforce = await import("./gate-enforce.js");
@@ -338,7 +396,8 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
           await enforce.decideGateCall(fleet, call, {
             cliDir,
             triage,
-            remaining: () => budgetMs - (Date.now() - begun),
+            remaining: left,
+            ...(key !== undefined ? { callKey: key } : {}),
           })
         )
       );
@@ -364,13 +423,16 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
       !tool
     )
       process.exit(0);
+    /** What names the call, so that two hooks of it record it once */
+    const key = callKey(input);
     const command = (input.tool_input as { command?: unknown } | null)?.command;
     if (typeof command === "string" && command.length > GATE_COMMAND_MAX)
       return await unchecked(
         "too-large",
         `${cleanName(tool, TOOL_NAME_MAX)} command of ${command.length} characters, ${GATE_COMMAND_MAX} are read`,
         input,
-        raw
+        raw,
+        key
       );
     // The first look loads neither the store nor the policy engine: a call in
     // no enforced class costs what it costs the shadow hook
@@ -392,14 +454,16 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
     if (triage.kind !== "enforced") fast.notifyFromTrustedPolicy(fleet);
     else if (triage.anchor !== undefined) fast.notifyIfDue(fleet, triage.settings);
     if (triage.kind === "shadow") {
-      await handleGateHookInput(raw);
-      process.exit(0);
+      notEnforced = true;
+      await handleGateHookInput(raw, process.env, input);
+      exit();
     }
     const enforce = await import("./gate-enforce.js");
     const options = {
       cliDir,
       triage,
-      remaining: () => budgetMs - (Date.now() - begun),
+      ...(key !== undefined ? { callKey: key } : {}),
+      remaining: left,
       onEnforced: (
         parts: { class: string; mode: string }[],
         closed: boolean,
@@ -419,9 +483,14 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
       settings &&
       settings.waitSeconds > 0
     ) {
-      // A quick answer lets the call through without a retry
-      budgetMs += settings.waitSeconds * 1000;
-      if (await fast.waitForDecision(fleet, decision.approvalId, settings.waitSeconds * 1000))
+      // A quick answer lets the call through without a retry. The wait ends
+      // early enough that a second decision still fits under the hard cap
+      const waitMs = Math.min(
+        settings.waitSeconds * 1000,
+        GATE_ENFORCE_HARD_CAP_MS - GATE_ENFORCE_TIMEOUT_MS - sinceStart()
+      );
+      budgetMs += Math.max(0, waitMs);
+      if (waitMs > 0 && (await fast.waitForDecision(fleet, decision.approvalId, waitMs)))
         decision = await enforce.decideGateCall(fleet, call, {
           ...options,
           triage: fast.triageGateCall(fleet, call, { cliDir, fleetRequired: true }),
@@ -430,7 +499,7 @@ export async function gateEnforceMain(entry: { userScope?: boolean } = {}): Prom
     answer(claudeCodeOutput(decision));
   } catch (err) {
     logGateError(fleet, "enforce", err);
-    giveUp();
+    giveUp("the hook failed");
   }
   return new Promise<never>(() => undefined);
 }
@@ -499,7 +568,15 @@ export async function gateHookMain(options: { userScope?: boolean } = {}): Promi
     if (!options.userScope && enforcingUserHookTakes(fleetDir(), callDir(input), process.env))
       process.exit(0);
     // A call with more input than is read (a file of tens of megabytes) is neither counted nor recorded
-    if (input !== undefined) await handleGateHookInput(input);
+    if (input === undefined) process.exit(0);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input);
+    } catch {
+      // Logged by the handler
+    }
+    await handleGateHookInput(input, process.env, parsed);
+    trimCallLedger(fleetDir());
   } catch {
     // Fail open
   }

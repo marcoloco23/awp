@@ -540,6 +540,8 @@ export interface ApprovalRecord {
   consumedBy?: string;
   /** ISO 8601 timestamp of the single authorized execution */
   consumedAt?: string;
+  /** What names that execution, when the consumer states it (e.g. the gate's call key) */
+  consumedCall?: string;
 }
 
 /**
@@ -581,6 +583,8 @@ export class ApprovalAlreadyDecidedError extends Error {
 export interface ApprovalConsumption {
   consumedBy: string;
   consumedAt?: string;
+  /** What names the execution that uses the approval up; stored with the record */
+  consumedCall?: string;
 }
 
 // ============================================================================

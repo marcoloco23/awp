@@ -570,6 +570,27 @@ function runSocietyStoreContractSuite(
         ).toBeNull();
         expect(await h.store.approvals.list({ status: "approved" })).toHaveLength(0);
         expect(await h.store.approvals.list({ status: "consumed" })).toHaveLength(1);
+        // What names the use is kept when the consumer gives it, and absent when it does not
+        expect(await h.store.approvals.get("appr-1")).not.toHaveProperty("consumedCall");
+        await h.store.approvals.create({ ...approval, id: "appr-3" });
+        await h.store.approvals.decide("appr-3", {
+          status: "approved",
+          decisionBy: "did:awp:human-owner",
+        });
+        const named = await h.store.approvals.consume("appr-3", {
+          consumedBy: "did:awp:agent-a",
+          consumedCall: "call-1",
+        });
+        expect(named).toMatchObject({ status: "consumed", consumedCall: "call-1" });
+        expect(await h.store.approvals.get("appr-3")).toEqual(named);
+        expect(
+          await h.store.approvals.consume("appr-3", {
+            consumedBy: "did:awp:agent-a",
+            consumedCall: "call-2",
+          })
+        ).toBeNull();
+        expect((await h.store.approvals.get("appr-3"))?.consumedCall).toBe("call-1");
+        expect(await h.store.approvals.list({ status: "consumed" })).toHaveLength(2);
 
         // Projects, tasks, swarms, societies, experiments
         const project: ProjectRecord = {

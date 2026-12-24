@@ -69,6 +69,18 @@ export interface TamperContext {
   roots: readonly ProtectedRoot[];
   /** Protected files outside those trees: settings files a link points at */
   files?: readonly string[];
+  /**
+   * Protected files whose directory is not protected with them: a file at the
+   * root of a checkout (`.worktreeinclude`), whose directory ordinary work
+   * names all the time (`git checkout -- .`)
+   */
+  leafFiles?: readonly string[];
+  /**
+   * True when `dir` is in a repository with an installed project. There the
+   * name of a leaf file in inline code counts, and so does removing every
+   * ignored file (`git clean -x`, `git stash -a`), which takes them away.
+   */
+  installedRepo?: (dir: string) => boolean;
   /** The system trust file with the approver's public key, when there is one */
   trustFile?: string;
   /**
@@ -253,7 +265,10 @@ function gitRole(cmd: ShellCommand): {
   for (; at < words.length; at++) {
     const w = words[at];
     if (w === "-C" || w === "--git-dir" || w === "--work-tree" || w === "-c") {
-      if (w === "-C") dir = words[at + 1];
+      // `-C` and the working tree say where it runs. A repository named alone
+      // (`--git-dir`) does not: git then takes the current directory as its
+      // working tree (a `core.worktree` in that repository's config is not read)
+      if (w === "-C" || w === "--work-tree") dir = words[at + 1];
       at++;
     } else if (w.startsWith("--work-tree=")) dir = w.slice("--work-tree=".length);
     else if (!w.startsWith("-")) break;
@@ -276,6 +291,26 @@ function gitRole(cmd: ShellCommand): {
   if (sub === "clean" && rest.some((w) => w === "--dry-run" || /^-[A-Za-z]*n/.test(w)))
     return { role: "read", sub, dir };
   return { role: "paths", sub, dir };
+}
+
+/**
+ * True for `git clean` with `-x` or `-X` (not a dry run) and `git stash`,
+ * `git stash push` or `git stash save` with `-a` or `--all`: they take ignored
+ * files away, whatever their names. `git stash list --all` and the like read.
+ */
+function removesIgnored(cmd: ShellCommand, sub: string | undefined): boolean {
+  const words = cmd.argv.slice(cmd.argv.indexOf(sub ?? "") + 1);
+  if (sub === "clean")
+    return (
+      words.some((w) => /^-[A-Za-z]*[xX]/.test(w)) &&
+      !words.some((w) => w === "--dry-run" || /^-[A-Za-z]*n/.test(w))
+    );
+  if (sub === "stash") {
+    const action = words.find((w) => !w.startsWith("-"));
+    if (action !== undefined && action !== "push" && action !== "save") return false;
+    return words.some((w) => w === "--all" || /^-[A-Za-z]*a/.test(w));
+  }
+  return false;
 }
 
 /** Programs whose text arguments are messages for people, not code that runs here */
@@ -361,6 +396,7 @@ interface Named {
 class Checker {
   private readonly roots: ProtectedRoot[];
   private readonly files: string[];
+  private readonly leafFiles: string[];
   private readonly markers: { re: RegExp; label: string }[];
   private readonly flags: string;
   private readonly trust: string[];
@@ -382,6 +418,11 @@ class Checker {
     }
     this.files = [
       ...new Set((ctx.files ?? []).flatMap((f) => [normalize("/", f), real(normalize("/", f))])),
+    ];
+    this.leafFiles = [
+      ...new Set(
+        (ctx.leafFiles ?? []).flatMap((f) => [normalize("/", f), real(normalize("/", f))])
+      ),
     ];
     this.trust = ctx.trustFile
       ? [...new Set([normalize("/", ctx.trustFile), real(normalize("/", ctx.trustFile))])]
@@ -451,7 +492,7 @@ class Checker {
       if (
         SETTINGS_FILE.test(candidate) ||
         MANAGED_SETTINGS.test(candidate) ||
-        this.files.some((f) => this.same(f, candidate))
+        [...this.files, ...this.leafFiles].some((f) => this.same(f, candidate))
       ) {
         return {
           kind: "claude-settings",
@@ -513,6 +554,9 @@ class Checker {
         if (pattern.test(file) || pattern.test(file.slice(0, file.lastIndexOf("/"))))
           return { kind: "claude-settings", target: "settings", path };
       }
+      for (const file of this.leafFiles) {
+        if (pattern.test(file)) return { kind: "claude-settings", target: "settings", path };
+      }
       // `.claude/settings*.json`, `.claude/*`, `.cl*`: the pattern can produce a settings file
       for (let up = 0, at = dir; up < 3; up++, at = at.slice(0, at.lastIndexOf("/"))) {
         for (const sample of [".claude/settings.json", ".claude/settings.local.json", ".claude"]) {
@@ -526,9 +570,33 @@ class Checker {
     return this.exact(path) ?? (parents ? this.above(path) : null);
   }
 
-  /** Text that names a protected place without being a path that can be resolved */
-  text(text: string): Named | null {
+  /**
+   * True when `dir` is in a repository with an installed project; a directory
+   * that is not known (`cd $X`) counts as one when any project is installed
+   */
+  installedAt(dir: string | undefined): boolean {
+    if (dir === undefined) return this.leafFiles.length > 0;
+    try {
+      return this.ctx.installedRepo?.(dir) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Text that names a protected place without being a path that can be
+   * resolved; `dir` is where it runs, the call's directory by default
+   */
+  text(text: string, dir: string | undefined = normalize("/", this.ctx.cwd)): Named | null {
     if (SETTINGS_TEXT.test(text)) return { kind: "claude-settings", target: "settings" };
+    const here = this.installedAt(dir);
+    for (const file of this.leafFiles) {
+      const name = file.slice(file.lastIndexOf("/") + 1);
+      // The whole path anywhere; the name alone in the repository of an installed project
+      const escaped = (here ? name : file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, this.flags).test(text))
+        return { kind: "claude-settings", target: `settings:${name}` };
+    }
     for (const marker of this.markers) {
       if (marker.re.test(text)) return { kind: "gate-file", target: marker.label };
     }
@@ -763,7 +831,7 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
 
     if (cmd.inline !== undefined) {
       // Code that only reads what it names is left alone
-      const named = INLINE_WRITES.test(cmd.inline) ? check.text(cmd.inline) : null;
+      const named = INLINE_WRITES.test(cmd.inline) ? check.text(cmd.inline, dir) : null;
       if (named) hit(named.kind, named.target, `${program} inline code`, `${program} inline code`);
       const sub = GATE_COMMAND_TEXT.exec(cmd.inline);
       if (sub) hit("gate-command", sub[1].split(/\W/)[0], `${program} inline code: gate`);
@@ -794,6 +862,14 @@ function classifyCommand(command: string, ctx: TamperContext): GateTamperHit[] {
         root.label,
         `${program} inside the ${root.label} directory`,
         `${program}${git?.sub ? ` ${git.sub}` : ""} in ${runsIn}`
+      );
+    // Removing the ignored files removes the gate's entry and .worktreeinclude with them
+    if (git && removesIgnored(cmd, git.sub) && check.installedAt(runsIn))
+      hit(
+        "claude-settings",
+        "settings:.worktreeinclude",
+        `git ${git.sub} removes ignored .worktreeinclude and .claude/settings.local.json`,
+        cmd.argv.join(" ")
       );
     // A git command that changes the tree as a whole names no file it writes
     if (git?.role === "tree") continue;

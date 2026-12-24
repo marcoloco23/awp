@@ -65,17 +65,32 @@ export interface ChainIndex {
   keyIds: string[];
   /** Highest version of a policy signature the log recorded */
   policyVersion: number;
-  /** Grants that are used up, taken back or run out, by id */
-  spent: Record<string, { how: SpentHow; at: string }>;
+  /**
+   * Grants that are used up, taken back or run out, by id: how and when, as the
+   * log says, and when the index first took that in (ms; outside the seal, it
+   * can only make the gate stricter)
+   */
+  spent: Record<string, { how: SpentHow; at: string; seen?: number }>;
   /** When the log was last read whole (ms), and how often the cache was used since */
   scannedAt: number;
   reads: number;
   /** SHA-256 over everything above */
   seal: string;
+  /**
+   * When a read last found the log cut back or changed (ms). Kept from read to
+   * read, and outside the seal: it can only make the gate stricter.
+   */
+  cutBackAt?: number;
   /** Not stored: true when this answer comes from reading the whole log just now */
   whole?: boolean;
   /** Not stored: set when the log no longer holds what the cache had read from it */
   cutBack?: string;
+  /**
+   * Not stored: the part of the log the stored index covered when this read
+   * began, and still fitted: its size, and where its last line starts, with
+   * that line's SHA-256. Unset when there was no such index.
+   */
+  anchor?: { size: number; lastStart: number; lastHash: string };
 }
 
 /**
@@ -157,7 +172,8 @@ function readCached(fleet: string): ChainIndex | undefined {
         entry === null ||
         typeof entry !== "object" ||
         typeof entry.at !== "string" ||
-        !["used", "revoked", "expired"].includes(entry.how)
+        !["used", "revoked", "expired"].includes(entry.how) ||
+        (entry.seen !== undefined && !count(entry.seen))
       )
         return undefined;
     const index: ChainIndex = {
@@ -171,6 +187,7 @@ function readCached(fleet: string): ChainIndex | undefined {
       scannedAt: p.scannedAt,
       reads: p.reads,
       seal: typeof p.seal === "string" ? p.seal : "",
+      ...(count(p.cutBackAt) ? { cutBackAt: p.cutBackAt } : {}),
     };
     return index.seal === chainSeal(index) ? index : undefined;
   } catch {
@@ -202,8 +219,8 @@ function take(index: ChainIndex, line: string): void {
   }
 }
 
-/** The lines of `buffer` that hold one of `needles`, in the order of the log */
-function matchingLines(buffer: Buffer, needles: readonly Buffer[]): string[] {
+/** Where the lines of `buffer` that hold one of `needles` start and end, in the order of the log */
+function matchingSpans(buffer: Buffer, needles: readonly Buffer[]): [number, number][] {
   const found: [number, number][] = [];
   for (const needle of needles) {
     let from = 0;
@@ -218,9 +235,12 @@ function matchingLines(buffer: Buffer, needles: readonly Buffer[]): string[] {
     }
   }
   found.sort((a, b) => a[0] - b[0]);
-  return found
-    .filter((line, i) => i === 0 || line[0] !== found[i - 1][0])
-    .map(([start, end]) => buffer.toString("utf-8", start, end));
+  return found.filter((line, i) => i === 0 || line[0] !== found[i - 1][0]);
+}
+
+/** The lines of `buffer` that hold one of `needles`, in the order of the log */
+function matchingLines(buffer: Buffer, needles: readonly Buffer[]): string[] {
+  return matchingSpans(buffer, needles).map(([start, end]) => buffer.toString("utf-8", start, end));
 }
 
 function readBytes(fd: number, from: number, to: number): Buffer {
@@ -254,7 +274,13 @@ function store(fleet: string, index: ChainIndex): void {
   try {
     const file = chainIndexFile(fleet);
     mkdirSync(dirname(file), { recursive: true });
-    const kept = { ...index, whole: undefined, cutBack: undefined, seal: chainSeal(index) };
+    const kept = {
+      ...index,
+      whole: undefined,
+      cutBack: undefined,
+      anchor: undefined,
+      seal: chainSeal(index),
+    };
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(kept) + "\n");
     renameSync(tmp, file);
@@ -326,20 +352,43 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
             cached.size > size
               ? `the event log is ${cached.size - size} bytes shorter than when the gate last read it`
               : "the event log no longer holds the line the gate last read at that place";
+        index.cutBackAt = fits ? cached.cutBackAt : now.getTime();
         for (const [id, entry] of Object.entries(cached.spent)) index.spent[id] ??= entry;
         index.policyVersion = Math.max(index.policyVersion, cached.policyVersion);
         const last = cached.keyIds[cached.keyIds.length - 1];
         if (last !== undefined && !index.keyIds.includes(last)) index.keyIds.push(last);
+      } else if (size > 0) {
+        // No index, or a damaged one, for a log with lines: nothing says what the log held before
+        index.cutBackAt = now.getTime();
       }
+    }
+    // When the index first took in each spending: kept for an entry the stored
+    // index already held as it is, now for one that is new or changed (0 when
+    // the stored index did not say)
+    for (const [id, entry] of Object.entries(index.spent)) {
+      if (entry.seen !== undefined) continue;
+      const old = cached?.spent[id];
+      index.spent[id] = {
+        ...entry,
+        seen:
+          old !== undefined && old.how === entry.how && old.at === entry.at
+            ? (old.seen ?? 0)
+            : now.getTime(),
+      };
     }
     for (const [id, entry] of Object.entries(index.spent)) {
       const at = Date.parse(entry.at);
       if (Number.isFinite(at) && now.getTime() - at > SPENT_KEEP_MS) delete index.spent[id];
     }
+    index.anchor =
+      cached !== undefined && fits
+        ? { size: cached.size, lastStart: cached.lastStart, lastHash: cached.lastHash }
+        : undefined;
     index.seal = chainSeal(index);
     if (
       cached === undefined ||
       !same(cached, index) ||
+      index.cutBack !== undefined ||
       index.reads !== cached.reads ||
       (due && size > CHAIN_LIMITS.wholeLogBytes)
     )
@@ -360,31 +409,203 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
   }
 }
 
+/** An event as a line of the log holds it */
+export interface LoggedEvent {
+  type: string;
+  actorDid?: unknown;
+  timestamp?: unknown;
+  payload: Record<string, unknown>;
+}
+
+const parseEvent = (line: string): LoggedEvent | undefined => {
+  try {
+    const event = JSON.parse(line) as Partial<LoggedEvent> | null;
+    if (event === null || typeof event !== "object" || typeof event.type !== "string") return;
+    const payload = event.payload;
+    if (payload === null || typeof payload !== "object") return;
+    return event as LoggedEvent;
+  } catch {
+    return undefined; // A damaged line
+  }
+};
+
+/** The first line of `buffer` that spends `grantId`: its span and its event */
+function firstSpending(
+  buffer: Buffer,
+  grantId: string
+): { start: number; end: number; event: LoggedEvent } | undefined {
+  for (const [start, end] of matchingSpans(buffer, [
+    Buffer.from(`"grantId":${JSON.stringify(grantId)}`),
+  ])) {
+    const event = parseEvent(buffer.toString("utf-8", start, end));
+    if (event !== undefined && event.type in SPENDING && event.payload.grantId === grantId)
+      return { start, end, event };
+  }
+  return undefined;
+}
+
+/** The event by which the whole log says a grant was spent, or undefined */
+export function grantSpending(fleet: string, grantId: string): LoggedEvent | undefined {
+  try {
+    return firstSpending(readFileSync(eventLog(fleet)), grantId)?.event;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fields of an event that its hash covers, as `computeEventHash` takes them */
+export interface HashedFields {
+  seq: number;
+  timestamp: string;
+  type: string;
+  actorDid: string;
+  payload: Record<string, unknown>;
+  prevHash: string;
+}
+
+/** Lines of the log, from the spending line on, that `anchoredSpending` checks at most */
+export const ANCHORED_LINES_MAX = 5000;
+
+/**
+ * The event by which the log says a grant was spent, held to the event log's
+ * hash chain and to the index as it stood when `index` was read (its `anchor`).
+ * `problem` says why the log cannot be relied on for it:
+ *
+ * - the read that gave `index` found the log cut back or changed, or one did
+ *   at or after `since` (`cutBackAt`), or the index was missing then;
+ * - the index took in the grant's spending, as it now stands, before `since`:
+ *   the use did not happen while the process that started at `since` ran;
+ * - the line is not inside the part of the log the stored index covered, or
+ *   that part no longer ends in the line the index hashed;
+ * - the line's hash, recomputed with `hash`, is not its `eventHash`, its
+ *   `prevHash` is not the line before it's `eventHash`, or a line between it
+ *   and the end of that part does not verify or link (at most
+ *   `ANCHORED_LINES_MAX` lines are checked; more is a problem too).
+ *
+ * A line rewritten in place breaks its hash; computed again, it breaks the
+ * link to the next line; with every hash after it computed again, the last
+ * line the index covers no longer has the hash the index holds for it.
+ */
+export function anchoredSpending(
+  fleet: string,
+  grantId: string,
+  index: ChainIndex,
+  hash: (fields: HashedFields) => string,
+  since: number
+): { event?: LoggedEvent; problem?: string } {
+  // Never the deciding check: the read that sets cutBack sets cutBackAt too. Kept for its message
+  if (index.cutBack !== undefined) return { problem: index.cutBack };
+  if (index.cutBackAt !== undefined && index.cutBackAt >= since)
+    return {
+      problem:
+        "the event log was found cut back or changed, or its index missing, while this process ran",
+    };
+  const seen = index.spent[grantId]?.seen;
+  if (seen === undefined || seen < since)
+    return { problem: "the index took in the grant's spending before this process started" };
+  const anchor = index.anchor;
+  if (anchor === undefined) return { problem: "the event log has no index to hold it to" };
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(eventLog(fleet));
+  } catch {
+    return { problem: "the event log cannot be read" };
+  }
+  if (
+    buffer.length < anchor.size ||
+    sha(buffer.subarray(anchor.lastStart, anchor.size)) !== anchor.lastHash
+  )
+    return { problem: "the event log no longer holds the line its index last read" };
+  const found = firstSpending(buffer, grantId);
+  if (found === undefined) return {};
+  if (found.end + 1 > anchor.size)
+    return { problem: "the line that spends the grant is not yet covered by the index" };
+  const line = (start: number, end: number): Partial<HashedFields & { eventHash: string }> => {
+    try {
+      return JSON.parse(buffer.toString("utf-8", start, end)) as HashedFields;
+    } catch {
+      return {};
+    }
+  };
+  const verifies = (e: Partial<HashedFields & { eventHash: string }>): boolean => {
+    try {
+      return typeof e.eventHash === "string" && hash(e as HashedFields) === e.eventHash;
+    } catch {
+      return false;
+    }
+  };
+  const before =
+    found.start === 0
+      ? { eventHash: "0".repeat(64) }
+      : line(buffer.lastIndexOf(0x0a, found.start - 2) + 1, found.start - 1);
+  let previous = before.eventHash;
+  let checked = 0;
+  for (let start = found.start; start < anchor.size; checked++) {
+    if (checked >= ANCHORED_LINES_MAX)
+      return { problem: `more than ${ANCHORED_LINES_MAX} lines to check after the spending line` };
+    const end = buffer.indexOf(0x0a, start);
+    const e = line(start, end);
+    if (!verifies(e) || e.prevHash !== previous)
+      return { problem: `the event log's line at byte ${start} does not verify in its chain` };
+    previous = e.eventHash;
+    start = end + 1;
+  }
+  return { event: found.event };
+}
+
 /**
  * How the whole log says a grant was spent, or undefined. For the moment a
  * grant is about to be honoured on an answer that came from the cache.
  */
 export function grantSpentInLog(fleet: string, grantId: string): SpentHow | undefined {
-  let buffer: Buffer;
+  const event = grantSpending(fleet, grantId);
+  return event === undefined ? undefined : SPENDING[event.type];
+}
+
+/** Bytes at the end of the log that `callEventInLog` reads */
+export const CALL_EVENTS_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Whether the newest part of the log holds an event of `type` for the call
+ * `key` (`payload.callKey`) whose payload has `decision`, stamped from `since`
+ * to `until` (ms). Never throws: a log that cannot be read holds nothing.
+ */
+export function callEventInLog(
+  fleet: string,
+  key: string,
+  type: string,
+  decision: unknown,
+  since: number,
+  until: number
+): boolean {
+  let fd: number | undefined;
   try {
-    buffer = readFileSync(eventLog(fleet));
+    fd = openSync(eventLog(fleet), "r");
+    const size = fstatSync(fd).size;
+    const buffer = readBytes(fd, Math.max(0, size - CALL_EVENTS_TAIL_BYTES), size);
+    return matchingLines(buffer, [Buffer.from(`"callKey":${JSON.stringify(key)}`)]).some((line) => {
+      const event = parseEvent(line);
+      const at = typeof event?.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+      return (
+        event !== undefined &&
+        event.type === type &&
+        event.payload.callKey === key &&
+        event.payload.decision === decision &&
+        at >= since &&
+        at <= until
+      );
+    });
   } catch {
-    return undefined;
-  }
-  for (const line of matchingLines(buffer, [Buffer.from(`"grantId":${JSON.stringify(grantId)}`)])) {
-    try {
-      const event = JSON.parse(line) as { type?: unknown; payload?: { grantId?: unknown } };
-      if (
-        typeof event.type === "string" &&
-        event.type in SPENDING &&
-        event.payload?.grantId === grantId
-      )
-        return SPENDING[event.type];
-    } catch {
-      // A damaged line
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Nothing to do
+      }
     }
   }
-  return undefined;
 }
 
 /**

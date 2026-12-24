@@ -1156,6 +1156,9 @@ export class PostgresStore implements SocietyStore {
           status: "consumed",
           consumedBy: consumption.consumedBy,
           consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+          ...(consumption.consumedCall !== undefined
+            ? { consumedCall: consumption.consumedCall }
+            : {}),
         };
         // The status guard makes a concurrent second consumer update zero rows.
         const res = await pgTx.execQuery(
