@@ -1287,6 +1287,9 @@ describe("the .worktreeinclude of an installed project", () => {
       from(`git -C ${other} clean -fdx`),
       from(`cd ${other} && git clean -fdX`),
       from(`git -C ${project} stash list --all`),
+      // Without a working tree named, git works in the current directory
+      from(`git --git-dir=${project}/.git clean -fdx`),
+      from(`git --git-dir ${project}/.git stash -a`),
     ])
       expect((await decide(c)).via, `${c.cwd}: ${JSON.stringify(c.input)}`).toBe("not-enforced");
   });

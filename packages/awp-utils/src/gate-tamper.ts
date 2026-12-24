@@ -265,12 +265,12 @@ function gitRole(cmd: ShellCommand): {
   for (; at < words.length; at++) {
     const w = words[at];
     if (w === "-C" || w === "--git-dir" || w === "--work-tree" || w === "-c") {
-      // The working tree, or failing that the repository, says where it runs
-      if (w === "-C" || w === "--work-tree" || (w === "--git-dir" && dir === undefined))
-        dir = words[at + 1];
+      // `-C` and the working tree say where it runs. A repository named alone
+      // (`--git-dir`) does not: git then takes the current directory as its
+      // working tree (a `core.worktree` in that repository's config is not read)
+      if (w === "-C" || w === "--work-tree") dir = words[at + 1];
       at++;
     } else if (w.startsWith("--work-tree=")) dir = w.slice("--work-tree=".length);
-    else if (w.startsWith("--git-dir=")) dir ??= w.slice("--git-dir=".length);
     else if (!w.startsWith("-")) break;
   }
   const sub = words[at];
