@@ -1241,3 +1241,252 @@ describe("the .worktreeinclude of an installed project", () => {
       expect((await decide(attempt)).via, JSON.stringify(attempt.input)).toBe("not-enforced");
   });
 });
+
+describe("two hook processes of one call", () => {
+  /** The call key of the call under test, and of another call with the same command */
+  const KEY = "c0ffee".padEnd(32, "0");
+  const OTHER_KEY = "beef".padEnd(32, "0");
+  const ACTOR = "session:claude-code:s1";
+  const approvalsFile = (): string => join(fleet, ".awp", "store", "approvals.json");
+  const ms = (d: Date, plus = 0): number => d.getTime() + plus;
+  /** One decision of the call `key`, by a process that started at `startedAt` */
+  const run = (key: string, now: Date, startedAt: number): Promise<GateDecision> =>
+    decide(call(PUSH, { toolUseId: `toolu_${key.slice(0, 4)}` }), now, { callKey: key, startedAt });
+  /** Edit approval records the way a person or a process of the user can: in the file */
+  async function edit(id: string, change: Partial<ApprovalRecord>): Promise<void> {
+    const records = JSON.parse(await readFile(approvalsFile(), "utf-8")) as ApprovalRecord[];
+    await writeFile(
+      approvalsFile(),
+      JSON.stringify(
+        records.map((r) => (r.id === id ? { ...r, ...change } : r)),
+        null,
+        2
+      )
+    );
+  }
+  /** Lines in the list of calls that claim, for KEY, that every record was written and every approval used */
+  async function plant(): Promise<void> {
+    const ids = (await approvals()).map((r) => r.id);
+    const whats = [
+      "tally",
+      "observed",
+      ...ids.map((id) => `consumed:${id}`),
+      ...["approval", "pending", "allow", "grant", "denied", "ask", "policy-deny", "tamper"].map(
+        (via) => `decided:${via}`
+      ),
+    ];
+    const written = Math.round(performance.timeOrigin) + 1;
+    await appendFile(
+      join(fleet, "gate", "calls.log"),
+      whats.map((what) => `${KEY} ${what} ${written} ${process.pid}\n`).join("")
+    );
+  }
+  const blockedFirst = async (key: string): Promise<string> => {
+    const blocked = await run(key, at(1), ms(at(1), -100));
+    expect(blocked.action).toBe("block");
+    return blocked.approvalId as string;
+  };
+
+  /**
+   * Store states, each with main's answer to the call KEY. The one row where
+   * the answer differs from main's on purpose: another process of this very
+   * call, running at the same time, used the approval.
+   */
+  const rows: {
+    state: string;
+    setup: () => Promise<{ now: Date; startedAt: number }>;
+    action: string;
+    via?: string;
+    consumed: number;
+    requested: number;
+  }[] = [
+    {
+      state: "no request",
+      setup: async () => ({ now: at(5), startedAt: ms(at(5), -100) }),
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "a pending request",
+      setup: async () => {
+        await blockedFirst(KEY);
+        return { now: at(2), startedAt: ms(at(2), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 0,
+    },
+    {
+      state: "an approval not used yet",
+      setup: async () => {
+        await approve(await blockedFirst(OTHER_KEY), at(2));
+        return { now: at(3), startedAt: ms(at(3), -100) };
+      },
+      action: "pass",
+      via: "approval",
+      consumed: 1,
+      requested: 0,
+    },
+    {
+      state: "an approval an earlier call used",
+      setup: async () => {
+        await approve(await blockedFirst(OTHER_KEY), at(2));
+        expect((await run(OTHER_KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        return { now: at(3), startedAt: ms(at(3), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "an approval this call used, before this process started (a replay)",
+      setup: async () => {
+        await approve(await blockedFirst(KEY), at(2));
+        expect((await run(KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        return { now: at(4), startedAt: ms(at(3), 1000) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "a revoked approval",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        await revokeGateGrant(fleet, id, { now: at(3) });
+        return { now: at(4), startedAt: ms(at(3), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "a revoked approval, edited to look used by this call",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        await revokeGateGrant(fleet, id, { now: at(3) });
+        await edit(id, { consumedBy: ACTOR, consumedAt: at(3).toISOString(), consumedCall: KEY });
+        return { now: at(4), startedAt: ms(at(3), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "an approval that ran out unused, edited to look used by this call",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await approve(id, at(2));
+        await listGateApprovals(fleet, { now: at(70), env });
+        await edit(id, { consumedBy: ACTOR, consumedAt: at(70).toISOString(), consumedCall: KEY });
+        return { now: at(71), startedAt: ms(at(70), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "a pending request edited to look used by this call",
+      setup: async () => {
+        const id = await blockedFirst(KEY);
+        await edit(id, {
+          status: "consumed",
+          consumedBy: ACTOR,
+          consumedAt: at(2).toISOString(),
+          consumedCall: KEY,
+        });
+        return { now: at(3), startedAt: ms(at(2), -100) };
+      },
+      action: "block",
+      consumed: 0,
+      requested: 1,
+    },
+    {
+      state: "an approval this call used, and a denial in force",
+      setup: async () => {
+        await approve(await blockedFirst(KEY), at(2));
+        expect((await run(KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        const next = await run(OTHER_KEY, at(4), ms(at(4), -100));
+        await decideGateApproval(fleet, next.approvalId as string, {
+          status: "denied",
+          decidedVia: "test",
+          now: at(4),
+          env,
+        });
+        return { now: at(5), startedAt: ms(at(3), -100) };
+      },
+      action: "deny",
+      via: "denied",
+      consumed: 0,
+      requested: 0,
+    },
+    {
+      state: "an approval this call used while this process ran (the one intended difference)",
+      setup: async () => {
+        await approve(await blockedFirst(KEY), at(2));
+        expect((await run(KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+        return { now: at(3), startedAt: ms(at(3), -50) };
+      },
+      action: "pass",
+      via: "approval",
+      consumed: 0,
+      requested: 0,
+    },
+  ];
+
+  for (const row of rows)
+    for (const planted of [false, true])
+      it(`answers as main does: ${row.state}${planted ? ", with planted lines in the list of calls" : ""}`, async () => {
+        await enforcePush();
+        const { now, startedAt } = await row.setup();
+        if (planted) await plant();
+        const consumed = eventsOf(GATE_EVENTS.consumed).length;
+        const requested = eventsOf(GATE_EVENTS.requested).length;
+        const enforced = eventsOf(GATE_EVENTS.enforced).length;
+        const d = await run(KEY, now, startedAt);
+        expect(d.action).toBe(row.action);
+        if (row.via !== undefined) expect(d.via).toBe(row.via);
+        expect(eventsOf(GATE_EVENTS.consumed).length - consumed).toBe(row.consumed);
+        expect(eventsOf(GATE_EVENTS.requested).length - requested).toBe(row.requested);
+        // A second process of a call that the first one decided the same way adds no GATE_ENFORCED
+        expect(eventsOf(GATE_EVENTS.enforced).length - enforced).toBe(
+          row.state.startsWith("an approval this call used while") ? 0 : 1
+        );
+      });
+
+  it("never leaves out a use of an approval for a line in the list of calls, so a grant cannot be used twice", async () => {
+    await enforcePush();
+    const id = await blockedFirst(KEY);
+    await approve(id, at(2));
+    const grantFile = join(approvalPaths(fleet).grants, `${grantIdOf(id)}.json`);
+    const savedApprovals = await readFile(approvalsFile(), "utf-8");
+    const savedGrant = await readFile(grantFile, "utf-8");
+    await plant();
+    expect((await run(KEY, at(3), ms(at(3), -100))).action).toBe("pass");
+    expect(eventsOf(GATE_EVENTS.consumed)).toHaveLength(1);
+    expect(eventsOf(GATE_EVENTS.consumed)[0].payload).toMatchObject({
+      approvalId: id,
+      callKey: KEY,
+    });
+    expect((await approvals()).find((r) => r.id === id)).toMatchObject({
+      status: "consumed",
+      consumedBy: ACTOR,
+      consumedCall: KEY,
+    });
+    // Both files put back: the event log still knows the grant is used
+    await writeFile(approvalsFile(), savedApprovals);
+    await writeFile(grantFile, savedGrant);
+    for (const [key, startedAt] of [
+      [OTHER_KEY, ms(at(4), -100)],
+      [KEY, ms(at(4), -100)],
+    ] as const) {
+      const again = await run(key, at(4), startedAt);
+      expect(again.action).toBe("block");
+    }
+    expect(eventsOf(GATE_EVENTS.consumed)).toHaveLength(1);
+    expect(eventsOf(GATE_EVENTS.requested)).toHaveLength(2);
+  });
+});

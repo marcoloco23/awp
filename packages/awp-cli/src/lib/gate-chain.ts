@@ -360,11 +360,28 @@ export function readChainIndex(fleet: string, now: Date = new Date()): ChainInde
   }
 }
 
-/**
- * How the whole log says a grant was spent, or undefined. For the moment a
- * grant is about to be honoured on an answer that came from the cache.
- */
-export function grantSpentInLog(fleet: string, grantId: string): SpentHow | undefined {
+/** An event as a line of the log holds it */
+export interface LoggedEvent {
+  type: string;
+  actorDid?: unknown;
+  timestamp?: unknown;
+  payload: Record<string, unknown>;
+}
+
+const parseEvent = (line: string): LoggedEvent | undefined => {
+  try {
+    const event = JSON.parse(line) as Partial<LoggedEvent> | null;
+    if (event === null || typeof event !== "object" || typeof event.type !== "string") return;
+    const payload = event.payload;
+    if (payload === null || typeof payload !== "object") return;
+    return event as LoggedEvent;
+  } catch {
+    return undefined; // A damaged line
+  }
+};
+
+/** The event by which the whole log says a grant was spent, or undefined */
+export function grantSpending(fleet: string, grantId: string): LoggedEvent | undefined {
   let buffer: Buffer;
   try {
     buffer = readFileSync(eventLog(fleet));
@@ -372,19 +389,66 @@ export function grantSpentInLog(fleet: string, grantId: string): SpentHow | unde
     return undefined;
   }
   for (const line of matchingLines(buffer, [Buffer.from(`"grantId":${JSON.stringify(grantId)}`)])) {
-    try {
-      const event = JSON.parse(line) as { type?: unknown; payload?: { grantId?: unknown } };
-      if (
-        typeof event.type === "string" &&
-        event.type in SPENDING &&
-        event.payload?.grantId === grantId
-      )
-        return SPENDING[event.type];
-    } catch {
-      // A damaged line
-    }
+    const event = parseEvent(line);
+    if (event !== undefined && event.type in SPENDING && event.payload.grantId === grantId)
+      return event;
   }
   return undefined;
+}
+
+/**
+ * How the whole log says a grant was spent, or undefined. For the moment a
+ * grant is about to be honoured on an answer that came from the cache.
+ */
+export function grantSpentInLog(fleet: string, grantId: string): SpentHow | undefined {
+  const event = grantSpending(fleet, grantId);
+  return event === undefined ? undefined : SPENDING[event.type];
+}
+
+/** Bytes at the end of the log that `callEventInLog` reads */
+export const CALL_EVENTS_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Whether the newest part of the log holds an event of `type` for the call
+ * `key` (`payload.callKey`) whose payload has `decision`, stamped from `since`
+ * to `until` (ms). Never throws: a log that cannot be read holds nothing.
+ */
+export function callEventInLog(
+  fleet: string,
+  key: string,
+  type: string,
+  decision: unknown,
+  since: number,
+  until: number
+): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(eventLog(fleet), "r");
+    const size = fstatSync(fd).size;
+    const buffer = readBytes(fd, Math.max(0, size - CALL_EVENTS_TAIL_BYTES), size);
+    return matchingLines(buffer, [Buffer.from(`"callKey":${JSON.stringify(key)}`)]).some((line) => {
+      const event = parseEvent(line);
+      const at = typeof event?.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+      return (
+        event !== undefined &&
+        event.type === type &&
+        event.payload.callKey === key &&
+        event.payload.decision === decision &&
+        at >= since &&
+        at <= until
+      );
+    });
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Nothing to do
+      }
+    }
+  }
 }
 
 /**

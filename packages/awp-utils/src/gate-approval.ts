@@ -430,6 +430,12 @@ export function readGrant(fleet: string, grantId: string): Grant | undefined {
   return readJson<Grant>(join(approvalPaths(fleet).grants, `${grantId}.json`));
 }
 
+/** A grant that was taken out of use (`retireGrant`), as it was signed */
+export function readRetiredGrant(fleet: string, grantId: string): Grant | undefined {
+  if (!/^[\w.-]+$/.test(grantId)) return undefined;
+  return readJson<Grant>(join(approvalPaths(fleet).revoked, `${grantId}.json`));
+}
+
 /** Take a grant out of use: its file moves to `gate/grants/revoked`. False when it is not there. */
 export function retireGrant(fleet: string, grantId: string): boolean {
   if (!/^[\w.-]+$/.test(grantId)) return false;

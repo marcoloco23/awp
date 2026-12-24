@@ -1162,6 +1162,9 @@ export class SqliteStore implements SocietyStore {
           status: "consumed",
           consumedBy: consumption.consumedBy,
           consumedAt: consumption.consumedAt ?? new Date().toISOString(),
+          ...(consumption.consumedCall !== undefined
+            ? { consumedCall: consumption.consumedCall }
+            : {}),
         };
         const res = this.requireDb()
           .prepare(
